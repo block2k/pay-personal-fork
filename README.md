@@ -1,0 +1,160 @@
+# Pay Personal
+
+> Cổng đối soát biến động số dư, tạo mã **VietQR NAPAS 247**, nhận thông báo đa kênh và phát **Webhook chuẩn SePay** chạy trọn gói trên **1 Cloudflare Worker + 1 D1 SQLite + React Admin UI** — không cần VPS, PostgreSQL, Redis hay mail server riêng.
+
+---
+
+## Tính năng nổi bật
+
+- **Nhận biến động qua Cloudflare Email Routing (`email()`)**
+  - Giải mã MIME trực tiếp bằng `postal-mime`, kiểm tra chống giả mạo SPF/DKIM/DMARC theo header biên (`Authentication-Results`) của Cloudflare.
+  - Bóc tách chuyên sâu HTML/text cho **Cake by VPBank, ACB, Timo** cùng bộ nhận diện hơn **40 ngân hàng Việt Nam** (Vietcombank, MBBank, Techcombank, BIDV, TPBank, VPBank, VietinBank, Sacombank, VIB, MSB, HDBank, Agribank...).
+  - Tự động bắt thư **xác nhận chuyển tiếp Gmail** (`forwarding-noreply@google.com`) và hiển thị mã + link xác nhận chính chủ của Google ngay trên trang Tổng quan.
+- **Nhận biến động qua HTTP Webhook (`POST /api/ingest/webhook` & `/api/ingest/email`)**
+  - Xác thực bằng `X-Api-Key` (so sánh thời gian hằng) hoặc chữ ký `X-Webhook-Signature` / `X-SePay-Signature` (`HMAC-SHA256`).
+  - Hỗ trợ **Phím tắt iPhone** (`Form` / `text/plain`), **Android MacroDroid** (`application/x-www-form-urlencoded`), **SePay 12 trường**, **Nested JSON** và **Custom JSON**.
+  - Tự động tách chuỗi gộp nhiều thông báo ngân hàng và chống trùng khi quét lại màn hình.
+- **Chống trùng 2 lớp & Tách mã đơn hàng thông minh**
+  - Lớp 1: Khoá duy nhất `(channel, external_event_id)` trên bảng `inbound_events`.
+  - Lớp 2: Cửa sổ chống trùng 10 phút theo `(bank_code, transaction_type, amount, order_id)`.
+- **Phát Webhook đích (Outbound) & Tự động thử lại qua Cron (`scheduled()`)**
+  - Tương thích **1:1 chuẩn SePay 12 trường** (kèm chữ ký `X-SePay-Signature` + `X-SePay-Timestamp`), JSON chuẩn, hoặc **Custom JSON Template** (Discord, Slack, Lark, n8n...).
+  - Bộ lọc linh hoạt theo chiều tiền (`credit`/`debit`/`both`), ngân hàng, số tài khoản (hỗ trợ cả STK che dạng `xxxx4567890`), số tiền tối thiểu và tiền tố mã đơn (`DH`, `ORD`, `PAY`, `TT`...).
+  - Tự động thử lại tối đa 8 lần theo dãy Fibonacci qua Cron Trigger `*/2 * * * *`.
+  - Tích hợp gửi thông báo biến động tức thì qua **Telegram Bot**.
+- **Giao diện quản trị React Admin UI (Light/Dark + Mobile-first)**
+  - Tổng quan dòng tiền & biểu đồ 7 ngày, Lịch sử giao dịch + Xuất CSV chống Formula Injection, Dán thử & nạp file `.eml` trực tiếp, Live Test Webhook, Trình tạo thẻ **VietQR EMVCo NAPAS 247** cục bộ (chép ảnh/tải PNG), và trang Cài đặt bảo mật.
+
+---
+
+## Kiến trúc & Bảo mật
+
+```text
+[Gmail / Bank Email] ──► Cloudflare Email Routing ──►┐
+                                                     ├──► Pay Personal Worker ──► Cloudflare D1 (SQLite)
+[iPhone / MacroDroid / API] ──► POST /api/ingest/* ──┘          │
+                                                                ├──► Outbound Webhooks (SePay / JSON / Discord)
+                                                                ├──► Telegram Bot Alert
+                                                                └──► React Admin UI (Workers Static Assets)
+```
+
+Các lớp bảo vệ mặc định:
+- Phiên quản trị dùng **HttpOnly + SameSite=Strict + Secure** cookie ký `HMAC-SHA256`, kèm kiểm tra cùng nguồn (anti-CSRF) và giới hạn tốc độ đăng nhập chống brute-force trong D1 (`auth_rate_limits`).
+- Chống giả mạo email (xác thực header `Authentication-Results` ngoài cùng từ edge MTA + whitelist người gửi ngân hàng).
+- Chống SSRF cho Webhook đích (bắt buộc HTTPS ở production, chặn loopback, RFC 1918, CGNAT `100.64.0.0/10`, link-local, IPv4-mapped/compatible IPv6, NAT64 `64:ff9b::`, và chặn HTTP redirect).
+- Bảo vệ header đầy đủ (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) và chống CSV Formula Injection khi xuất bảng kê.
+
+---
+
+## Yêu cầu hệ thống
+
+- [Node.js](https://nodejs.org/) >= 22
+- [pnpm](https://pnpm.io/) >= 10
+- Tài khoản [Cloudflare](https://dash.cloudflare.com/) (gói **Free** đủ để vận hành)
+
+---
+
+## Chạy thử trên máy cá nhân (Local Development)
+
+```bash
+# 1. Cài đặt gói phụ thuộc
+pnpm install
+
+# 2. Tạo file biến môi trường local từ file mẫu và đổi mật khẩu quản trị
+cp .dev.vars.example .dev.vars
+
+# 3. Khởi tạo cơ sở dữ liệu D1 local
+pnpm run db:migrate:local
+
+# 4. Biên dịch giao diện React Admin UI
+pnpm run build
+
+# 5. Khởi chạy Worker + D1 + Admin UI tại http://127.0.0.1:8787
+pnpm run dev:worker
+```
+
+> **Lưu ý:** File `.dev.vars` đã được đưa vào `.gitignore` — tuyệt đối không commit mật khẩu hoặc khoá thật lên Git.
+
+Chạy kiểm tra kiểu và bộ test tự động:
+
+```bash
+pnpm run typecheck
+pnpm test
+```
+
+---
+
+## Triển khai lên Cloudflare (Production — Gói Free)
+
+### Bước 1: Tạo cơ sở dữ liệu Cloudflare D1
+
+```bash
+pnpm exec wrangler login
+pnpm exec wrangler d1 create pay-personal-db
+```
+
+Sao chép giá trị `database_id` vừa tạo và thay cho `YOUR_D1_DATABASE_ID` trong [wrangler.jsonc](wrangler.jsonc):
+
+```jsonc
+"d1_databases": [
+  {
+    "binding": "DB",
+    "database_name": "pay-personal-db",
+    "database_id": "YOUR_D1_DATABASE_ID",
+    "migrations_dir": "./migrations"
+  }
+]
+```
+
+Áp dụng schema lên D1 remote:
+
+```bash
+pnpm run db:migrate:remote
+```
+
+### Bước 2: Đặt bí mật trên Cloudflare Worker
+
+```bash
+pnpm exec wrangler secret put ADMIN_PASSWORD
+# (Tuỳ chọn) Đặt khoá ký phiên đăng nhập riêng biệt:
+pnpm exec wrangler secret put SESSION_SECRET
+```
+
+### Bước 3: Build & Deploy
+
+```bash
+pnpm run deploy
+```
+
+### Bước 4: Nối Cloudflare Email Routing vào Worker (tuỳ chọn)
+
+1. Mở **Cloudflare Dashboard** → chọn tên miền của bạn → **Email** → **Email Routing**.
+2. Bật Email Routing nếu chưa bật.
+3. Vào **Routing Rules** → **Create address**:
+   - Custom address: `pay@tenmien-cua-ban.com`
+   - Action: **Send to a Worker** → chọn `pay-personal`.
+4. Trong **Gmail Settings → Forwarding and POP/IMAP → Add a forwarding address**, nhập `pay@tenmien-cua-ban.com`, rồi mở trang **Tổng quan** của `pay-personal` để lấy mã/link xác nhận Google.
+
+---
+
+## Cấu trúc thư mục
+
+```text
+pay-personal/
+├── migrations/              # D1 SQLite schema migrations
+├── src/
+│   ├── client/              # React 18 + Vite Admin UI
+│   │   ├── components/      # Toast, CopyChip, TransactionDetailDrawer
+│   │   └── views/           # Dashboard, Transactions, VietQR, Inbound, Webhooks, Settings
+│   ├── shared/              # Types, danh mục 40+ ngân hàng VN, bộ tạo EMVCo VietQR
+│   └── worker/              # Cloudflare Worker API, D1 repo, parser, pipeline, dispatcher
+├── test/                    # Vitest unit & integration tests + anonymized .eml fixtures
+├── wrangler.jsonc           # Cấu hình Cloudflare Worker, D1 & Cron Trigger
+└── .dev.vars.example        # Mẫu biến môi trường phát triển cục bộ
+```
+
+---
+
+## Giấy phép
+
+Phát hành theo giấy phép [MIT](LICENSE).
