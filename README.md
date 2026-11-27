@@ -1,5 +1,9 @@
 # Pay Personal
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ptn1411/pay-personal)
+[![CI](https://github.com/ptn1411/pay-personal/actions/workflows/ci.yml/badge.svg)](https://github.com/ptn1411/pay-personal/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 > Cổng đối soát biến động số dư, tạo mã **VietQR NAPAS 247**, nhận thông báo đa kênh và phát **Webhook chuẩn SePay** chạy trọn gói trên **1 Cloudflare Worker + 1 D1 SQLite + React Admin UI** — không cần VPS, PostgreSQL, Redis hay mail server riêng.
 
 ---
@@ -86,33 +90,35 @@ pnpm test
 
 ## Triển khai lên Cloudflare (Production — Gói Free)
 
-### Bước 1: Tạo cơ sở dữ liệu Cloudflare D1
+### Cách 1: Triển khai 1 chạm (Khuyên dùng)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ptn1411/pay-personal)
+
+1. Bấm nút **Deploy to Cloudflare** ở trên và đăng nhập tài khoản GitHub + Cloudflare của bạn.
+2. Cloudflare sẽ tự động:
+   - Clone kho mã nguồn này về GitHub cá nhân của bạn.
+   - Tự khởi tạo cơ sở dữ liệu **Cloudflare D1** (`pay-personal-db`) và gắn vào binding `DB`.
+   - Build giao diện React Admin UI và deploy Worker kèm Cron Trigger `*/2 * * * *`.
+3. Sau khi deploy xong, vào **Cloudflare Dashboard → Workers & Pages → `pay-personal` → Settings → Variables and Secrets** và thêm secret **`ADMIN_PASSWORD`** (mật khẩu quản trị của riêng bạn). Các bảng dữ liệu trong D1 sẽ tự động khởi tạo ngay ở lần truy cập đầu tiên.
+
+---
+
+### Cách 2: Triển khai thủ công bằng Wrangler CLI
+
+#### Bước 1: Tạo cơ sở dữ liệu Cloudflare D1
 
 ```bash
 pnpm exec wrangler login
 pnpm exec wrangler d1 create pay-personal-db
 ```
 
-Sao chép giá trị `database_id` vừa tạo và thay cho `YOUR_D1_DATABASE_ID` trong [wrangler.jsonc](wrangler.jsonc):
-
-```jsonc
-"d1_databases": [
-  {
-    "binding": "DB",
-    "database_name": "pay-personal-db",
-    "database_id": "YOUR_D1_DATABASE_ID",
-    "migrations_dir": "./migrations"
-  }
-]
-```
-
-Áp dụng schema lên D1 remote:
+Ghi `database_id` vừa tạo vào mục `d1_databases` trong [wrangler.jsonc](wrangler.jsonc) (nếu muốn ghim cố định ID), sau đó áp dụng migration lên D1 remote:
 
 ```bash
 pnpm run db:migrate:remote
 ```
 
-### Bước 2: Đặt bí mật trên Cloudflare Worker
+#### Bước 2: Đặt bí mật trên Cloudflare Worker
 
 ```bash
 pnpm exec wrangler secret put ADMIN_PASSWORD
@@ -120,11 +126,13 @@ pnpm exec wrangler secret put ADMIN_PASSWORD
 pnpm exec wrangler secret put SESSION_SECRET
 ```
 
-### Bước 3: Build & Deploy
+#### Bước 3: Build & Deploy
 
 ```bash
 pnpm run deploy
 ```
+
+---
 
 ### Bước 4: Nối Cloudflare Email Routing vào Worker (tuỳ chọn)
 
