@@ -27,7 +27,7 @@
   "cloudflare": {
     "bindings": {
       "ADMIN_PASSWORD": {
-        "description": "Mật khẩu đăng nhập trang quản trị Admin UI (bắt buộc — nên đặt mật khẩu mạnh >= 12 ký tự)."
+        "description": "Mật khẩu đăng nhập trang quản trị. Bỏ trống để Worker tự tạo mật khẩu, lưu trong D1 và hiện trên màn đăng nhập."
       },
       "SESSION_SECRET": {
         "description": "Chuỗi bí mật ký session cookie (tuỳ chọn — có thể tạo bằng `openssl rand -hex 32`)."

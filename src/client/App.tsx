@@ -3,6 +3,7 @@ import {
   LayoutDashboard,
   ListOrdered,
   Inbox,
+  Mail,
   Webhook,
   QrCode,
   Settings,
@@ -22,17 +23,19 @@ import { LoginView } from './views/LoginView';
 import { DashboardView } from './views/DashboardView';
 import { TransactionsView } from './views/TransactionsView';
 import { InboundView } from './views/InboundView';
+import { MailboxView } from './views/MailboxView';
 import { WebhooksView } from './views/WebhooksView';
 import { VietQrView } from './views/VietQrView';
 import { SettingsView } from './views/SettingsView';
 
-export type ActiveTab = 'dashboard' | 'transactions' | 'vietqr' | 'inbound' | 'webhooks' | 'settings';
+export type ActiveTab = 'dashboard' | 'transactions' | 'vietqr' | 'inbound' | 'mailbox' | 'webhooks' | 'settings';
 
 const VALID_TABS: readonly ActiveTab[] = [
   'dashboard',
   'transactions',
   'vietqr',
   'inbound',
+  'mailbox',
   'webhooks',
   'settings',
 ];
@@ -42,13 +45,18 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   transactions: { label: 'Lịch sử giao dịch', shortDesc: 'Tra cứu tiền vào, tiền ra & xuất bảng kê CSV' },
   vietqr: { label: 'Tạo mã QR nhận tiền', shortDesc: 'Tạo ảnh VietQR nhanh kèm nội dung đơn hàng' },
   inbound: { label: 'Nguồn nhận thông báo', shortDesc: 'Kết nối iPhone, Gmail, Android & kiểm tra tin nhắn' },
+  mailbox: { label: 'Hộp thư đến', shortDesc: 'Đọc email ngân hàng và thư chuyển tiếp vừa gửi vào' },
   webhooks: { label: 'Bắn đơn tự động', shortDesc: 'Báo giao dịch sang Web bán hàng, n8n, Discord' },
   settings: { label: 'Cài đặt & Telegram', shortDesc: 'Nhận tin báo Telegram, mã đơn & bảo mật' },
 };
 
-function readTabFromHash(): ActiveTab {
-  const raw = window.location.hash.replace(/^#\/?/, '').trim() as ActiveTab;
-  return VALID_TABS.includes(raw) ? raw : 'dashboard';
+function readLocationHash(): { tab: ActiveTab; mailId: number | null } {
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const [path, query = ''] = raw.split('?');
+  const tab = VALID_TABS.includes(path as ActiveTab) ? (path as ActiveTab) : 'dashboard';
+  const id = Number(new URLSearchParams(query).get('id'));
+  const mailId = tab === 'mailbox' && Number.isInteger(id) && id > 0 ? id : null;
+  return { tab, mailId };
 }
 
 function readInitialTheme(): 'light' | 'dark' {
@@ -78,10 +86,12 @@ function WorkspaceShell() {
   const [authenticated, setAuthenticated] = useState(false);
   const [appTitle, setAppTitle] = useState('Pay Personal');
   const [passwordConfigured, setPasswordConfigured] = useState(true);
+  const [generatedPassword, setGeneratedPassword] = useState<string | null>(null);
   const [runtimeOnline, setRuntimeOnline] = useState(true);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readInitialTheme());
 
-  const [tab, setTab] = useState<ActiveTab>(() => readTabFromHash());
+  const [tab, setTab] = useState<ActiveTab>(() => readLocationHash().tab);
+  const [openMailId, setOpenMailId] = useState<number | null>(() => readLocationHash().mailId);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inspectTxId, setInspectTxId] = useState<number | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -114,6 +124,7 @@ function WorkspaceShell() {
       setAuthenticated(res.authenticated);
       setAppTitle(normalizeDisplayTitle(res.app_title));
       setPasswordConfigured(res.password_configured);
+      setGeneratedPassword(res.generated_admin_password || null);
       setRuntimeOnline(true);
       setLastSyncClock(formatClock(new Date()));
     } catch {
@@ -131,7 +142,11 @@ function WorkspaceShell() {
   }, [checkSession]);
 
   useEffect(() => {
-    const onHash = () => setTab(readTabFromHash());
+    const onHash = () => {
+      const next = readLocationHash();
+      setTab(next.tab);
+      setOpenMailId(next.mailId);
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -147,10 +162,24 @@ function WorkspaceShell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [sidebarOpen]);
 
+  const openMailbox = (id?: number | null) => {
+    const mailId = id && id > 0 ? id : null;
+    window.location.hash = mailId ? `mailbox?id=${mailId}` : 'mailbox';
+    setTab('mailbox');
+    setOpenMailId(mailId);
+    setSidebarOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
   const navigate = (next: string) => {
+    if (next === 'mailbox') {
+      openMailbox(null);
+      return;
+    }
     const safe = VALID_TABS.includes(next as ActiveTab) ? (next as ActiveTab) : 'dashboard';
     window.location.hash = safe;
     setTab(safe);
+    setOpenMailId(null);
     setSidebarOpen(false);
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
@@ -198,6 +227,7 @@ function WorkspaceShell() {
       <LoginView
         appTitle={appTitle}
         passwordConfigured={passwordConfigured}
+        generatedPassword={generatedPassword}
         theme={theme}
         onToggleTheme={toggleTheme}
         onSuccess={() => void checkSession()}
@@ -210,6 +240,7 @@ function WorkspaceShell() {
     { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'vietqr', label: 'Tạo mã QR nhận tiền', icon: <QrCode size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'inbound', label: 'Nguồn nhận thông báo', icon: <Inbox size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'webhooks', label: 'Bắn đơn tự động', icon: <Webhook size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'settings', label: 'Cài đặt & Telegram', icon: <Settings size={17} strokeWidth={1.85} aria-hidden="true" /> },
   ];
@@ -357,10 +388,20 @@ function WorkspaceShell() {
             <InboundView
               refreshTrigger={refreshTick}
               onNavigate={navigate}
+              onOpenMail={(id) => openMailbox(id)}
               onTransactionCreated={() => {
                 setRefreshTick((n) => n + 1);
                 setLastSyncClock(formatClock(new Date()));
               }}
+            />
+          )}
+          {tab === 'mailbox' && (
+            <MailboxView
+              refreshTrigger={refreshTick}
+              selectedId={openMailId}
+              onSelectMail={(id) => openMailbox(id)}
+              onInspectTransaction={(id) => setInspectTxId(id)}
+              onNavigate={navigate}
             />
           )}
           {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
@@ -409,7 +450,7 @@ function WorkspaceShell() {
         </button>
         <button
           type="button"
-          className={`mobile-tab-btn${tab === 'webhooks' || tab === 'settings' ? ' is-active' : ''}`}
+          className={`mobile-tab-btn${tab === 'webhooks' || tab === 'settings' || tab === 'mailbox' ? ' is-active' : ''}`}
           aria-expanded={sidebarOpen}
           onClick={() => setSidebarOpen(true)}
         >

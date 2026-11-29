@@ -13,6 +13,7 @@ import {
   ensureSchema,
   exportTransactionsCsv,
   getDashboardSummary,
+  getInboundEvent,
   getSettings,
   getTransactionDetail,
   getWebhookById,
@@ -22,8 +23,10 @@ import {
   listTransactions,
   listWebhooks,
   recordLoginFailure,
+  resolveRuntimeSecrets,
   updateSettings,
   updateWebhook,
+  type RuntimeSecrets,
 } from './db';
 import {
   assertAllowedWebhookUrl,
@@ -34,6 +37,7 @@ import {
   sendTelegramTransactionAlert,
   sendTestWebhook,
 } from './dispatcher';
+import { parseStoredMail } from '../shared/mail';
 import type { Env } from './env';
 import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificationBatch } from './parser';
 import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPayload } from './pipeline';
@@ -130,10 +134,6 @@ function isSameOriginMutation(request: Request, expectedOrigin: string): boolean
   return true;
 }
 
-function getSessionSecret(env: Env): string {
-  return env.SESSION_SECRET?.trim() || env.ADMIN_PASSWORD?.trim() || '';
-}
-
 function readCookie(request: Request, name: string): string | null {
   const raw = request.headers.get('cookie');
   if (!raw) return null;
@@ -150,9 +150,9 @@ function readCookie(request: Request, name: string): string | null {
   return null;
 }
 
-async function isAdminAuthenticated(request: Request, env: Env): Promise<boolean> {
-  const secret = getSessionSecret(env);
-  if (!secret || !env.ADMIN_PASSWORD?.trim()) return false;
+async function isAdminAuthenticated(request: Request, env: Env, secrets: RuntimeSecrets): Promise<boolean> {
+  const secret = secrets.sessionSecret;
+  if (!secret || !secrets.adminPassword) return false;
 
   const authHeader = request.headers.get('authorization') || '';
   if (/^Bearer\s+/i.test(authHeader)) {
@@ -267,16 +267,20 @@ async function handleApiRequest(
   }
 
   if (method === 'GET' && path === '/api/auth/me') {
-    const authenticated = await isAdminAuthenticated(request, env);
+    const secrets = await resolveRuntimeSecrets(env.DB, env);
+    const authenticated = await isAdminAuthenticated(request, env, secrets);
     return json({
       authenticated,
       app_title: env.APP_TITLE || 'Pay Personal',
-      password_configured: Boolean(env.ADMIN_PASSWORD?.trim()),
+      password_configured: Boolean(secrets.adminPassword),
+      generated_admin_password:
+        !authenticated && secrets.adminPasswordGenerated ? secrets.adminPassword : null,
     });
   }
 
   if (method === 'POST' && path === '/api/auth/login') {
-    const adminPass = env.ADMIN_PASSWORD?.trim();
+    const secrets = await resolveRuntimeSecrets(env.DB, env);
+    const adminPass = secrets.adminPassword;
     if (!adminPass) {
       return json(
         { error: 'Chưa cấu hình ADMIN_PASSWORD trên Worker (chạy wrangler secret put ADMIN_PASSWORD)' },
@@ -300,7 +304,7 @@ async function handleApiRequest(
       return json({ error: 'Mật khẩu quản trị không chính xác' }, 401);
     }
     await clearLoginFailures(env.DB, clientIp);
-    const token = await signAdminSession(getSessionSecret(env));
+    const token = await signAdminSession(secrets.sessionSecret);
     const isSecure = url.protocol === 'https:';
     const cookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${isSecure ? '; Secure' : ''}`;
     return json({ ok: true }, 200, { 'Set-Cookie': cookie });
@@ -366,7 +370,8 @@ async function handleApiRequest(
   }
 
   // ─── Admin Authentication Gate for all remaining /api/* routes ───────────
-  if (!(await isAdminAuthenticated(request, env))) {
+  const adminSecrets = await resolveRuntimeSecrets(env.DB, env);
+  if (!(await isAdminAuthenticated(request, env, adminSecrets))) {
     return json({ error: 'Phiên đăng nhập hết hạn hoặc chưa xác thực' }, 401);
   }
 
@@ -470,12 +475,22 @@ async function handleApiRequest(
 
   // Inbound Events
   if (method === 'GET' && path === '/api/inbound-events') {
+    const summary = url.searchParams.get('view') === 'summary';
     const data = await listInboundEvents(env.DB, {
       channel: url.searchParams.get('channel') || undefined,
       status: url.searchParams.get('status') || undefined,
       limit: Number(url.searchParams.get('limit') || 60),
+      includePayload: !summary,
     });
     return json({ data });
+  }
+
+  const inboundReadMatch = path.match(/^\/api\/inbound-events\/(\d+)$/);
+  if (method === 'GET' && inboundReadMatch) {
+    const row = await getInboundEvent(env.DB, Number(inboundReadMatch[1]));
+    if (!row) return json({ error: 'Không tìm thấy thư' }, 404);
+    const mail = row.channel === 'email' ? parseStoredMail(row.payload_json) : null;
+    return json({ data: row, mail });
   }
 
   const dismissMatch = path.match(/^\/api\/inbound-events\/(\d+)\/dismiss$/);

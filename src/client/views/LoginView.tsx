@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Lock,
   ShieldCheck,
@@ -18,6 +18,7 @@ import { CopyButton, useToast } from '../components/Toast';
 interface LoginViewProps {
   appTitle: string;
   passwordConfigured: boolean;
+  generatedPassword?: string | null;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   onSuccess: () => void;
@@ -26,6 +27,7 @@ interface LoginViewProps {
 export function LoginView({
   appTitle,
   passwordConfigured,
+  generatedPassword = null,
   theme = 'light',
   onToggleTheme,
   onSuccess,
@@ -35,6 +37,10 @@ export function LoginView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const { notify } = useToast();
+
+  useEffect(() => {
+    if (generatedPassword) setPassword(generatedPassword);
+  }, [generatedPassword]);
 
   const secretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD';
 
@@ -134,7 +140,23 @@ export function LoginView({
           </div>
           <p>Nhập mật khẩu quản trị của bạn để mở sổ giao dịch và cấu hình.</p>
 
-          {!passwordConfigured && (
+          {generatedPassword && (
+            <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
+                <span>Mật khẩu quản trị được tạo sẵn</span>
+              </div>
+              <span style={{ fontSize: '12.5px', lineHeight: 1.45 }}>
+                Chưa đặt ADMIN_PASSWORD nên hệ thống đã tạo mật khẩu này và lưu trong cơ sở dữ liệu. Ô mật khẩu đã được điền sẵn. Đặt secret trên Cloudflare khi muốn dùng mật khẩu riêng.
+              </span>
+              <div className="copy-row" style={{ width: '100%' }}>
+                <input readOnly className="input mono" value={generatedPassword} aria-label="Mật khẩu quản trị được tạo" />
+                <CopyButton value={generatedPassword} label="mật khẩu quản trị" text="Chép" size="sm" />
+              </div>
+            </div>
+          )}
+
+          {!passwordConfigured && !generatedPassword && (
             <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
                 <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
