@@ -1,3 +1,4 @@
+import type { StoredMail } from '../shared/mail';
 import type {
   AppSettings,
   BankAccountRecord,
@@ -47,9 +48,12 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   authMe: () =>
-    requestJson<{ authenticated: boolean; app_title: string; password_configured: boolean }>(
-      '/api/auth/me',
-    ),
+    requestJson<{
+      authenticated: boolean;
+      app_title: string;
+      password_configured: boolean;
+      generated_admin_password: string | null;
+    }>('/api/auth/me'),
 
   login: (password: string) =>
     requestJson<{ ok: boolean }>('/api/auth/login', {
@@ -111,13 +115,19 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
-  listInboundEvents: (params: { channel?: string; status?: string; limit?: number } = {}) => {
+  listInboundEvents: (
+    params: { channel?: string; status?: string; limit?: number; view?: 'summary' | 'full' } = {},
+  ) => {
     const qs = new URLSearchParams();
     if (params.channel) qs.set('channel', params.channel);
     if (params.status) qs.set('status', params.status);
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.view) qs.set('view', params.view);
     return requestJson<{ data: InboundEventRecord[] }>(`/api/inbound-events?${qs.toString()}`);
   },
+
+  getInboundEvent: (id: number) =>
+    requestJson<{ data: InboundEventRecord; mail: StoredMail | null }>(`/api/inbound-events/${id}`),
 
   dismissInboundEvent: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/inbound-events/${id}/dismiss`, { method: 'POST' }),

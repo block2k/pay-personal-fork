@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Inbox,
+  Mail,
   FileCode2,
   Smartphone,
   Terminal,
@@ -86,10 +87,12 @@ function friendlyEventExplanation(ev: InboundEventRecord): string {
 export function InboundView({
   onTransactionCreated,
   onNavigate,
+  onOpenMail,
   refreshTrigger = 0,
 }: {
   onTransactionCreated: () => void;
   onNavigate?: (tab: string) => void;
+  onOpenMail?: (id?: number) => void;
   refreshTrigger?: number;
 }) {
   const [subTab, setSubTab] = useState<'guide' | 'sandbox' | 'events'>('guide');
@@ -603,7 +606,7 @@ export function InboundView({
                   <div style={{ display: 'flex', gap: 9, alignItems: 'flex-start' }}>
                     <MailCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
                     <div style={{ fontSize: '13px', lineHeight: 1.55 }}>
-                      <strong>Ưu điểm khi dùng Email ngân hàng (Cake, ACB, Timo, VCB...):</strong> Hoạt động hoàn toàn tự động 24/7 trên mây kể cả khi điện thoại tắt máy hoặc hết pin. Mã xác nhận của Gmail sẽ tự động hiện ngay trên đầu trang này để bạn bấm duyệt.
+                      <strong>Ưu điểm khi dùng Email ngân hàng (Cake, ACB, Timo, VCB...):</strong> Hoạt động hoàn toàn tự động 24/7 trên mây kể cả khi điện thoại tắt máy hoặc hết pin. Mã xác nhận của Gmail sẽ tự động hiện ngay trên đầu trang này để bạn bấm duyệt. Thư đã gửi vào được đọc lại trong <strong>Hộp thư đến</strong>.
                     </div>
                   </div>
                 </div>
@@ -1208,6 +1211,12 @@ export function InboundView({
                 <option value="skipped">Bỏ qua (tin rỗng / quảng cáo)</option>
               </select>
 
+              {onOpenMail ? (
+                <button type="button" className="btn btn-sm" onClick={() => onOpenMail()}>
+                  <Mail size={13} aria-hidden="true" />
+                  <span>Mở hộp thư</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -1258,6 +1267,11 @@ export function InboundView({
                         {ev.transaction_id && (
                           <span className="badge badge-success mono">GD #{ev.transaction_id}</span>
                         )}
+                        {ev.channel === 'email' && onOpenMail ? (
+                          <button type="button" className="btn btn-sm" onClick={() => onOpenMail(ev.id)}>
+                            Đọc thư
+                          </button>
+                        ) : null}
                       </div>
                     </div>
                   );
@@ -1309,11 +1323,18 @@ export function InboundView({
                             <StatusBadge status={ev.status} />
                           </td>
                           <td style={{ fontSize: '12.5px', color: 'var(--ink-muted)' }}>
-                            {ev.transaction_id ? (
-                              <span className="badge badge-success mono">Đã tạo GD #{ev.transaction_id}</span>
-                            ) : (
-                              friendlyEventExplanation(ev)
-                            )}
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+                              {ev.transaction_id ? (
+                                <span className="badge badge-success mono">Đã tạo GD #{ev.transaction_id}</span>
+                              ) : (
+                                friendlyEventExplanation(ev)
+                              )}
+                              {ev.channel === 'email' && onOpenMail ? (
+                                <button type="button" className="btn btn-sm" onClick={() => onOpenMail(ev.id)}>
+                                  Đọc thư
+                                </button>
+                              ) : null}
+                            </div>
                           </td>
                         </tr>
                       );

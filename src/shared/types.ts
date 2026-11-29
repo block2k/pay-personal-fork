@@ -58,6 +58,7 @@ export interface InboundEventRecord {
   subject: string | null;
   preview: string | null;
   payload_json: string | null;
+  has_body?: boolean;
   error_message: string | null;
   transaction_id: number | null;
   received_at: string;
