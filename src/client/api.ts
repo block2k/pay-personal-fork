@@ -2,6 +2,8 @@ import type { StoredMail } from '../shared/mail';
 import type {
   AppSettings,
   BankAccountRecord,
+  CatalogFieldMapping,
+  CatalogItem,
   DashboardSummary,
   EdgeCapabilities,
   InboundEventRecord,
@@ -283,6 +285,47 @@ export const api = {
         transactions: TransactionRecord[];
       };
     }>(`/api/staff/feed?staff_token=${encodeURIComponent(staffToken)}`),
+
+  getCatalogItems: () =>
+    requestJson<{
+      data: {
+        items: CatalogItem[];
+        remote_count: number;
+        preset_count: number;
+        api_configured: boolean;
+        catalog_mapping?: CatalogFieldMapping;
+        source_error: string | null;
+      };
+    }>('/api/catalog/items'),
+
+  testCatalogApi: (payload: {
+    url?: string;
+    api_key?: string;
+    mapping?: Partial<CatalogFieldMapping>;
+    raw_json?: string;
+  }) =>
+    requestJson<{
+      data: {
+        items: CatalogItem[];
+        count: number;
+        detected_array_paths: string[];
+        sample_keys: string[];
+        raw_sample: Record<string, unknown>[];
+      };
+    }>('/api/catalog/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  fetchLogoAsDataUrl: (url: string) =>
+    requestJson<{
+      data: {
+        data_url: string;
+      };
+    }>('/api/settings/fetch-logo', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
 
   testTelegram: () =>
     requestJson<{ data: { ok: boolean; description?: string } }>('/api/settings/test-telegram', {

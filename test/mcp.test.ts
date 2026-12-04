@@ -114,7 +114,7 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     const getInfo = await worker.fetch(new Request('http://localhost/mcp'), env);
     expect(getInfo.status).toBe(200);
     const infoJson = (await getInfo.json()) as { tools_count: number };
-    expect(infoJson.tools_count).toBe(18);
+    expect(infoJson.tools_count).toBe(21);
 
     const getSse = await worker.fetch(
       new Request('http://localhost/mcp', { headers: { Accept: 'text/event-stream' } }),
@@ -201,9 +201,9 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     expect(batchRes.status).toBe(200);
     const batchJson = (await batchRes.json()) as Array<{ id: string; result: Record<string, unknown[]> }>;
     expect(batchJson).toHaveLength(3);
-    expect(batchJson[0].result.tools).toHaveLength(18);
-    expect(batchJson[1].result.resources).toHaveLength(6);
-    expect(batchJson[2].result.prompts).toHaveLength(3);
+    expect(batchJson[0].result.tools).toHaveLength(21);
+    expect(batchJson[1].result.resources).toHaveLength(7);
+    expect(batchJson[2].result.prompts).toHaveLength(4);
 
     const promptRes = await callMcp(env, mcpKey, {
       jsonrpc: '2.0',
@@ -402,5 +402,126 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
       result: { structuredContent: { webhooks: Array<{ secret_key: string | null }> } };
     };
     expect(whJson.result.structuredContent.webhooks[0].secret_key).toBe('***');
+
+    // Catalog write tools also blocked when mcp_allow_write = false
+    const blockedCat = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 23,
+      method: 'tools/call',
+      params: {
+        name: 'configure_catalog_api',
+        arguments: { sample_json: [{ ten: 'Cà phê', gia: 25000 }] },
+      },
+    });
+    expect(((await blockedCat.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+  });
+
+  it('supports MCP catalog inspection, JSON mapping configuration, preset management, resource, and prompt', async () => {
+    // Store catalog_api_key so we verify get_product_catalog NEVER leaks it
+    await worker.fetch(
+      new Request('http://localhost/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          catalog_api_key: 'super-secret-catalog-key',
+        }),
+      }),
+      env,
+    );
+
+    // 1. configure_catalog_api: inspect raw Shopify-like sample JSON & save custom mapping
+    const configRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: {
+        name: 'configure_catalog_api',
+        arguments: {
+          sample_json: {
+            danh_sach: [
+              { id: 'A1', ten_sp: 'Trà sữa Ô Long', variants: [{ price: 38, sku: 'OL01' }] },
+            ],
+          },
+          mapping: {
+            preset: 'custom',
+            items_path: 'danh_sach',
+            name_path: 'ten_sp',
+            price_path: 'variants.0.price',
+            sku_path: 'variants.0.sku',
+            price_multiplier: 1000,
+          },
+          save: true,
+        },
+      },
+    });
+    const configData = ((await configRes.json()) as {
+      result: {
+        structuredContent: {
+          saved: boolean;
+          has_catalog_api_key: boolean;
+          count: number;
+          detected_array_paths: string[];
+          sample_keys: string[];
+          mapped_preview: Array<{ name: string; price: number; sku?: string }>;
+          catalog_mapping: { items_path: string; price_multiplier: number };
+        };
+      };
+    }).result.structuredContent;
+    expect(configData.saved).toBe(true);
+    expect(configData.has_catalog_api_key).toBe(true);
+    expect(JSON.stringify(configData)).not.toContain('super-secret-catalog-key');
+    expect(configData.detected_array_paths).toContain('danh_sach');
+    expect(configData.sample_keys).toContain('variants.0.price');
+    expect(configData.count).toBe(1);
+    expect(configData.mapped_preview[0]).toMatchObject({ name: 'Trà sữa Ô Long', price: 38_000, sku: 'OL01' });
+
+    // 2. manage_product_catalog: import lines + delete one
+    const manageRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 31,
+      method: 'tools/call',
+      params: {
+        name: 'manage_product_catalog',
+        arguments: {
+          action: 'import_lines',
+          lines_text: 'Cà phê sữa đá - 29k\nBánh mì pate | 25000',
+        },
+      },
+    });
+    const manageData = ((await manageRes.json()) as {
+      result: { structuredContent: { preset_count: number; preset_items: Array<{ name: string; price: number }> } };
+    }).result.structuredContent;
+    expect(manageData.preset_count).toBe(2);
+
+    // 3. get_product_catalog (read-only) returns saved mapping + preset items without exposing key
+    const getCatRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 32,
+      method: 'tools/call',
+      params: { name: 'get_product_catalog', arguments: {} },
+    });
+    const getCatText = JSON.stringify(await getCatRes.json());
+    expect(getCatText).not.toContain('super-secret-catalog-key');
+    expect(getCatText).toContain('Cà phê sữa đá');
+    expect(getCatText).toContain('variants.0.price');
+
+    // 4. Resource pay://catalog/items & Prompt chuan-hoa-api-san-pham
+    const resRead = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 33,
+      method: 'resources/read',
+      params: { uri: 'pay://catalog/items' },
+    });
+    expect(resRead.status).toBe(200);
+    expect(JSON.stringify(await resRead.json())).toContain('Cà phê sữa đá');
+
+    const promptRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 34,
+      method: 'prompts/get',
+      params: { name: 'chuan-hoa-api-san-pham', arguments: { url: 'https://shop.vn/api/menu' } },
+    });
+    expect(promptRes.status).toBe(200);
+    expect(JSON.stringify(await promptRes.json())).toContain('configure_catalog_api');
   });
 });

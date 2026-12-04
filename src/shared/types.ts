@@ -174,6 +174,59 @@ export interface AccountBalanceSummary {
   last_tx_at: string | null;
 }
 
+export type BillSeqMode = 'date_random' | 'counter' | 'random';
+
+export interface CatalogItem {
+  id: string;
+  name: string;
+  price: number;
+  sku?: string;
+  category?: string;
+  unit?: string;
+}
+
+export type CatalogMappingPreset = 'auto' | 'woocommerce' | 'shopify' | 'airtable' | 'sheets' | 'custom';
+
+export interface CatalogFieldMapping {
+  preset: CatalogMappingPreset;
+  items_path: string;
+  name_path: string;
+  price_path: string;
+  sku_path: string;
+  category_path: string;
+  unit_path: string;
+  price_multiplier: number;
+}
+
+export type ReceiptTemplateId =
+  | 'classic_thermal'
+  | 'modern_card'
+  | 'ticket_stub'
+  | 'vintage_stamp'
+  | 'luxury_frame'
+  | 'minimal_nordic'
+  | 'bold_street'
+  | 'corporate_invoice'
+  | 'pastel_ribbon'
+  | 'dark_vip';
+
+export type ReceiptFontStyle = 'sans' | 'mono' | 'serif';
+export type ReceiptDividerStyle = 'dashed' | 'dotted' | 'solid' | 'double' | 'ornament';
+export type ReceiptLogoShape = 'rounded' | 'circle' | 'square';
+
+export interface ReceiptStyleConfig {
+  template: ReceiptTemplateId;
+  accent_color: string;
+  font_style: ReceiptFontStyle;
+  header_align: 'auto' | 'center' | 'left';
+  divider_style: 'auto' | ReceiptDividerStyle;
+  show_logo: boolean;
+  logo_shape: ReceiptLogoShape;
+  logo_size: number;
+  custom_tagline: string;
+  stamp_label: string;
+}
+
 export interface AppSettings {
   ingest_api_key: string;
   ingest_hmac_secret: string;
@@ -194,6 +247,15 @@ export interface AppSettings {
   receipt_footer: string;
   qr_subtitle: string;
   qr_preset_tags: string[];
+  bill_prefix: string;
+  bill_seq_mode: BillSeqMode;
+  bill_next_seq: number;
+  catalog_api_url: string;
+  catalog_api_key: string;
+  catalog_mapping: CatalogFieldMapping;
+  catalog_preset_items: CatalogItem[];
+  receipt_logo: string;
+  receipt_style: ReceiptStyleConfig;
   mcp_enabled: boolean;
   mcp_allow_write: boolean;
   mcp_api_key: string;

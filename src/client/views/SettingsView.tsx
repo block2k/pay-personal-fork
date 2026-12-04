@@ -12,6 +12,7 @@ import {
   Save,
   Send,
   Shield,
+  ShoppingBag,
   Sparkles,
   Star,
   Store,
@@ -23,10 +24,24 @@ import {
 import type {
   AppSettings,
   BankAccountRecord,
+  BillSeqMode,
+  CatalogFieldMapping,
+  CatalogItem,
+  CatalogMappingPreset,
   EdgeCapabilities,
   ParsedTransactionResult,
 } from '../../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, VIETQR_BANKS } from '../../shared/banks';
+import {
+  buildCatalogAiPrompts,
+  CATALOG_MAPPING_PRESETS,
+  DEFAULT_CATALOG_MAPPING,
+  formatBillCode,
+  parseQuickMenuLines,
+  sanitizeBillPrefix,
+  sanitizeCatalogMapping,
+} from '../../shared/catalog';
+import { getReceiptTemplateMeta } from '../receipt-templates';
 import { formatVND } from '../../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../../shared/vn-speech';
 import { api } from '../api';
@@ -89,6 +104,32 @@ export function SettingsView({
   const [qrPresetTags, setQrPresetTags] = useState<string[]>(DEFAULT_QR_TAGS);
   const [newQrTagInput, setNewQrTagInput] = useState('');
 
+  // Bill Numbering & Product Catalog
+  const [billPrefix, setBillPrefix] = useState('HD');
+  const [billSeqMode, setBillSeqMode] = useState<BillSeqMode>('date_random');
+  const [billNextSeq, setBillNextSeq] = useState(1);
+  const [catalogApiUrl, setCatalogApiUrl] = useState('');
+  const [catalogApiKey, setCatalogApiKey] = useState('');
+  const [catalogMapping, setCatalogMapping] = useState<CatalogFieldMapping>(DEFAULT_CATALOG_MAPPING);
+  const [showCatalogKey, setShowCatalogKey] = useState(false);
+  const [catalogSourceMode, setCatalogSourceMode] = useState<'url' | 'paste_json'>('url');
+  const [pastedAiJson, setPastedAiJson] = useState('');
+  const [showMapperFields, setShowMapperFields] = useState(false);
+  const [activeAiPromptTab, setActiveAiPromptTab] = useState<'api_endpoint' | 'google_sheets' | 'extract_or_mcp'>('api_endpoint');
+  const [catalogPresetItems, setCatalogPresetItems] = useState<CatalogItem[]>([]);
+  const [newMenuItemName, setNewMenuItemName] = useState('');
+  const [newMenuItemPrice, setNewMenuItemPrice] = useState('');
+  const [bulkMenuText, setBulkMenuText] = useState('');
+  const [testingCatalog, setTestingCatalog] = useState(false);
+  const [catalogTestResult, setCatalogTestResult] = useState<{
+    count: number;
+    sample: CatalogItem[];
+    allItems: CatalogItem[];
+    detectedArrayPaths: string[];
+    sampleKeys: string[];
+    rawSample: Record<string, unknown>[];
+  } | null>(null);
+
   const [prefixes, setPrefixes] = useState<string[]>(['DH', 'ORD', 'PAY']);
   const [newPrefixInput, setNewPrefixInput] = useState('');
   const [strictWhitelist, setStrictWhitelist] = useState(true);
@@ -149,6 +190,17 @@ export function SettingsView({
     setReceiptFooter(s.receipt_footer || 'Cảm ơn Quý khách và hẹn gặp lại!');
     setQrSubtitle(s.qr_subtitle || 'Quét mã VietQR để thanh toán');
     setQrPresetTags(s.qr_preset_tags?.length ? s.qr_preset_tags : DEFAULT_QR_TAGS);
+    setBillPrefix(s.bill_prefix || 'HD');
+    setBillSeqMode(s.bill_seq_mode || 'date_random');
+    setBillNextSeq(s.bill_next_seq || 1);
+    setCatalogApiUrl(s.catalog_api_url || '');
+    setCatalogApiKey(s.catalog_api_key || '');
+    const loadedMap = s.catalog_mapping ? sanitizeCatalogMapping(s.catalog_mapping) : DEFAULT_CATALOG_MAPPING;
+    setCatalogMapping(loadedMap);
+    if (loadedMap.preset !== 'auto' || loadedMap.name_path || loadedMap.price_path || loadedMap.items_path) {
+      setShowMapperFields(true);
+    }
+    setCatalogPresetItems(Array.isArray(s.catalog_preset_items) ? s.catalog_preset_items : []);
     setPrefixes(s.order_prefixes);
     setStrictWhitelist(s.strict_email_whitelist);
     setAllowedSendersText(s.allowed_email_senders.join('\n'));
@@ -220,6 +272,14 @@ export function SettingsView({
       receiptFooter.trim() !== (settings.receipt_footer || '') ||
       qrSubtitle.trim() !== (settings.qr_subtitle || '') ||
       qrPresetTags.join(',') !== (settings.qr_preset_tags || []).join(',') ||
+      sanitizeBillPrefix(billPrefix, 'HD') !== (settings.bill_prefix || 'HD') ||
+      billSeqMode !== (settings.bill_seq_mode || 'date_random') ||
+      billNextSeq !== (settings.bill_next_seq || 1) ||
+      catalogApiUrl.trim() !== (settings.catalog_api_url || '') ||
+      catalogApiKey.trim() !== (settings.catalog_api_key || '') ||
+      JSON.stringify(sanitizeCatalogMapping(catalogMapping)) !==
+        JSON.stringify(sanitizeCatalogMapping(settings.catalog_mapping || DEFAULT_CATALOG_MAPPING)) ||
+      JSON.stringify(catalogPresetItems) !== JSON.stringify(settings.catalog_preset_items || []) ||
       prefixes.join(',') !== settings.order_prefixes.join(',') ||
       strictWhitelist !== settings.strict_email_whitelist ||
       parsedSenders.join('\n') !== settings.allowed_email_senders.join('\n') ||
@@ -239,6 +299,13 @@ export function SettingsView({
     receiptFooter,
     qrSubtitle,
     qrPresetTags,
+    billPrefix,
+    billSeqMode,
+    billNextSeq,
+    catalogApiUrl,
+    catalogApiKey,
+    catalogMapping,
+    catalogPresetItems,
     prefixes,
     strictWhitelist,
     parsedSenders,
@@ -273,6 +340,129 @@ export function SettingsView({
     setPrefixes((prev) => prev.filter((p) => p !== target));
   };
 
+  const addMenuItem = () => {
+    const cleanName = newMenuItemName.trim().slice(0, 120);
+    if (!cleanName) return;
+    const price = Math.max(0, Math.round(Number(newMenuItemPrice.replace(/\D/g, '')) || 0));
+    setCatalogPresetItems((prev) => [
+      ...prev.filter((it) => !(it.name.toLowerCase() === cleanName.toLowerCase() && it.price === price)),
+      { id: `preset-${Date.now()}`, name: cleanName, price },
+    ].slice(0, 300));
+    setNewMenuItemName('');
+    setNewMenuItemPrice('');
+  };
+
+  const importBulkMenu = () => {
+    const parsed = parseQuickMenuLines(bulkMenuText);
+    if (parsed.length === 0) {
+      notify('Chưa nhận diện được dòng món nào (VD: Cà phê sữa - 29k)', 'error');
+      return;
+    }
+    setCatalogPresetItems((prev) => {
+      const merged = [...prev];
+      const seen = new Set(prev.map((it) => `${it.name.toLowerCase()}::${it.price}`));
+      for (const item of parsed) {
+        const key = `${item.name.toLowerCase()}::${item.price}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
+        }
+      }
+      return merged.slice(0, 300);
+    });
+    setBulkMenuText('');
+    notify(`Đã thêm ${parsed.length} món / dịch vụ vào danh sách`);
+  };
+
+  const selectCatalogPreset = (preset: CatalogMappingPreset) => {
+    if (preset === 'custom') {
+      setCatalogMapping((prev) => ({ ...prev, preset: 'custom' }));
+      setShowMapperFields(true);
+      return;
+    }
+    setCatalogMapping({ ...CATALOG_MAPPING_PRESETS[preset] });
+    setShowMapperFields(preset !== 'auto');
+  };
+
+  const updateMappingField = <K extends keyof CatalogFieldMapping>(key: K, value: CatalogFieldMapping[K]) => {
+    setCatalogMapping((prev) => ({
+      ...prev,
+      preset: prev.preset === 'auto' ? 'custom' : prev.preset,
+      [key]: value,
+    }));
+  };
+
+  const handleTestCatalogApi = async () => {
+    const isPasteMode = catalogSourceMode === 'paste_json';
+    if (isPasteMode) {
+      if (!pastedAiJson.trim()) {
+        notify('Hãy dán đoạn dữ liệu JSON do AI xuất vào ô bên trên trước', 'error');
+        return;
+      }
+    } else if (!catalogApiUrl.trim()) {
+      notify('Hãy nhập đường dẫn lấy danh sách sản phẩm trước khi kiểm tra', 'error');
+      return;
+    }
+    setTestingCatalog(true);
+    setCatalogTestResult(null);
+    try {
+      const res = await api.testCatalogApi(
+        isPasteMode
+          ? { raw_json: pastedAiJson.trim(), mapping: catalogMapping }
+          : {
+              url: catalogApiUrl.trim(),
+              api_key: catalogApiKey.trim() || undefined,
+              mapping: catalogMapping,
+            },
+      );
+      const data = res.data;
+      setCatalogTestResult({
+        count: data.count,
+        sample: data.items.slice(0, 6),
+        allItems: data.items,
+        detectedArrayPaths: data.detected_array_paths,
+        sampleKeys: data.sample_keys,
+        rawSample: data.raw_sample,
+      });
+      if (data.count === 0 && (data.sample_keys.length > 0 || data.detected_array_paths.length > 0)) {
+        setShowMapperFields(true);
+        notify('Đã đọc được dữ liệu nhưng chưa khớp cột Tên món / Giá. Hãy chọn lại tên cột ở khung Ghép cột bên dưới!', 'info');
+      } else {
+        notify(`Đọc thành công: nhận diện được ${data.count} món / sản phẩm`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không kết nối được nguồn sản phẩm', 'error');
+    } finally {
+      setTestingCatalog(false);
+    }
+  };
+
+  const importTestedItemsToPreset = () => {
+    if (!catalogTestResult || catalogTestResult.allItems.length === 0) return;
+    setCatalogPresetItems((prev) => {
+      const merged = [...prev];
+      const seen = new Set(prev.map((it) => `${it.name.toLowerCase()}::${it.price}`));
+      for (const item of catalogTestResult.allItems) {
+        const key = `${item.name.toLowerCase()}::${item.price}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
+        }
+      }
+      return merged.slice(0, 300);
+    });
+    notify(`Đã nạp ${catalogTestResult.allItems.length} món vào Danh sách lưu sẵn. Nhớ bấm "Lưu toàn bộ Cài đặt" bên dưới!`);
+  };
+
+  const aiPrompts = useMemo(
+    () => buildCatalogAiPrompts(typeof window !== 'undefined' ? window.location.origin : ''),
+    [],
+  );
+  const selectedAiPrompt = useMemo(
+    () => aiPrompts.find((p) => p.id === activeAiPromptTab) || aiPrompts[0],
+    [aiPrompts, activeAiPromptTab],
+  );
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -284,6 +474,13 @@ export function SettingsView({
         receipt_footer: receiptFooter.trim(),
         qr_subtitle: qrSubtitle.trim(),
         qr_preset_tags: qrPresetTags,
+        bill_prefix: sanitizeBillPrefix(billPrefix, 'HD'),
+        bill_seq_mode: billSeqMode,
+        bill_next_seq: Math.max(1, Math.floor(Number(billNextSeq) || 1)),
+        catalog_api_url: catalogApiUrl.trim(),
+        catalog_api_key: catalogApiKey.trim(),
+        catalog_mapping: sanitizeCatalogMapping(catalogMapping),
+        catalog_preset_items: catalogPresetItems,
         order_prefixes: prefixes,
         strict_email_whitelist: strictWhitelist,
         allowed_email_senders: parsedSenders,
@@ -705,6 +902,7 @@ export function SettingsView({
       {/* Centralized D1 Settings Form */}
       <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
         {subTab === 'accounts' && (
+          <>
           <section className="panel">
             <div className="panel-header">
               <div>
@@ -827,8 +1025,577 @@ export function SettingsView({
                   </button>
                 </div>
               </div>
+
+              {settings && (
+                <div className="flat-well" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginTop: 4 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    {settings.receipt_logo && (
+                      <img
+                        src={settings.receipt_logo}
+                        alt="Logo hoá đơn hiện tại"
+                        width={38}
+                        height={38}
+                        style={{ borderRadius: 8, objectFit: 'cover', border: '1px solid var(--border-subtle)' }}
+                      />
+                    )}
+                    <div style={{ fontSize: '13px', lineHeight: 1.45 }}>
+                      <div>
+                        <strong>Mẫu hoá đơn mặc định:</strong> {getReceiptTemplateMeta(settings.receipt_style.template).name}
+                      </div>
+                      <span style={{ color: 'var(--ink-muted)', fontSize: '12px' }}>
+                        {settings.receipt_logo ? 'Đã gắn logo riêng cho hoá đơn.' : 'Chưa gắn logo riêng — có thể tự tải lên hoặc chọn từ 10 biểu tượng sẵn.'}
+                      </span>
+                    </div>
+                  </div>
+                  {onNavigate && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onNavigate('billing')}
+                    >
+                      <Sparkles size={13} aria-hidden="true" />
+                      <span>Mở trình thiết kế 10 mẫu &amp; Logo →</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </section>
+
+          <section className="panel" style={{ marginTop: 18 }}>
+            <div className="panel-header">
+              <div>
+                <h2>Số hoá đơn / Mã đơn mặc định</h2>
+                <p className="panel-sub">
+                  Cấu hình cách hệ thống tự tạo Số hoá đơn mới trong mục In hoá đơn. Chữ đầu này cũng tự động được nhận diện khi khách chuyển khoản kèm mã đơn.
+                </p>
+              </div>
+              <span className="badge badge-brand mono">
+                Mẫu: {formatBillCode(billPrefix, billSeqMode, billNextSeq)}
+              </span>
+            </div>
+
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="form-grid-3">
+                <label className="field">
+                  <span className="field-label">Chữ đầu mã hoá đơn</span>
+                  <input
+                    className="input mono"
+                    placeholder="VD: HD, BILL, CAFE"
+                    value={billPrefix}
+                    onChange={(e) => setBillPrefix(e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 10))}
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Kiểu tạo số hoá đơn</span>
+                  <select
+                    className="select"
+                    value={billSeqMode}
+                    onChange={(e) => setBillSeqMode(e.target.value as BillSeqMode)}
+                  >
+                    <option value="date_random">Theo ngày + 3 số (VD: HD0412839)</option>
+                    <option value="counter">Số thứ tự tăng dần (VD: HD0001, HD0002)</option>
+                    <option value="random">5 chữ số ngẫu nhiên (VD: HD48291)</option>
+                  </select>
+                </label>
+
+                {billSeqMode === 'counter' ? (
+                  <label className="field">
+                    <span className="field-label">Số thứ tự kế tiếp</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={9999999}
+                      className="input mono"
+                      value={billNextSeq}
+                      onChange={(e) => setBillNextSeq(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+                    />
+                  </label>
+                ) : (
+                  <div className="field">
+                    <span className="field-label">Ví dụ mã sẽ tạo</span>
+                    <div className="flat-well mono" style={{ padding: '9px 12px', fontSize: '13.5px', fontWeight: 700 }}>
+                      {formatBillCode(billPrefix, billSeqMode, billNextSeq)}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section className="panel" style={{ marginTop: 18 }}>
+            <div className="panel-header">
+              <div>
+                <h2 style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                  <ShoppingBag size={17} aria-hidden="true" />
+                  <span>Danh sách món / dịch vụ &amp; Kết nối nguồn hàng có sẵn</span>
+                </h2>
+                <p className="panel-sub">
+                  Nhân viên chỉ cần gõ tìm và bấm chọn món trong lúc tạo hoá đơn, không phải gõ lại tên và giá thủ công.
+                </p>
+              </div>
+              <span className="badge badge-neutral">
+                {catalogPresetItems.length} món đã lưu
+              </span>
+            </div>
+
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 15 }}>
+              <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: '13.5px' }}>
+                    1. Nối nguồn hàng có sẵn &amp; Ghép cột dữ liệu (Web / Google Trang tính / AI)
+                  </strong>
+                  <div className="segmented" role="tablist" aria-label="Cách lấy danh sách món">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={catalogSourceMode === 'url'}
+                      className={catalogSourceMode === 'url' ? 'is-active' : ''}
+                      onClick={() => setCatalogSourceMode('url')}
+                    >
+                      Từ đường dẫn (URL)
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={catalogSourceMode === 'paste_json'}
+                      className={catalogSourceMode === 'paste_json' ? 'is-active' : ''}
+                      onClick={() => setCatalogSourceMode('paste_json')}
+                    >
+                      Dán JSON từ AI
+                    </button>
+                  </div>
+                </div>
+
+                {catalogSourceMode === 'url' ? (
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="field-label">Đường dẫn lấy danh sách sản phẩm (catalog_api_url)</span>
+                      <input
+                        type="url"
+                        className="input mono"
+                        placeholder="https://shopcuaban.vn/api/products hoặc https://script.google.com/macros/s/.../exec"
+                        value={catalogApiUrl}
+                        onChange={(e) => setCatalogApiUrl(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="field">
+                      <label htmlFor="catalog-api-key-input" className="field-label">
+                        Mã khoá bảo mật (nếu web của bạn có yêu cầu)
+                      </label>
+                      <div className="input-with-action">
+                        <input
+                          id="catalog-api-key-input"
+                          type={showCatalogKey ? 'text' : 'password'}
+                          className="input mono"
+                          style={{ paddingRight: 36 }}
+                          placeholder="Bỏ trống nếu đường dẫn mở công khai"
+                          value={catalogApiKey}
+                          onChange={(e) => setCatalogApiKey(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="input-trailing-btn"
+                          onClick={() => setShowCatalogKey((v) => !v)}
+                          aria-label={showCatalogKey ? 'Ẩn mã khoá' : 'Hiện mã khoá'}
+                        >
+                          {showCatalogKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <label className="field">
+                    <span className="field-label">Dán đoạn dữ liệu JSON mà ChatGPT / Claude / Gemini xuất ra</span>
+                    <textarea
+                      className="textarea mono"
+                      rows={5}
+                      placeholder={'[\n  { "name": "Cà phê sữa đá", "price": 29000, "sku": "CF01", "unit": "Ly" },\n  { "name": "Trà đào cam sả", "price": 35000, "sku": "TD02", "unit": "Ly" }\n]'}
+                      value={pastedAiJson}
+                      onChange={(e) => setPastedAiJson(e.target.value)}
+                    />
+                  </label>
+                )}
+
+                <div className="field">
+                  <span className="field-label">Kiểu dữ liệu nguồn (chọn nhanh hoặc tự ghép cột)</span>
+                  <div className="chip-group">
+                    {(
+                      [
+                        ['auto', 'Tự nhận diện'],
+                        ['sheets', 'Google Trang tính'],
+                        ['woocommerce', 'WordPress / Woo'],
+                        ['shopify', 'Shopify / Haravan'],
+                        ['airtable', 'Airtable'],
+                        ['custom', 'Tự ghép cột (JSON Map)'],
+                      ] as const
+                    ).map(([presetKey, label]) => (
+                      <button
+                        key={presetKey}
+                        type="button"
+                        className={`filter-chip${catalogMapping.preset === presetKey ? ' is-active' : ''}`}
+                        onClick={() => selectCatalogPreset(presetKey)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleTestCatalogApi()}
+                    disabled={
+                      testingCatalog ||
+                      (catalogSourceMode === 'url' ? !catalogApiUrl.trim() : !pastedAiJson.trim())
+                    }
+                  >
+                    <Sparkles size={13} aria-hidden="true" />
+                    <span>
+                      {testingCatalog
+                        ? 'Đang đọc cấu trúc...'
+                        : catalogSourceMode === 'url'
+                          ? 'Kiểm tra & Đọc cấu trúc'
+                          : 'Đọc thử dữ liệu JSON'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setShowMapperFields((v) => !v)}
+                  >
+                    <span>{showMapperFields ? 'Thu gọn ghép cột' : 'Ghép cột dữ liệu (JSON Map)'}</span>
+                  </button>
+                  {catalogSourceMode === 'paste_json' && catalogTestResult && catalogTestResult.allItems.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={importTestedItemsToPreset}
+                    >
+                      <Plus size={13} aria-hidden="true" />
+                      <span>Nạp {catalogTestResult.allItems.length} món vào Menu của quán</span>
+                    </button>
+                  )}
+                  {catalogTestResult && (
+                    <span className={catalogTestResult.count > 0 ? 'badge badge-success' : 'badge badge-neutral'}>
+                      Đọc được {catalogTestResult.count} sản phẩm
+                    </span>
+                  )}
+                </div>
+
+                {showMapperFields && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                      paddingTop: 10,
+                      borderTop: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <datalist id="catalog-array-paths">
+                      {(catalogTestResult?.detectedArrayPaths || []).map((p) => (
+                        <option key={p || '__root__'} value={p}>
+                          {p || '(Mảng ở ngoài cùng)'}
+                        </option>
+                      ))}
+                    </datalist>
+                    <datalist id="catalog-sample-keys">
+                      {(catalogTestResult?.sampleKeys || []).map((k) => (
+                        <option key={k} value={k} />
+                      ))}
+                    </datalist>
+
+                    <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+                      Nếu web của bạn đặt tên cột khác (ví dụ <code className="mono">TenMon</code>,{' '}
+                      <code className="mono">GiaBan</code> hoặc lồng trong{' '}
+                      <code className="mono">variants.0.price</code>), hãy chọn tên cột tương ứng dưới đây. Bỏ trống = hệ thống tự tìm.
+                    </div>
+
+                    <div className="form-grid">
+                      <label className="field">
+                        <span className="field-label">Vị trí danh sách món (items_path)</span>
+                        <input
+                          className="input mono"
+                          list="catalog-array-paths"
+                          placeholder="Tự tìm (VD: data.items, products, records)"
+                          value={catalogMapping.items_path}
+                          onChange={(e) => updateMappingField('items_path', e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Đơn vị giá trong dữ liệu</span>
+                        <select
+                          className="select"
+                          value={String(catalogMapping.price_multiplier)}
+                          onChange={(e) => updateMappingField('price_multiplier', Number(e.target.value) || 1)}
+                        >
+                          <option value="1">Đúng số tiền VND (VD: 29000 → 29.000 đ)</option>
+                          <option value="1000">Viết tắt nghìn đồng (VD: 29 → 29.000 đ)</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="form-grid">
+                      <label className="field">
+                        <span className="field-label">Cột Tên món (name_path)</span>
+                        <input
+                          className="input mono"
+                          list="catalog-sample-keys"
+                          placeholder="Tự tìm (VD: name, title, TenMon)"
+                          value={catalogMapping.name_path}
+                          onChange={(e) => updateMappingField('name_path', e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Cột Giá bán (price_path)</span>
+                        <input
+                          className="input mono"
+                          list="catalog-sample-keys"
+                          placeholder="Tự tìm (VD: price, variants.0.price, Gia)"
+                          value={catalogMapping.price_path}
+                          onChange={(e) => updateMappingField('price_path', e.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="form-grid">
+                      <label className="field">
+                        <span className="field-label">Cột Mã món / SKU (tuỳ chọn)</span>
+                        <input
+                          className="input mono"
+                          list="catalog-sample-keys"
+                          placeholder="Tự tìm (VD: sku, code, MaSP)"
+                          value={catalogMapping.sku_path}
+                          onChange={(e) => updateMappingField('sku_path', e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Cột Nhóm hàng (tuỳ chọn)</span>
+                        <input
+                          className="input mono"
+                          list="catalog-sample-keys"
+                          placeholder="Tự tìm (VD: category, product_type)"
+                          value={catalogMapping.category_path}
+                          onChange={(e) => updateMappingField('category_path', e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Cột Đơn vị tính (tuỳ chọn)</span>
+                        <input
+                          className="input mono"
+                          list="catalog-sample-keys"
+                          placeholder="Tự tìm (VD: unit, DVT)"
+                          value={catalogMapping.unit_path}
+                          onChange={(e) => updateMappingField('unit_path', e.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    {catalogTestResult && catalogTestResult.sampleKeys.length > 0 && (
+                      <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
+                        <strong>Các cột vừa tìm thấy:</strong>{' '}
+                        {catalogTestResult.sampleKeys.slice(0, 14).map((k) => (
+                          <code key={k} className="mono" style={{ marginRight: 8 }}>
+                            {k}
+                          </code>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {catalogTestResult && catalogTestResult.sample.length > 0 && (
+                  <div className="chip-group">
+                    {catalogTestResult.sample.map((item) => (
+                      <span key={item.id} className="badge badge-neutral">
+                        {item.name} · {formatVND(item.price)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {catalogTestResult && catalogTestResult.rawSample.length > 0 && (
+                  <details className="raw-details">
+                    <summary>
+                      <span>Xem dữ liệu gốc đọc được từ nguồn (2 sản phẩm đầu)</span>
+                    </summary>
+                    <div className="raw-details-body">
+                      <pre className="code-block">{JSON.stringify(catalogTestResult.rawSample, null, 2)}</pre>
+                    </div>
+                  </details>
+                )}
+
+                <details className="raw-details">
+                  <summary>
+                    <span>
+                      Câu lệnh mẫu giao cho AI xuất JSON / Tự sửa qua MCP (Bấm chép 1 chạm)
+                    </span>
+                  </summary>
+                  <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div className="segmented" role="tablist" aria-label="Chọn mẫu câu lệnh AI">
+                        {aiPrompts.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={activeAiPromptTab === p.id}
+                            className={activeAiPromptTab === p.id ? 'is-active' : ''}
+                            onClick={() => setActiveAiPromptTab(p.id)}
+                          >
+                            {p.title}
+                          </button>
+                        ))}
+                      </div>
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => onNavigate('mcp')}
+                        >
+                          <Bot size={13} aria-hidden="true" />
+                          <span>Mở cấu hình MCP cho AI →</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+                      {selectedAiPrompt.subtitle}
+                    </p>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: '12.5px' }}>Câu lệnh gửi cho AI (ChatGPT / Claude / Cursor / Antigravity):</strong>
+                        <CopyButton value={selectedAiPrompt.prompt} label="Chép câu lệnh AI" />
+                      </div>
+                      <pre className="code-block" style={{ whiteSpace: 'pre-wrap' }}>{selectedAiPrompt.prompt}</pre>
+                    </div>
+
+                    {selectedAiPrompt.script && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <strong style={{ fontSize: '12.5px' }}>Mã Google Apps Script (dán thẳng vào Extensions → Apps Script):</strong>
+                          <CopyButton value={selectedAiPrompt.script} label="Chép mã Google Script" />
+                        </div>
+                        <pre className="code-block">{selectedAiPrompt.script}</pre>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              </div>
+
+              <div className="field">
+                <span className="field-label">2. Hoặc lưu sẵn danh sách món / dịch vụ trực tiếp tại đây</span>
+                <div className="form-grid" style={{ alignItems: 'end' }}>
+                  <label className="field">
+                    <span className="field-label">Tên món / dịch vụ</span>
+                    <input
+                      className="input"
+                      placeholder="VD: Cà phê muối"
+                      value={newMenuItemName}
+                      onChange={(e) => setNewMenuItemName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addMenuItem();
+                        }
+                      }}
+                    />
+                  </label>
+                  <div className="copy-row" style={{ alignItems: 'flex-end' }}>
+                    <label className="field" style={{ flex: 1 }}>
+                      <span className="field-label">Đơn giá (VND)</span>
+                      <input
+                        className="input mono"
+                        inputMode="numeric"
+                        placeholder="VD: 35000"
+                        value={newMenuItemPrice}
+                        onChange={(e) => setNewMenuItemPrice(e.target.value.replace(/\D/g, ''))}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addMenuItem();
+                          }
+                        }}
+                      />
+                    </label>
+                    <button type="button" className="btn" onClick={addMenuItem}>
+                      <Plus size={14} aria-hidden="true" />
+                      <span>Thêm món</span>
+                    </button>
+                  </div>
+                </div>
+
+                {catalogPresetItems.length > 0 && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                    {catalogPresetItems.map((item, idx) => (
+                      <span
+                        key={`${item.id}-${idx}`}
+                        className="badge badge-neutral"
+                        style={{ padding: '4px 8px 4px 10px', gap: 6, fontSize: '12.5px' }}
+                      >
+                        <span>
+                          {item.name} · <strong className="mono">{formatVND(item.price)}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCatalogPresetItems((prev) => prev.filter((_, pIdx) => pIdx !== idx))
+                          }
+                          aria-label={`Xoá ${item.name}`}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            color: 'inherit',
+                            padding: 0,
+                            display: 'inline-flex',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <details className="raw-details" style={{ marginTop: 8 }}>
+                  <summary>
+                    <span>Nhập nhanh nhiều món cùng lúc (mỗi dòng 1 món)</span>
+                  </summary>
+                  <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <textarea
+                      className="textarea"
+                      rows={4}
+                      placeholder={'Cà phê sữa đá - 29k\nTrà đào cam sả - 35.000\nBánh mì pate | 25000'}
+                      value={bulkMenuText}
+                      onChange={(e) => setBulkMenuText(e.target.value)}
+                    />
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={importBulkMenu}
+                        disabled={!bulkMenuText.trim()}
+                      >
+                        <Plus size={13} aria-hidden="true" />
+                        <span>Nạp danh sách vào menu</span>
+                      </button>
+                      <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
+                        Nhớ bấm <strong>Lưu toàn bộ Cài đặt</strong> bên dưới sau khi thêm món.
+                      </span>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </section>
+          </>
         )}
 
         {subTab === 'alerts' && (

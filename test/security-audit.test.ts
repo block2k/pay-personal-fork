@@ -3,6 +3,9 @@ import worker from '../src/worker/index';
 import { signAdminSession } from '../src/worker/crypto';
 import type { Env } from '../src/worker/env';
 import { exportTransactionsCsv } from '../src/worker/db';
+import { readResponseBytesBounded } from '../src/worker/catalog-fetcher';
+import { assertAllowedWebhookUrl } from '../src/worker/dispatcher';
+import { decodeHtmlEntities } from '../src/worker/parser';
 import { RealtimeHub } from '../src/worker/realtime';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 
@@ -418,5 +421,92 @@ describe('Security Audit Regression Suite (F-001 .. F-005)', () => {
     const csv = await exportTransactionsCsv(env.DB, {});
     expect(csv).toContain("'\n=CMD()");
     expect(csv).toContain("' =SUM(A1:A2)");
+  });
+});
+
+describe('Security Audit Regression Suite Phase 2 (F-001 .. F-009)', () => {
+  let env: Env;
+  let adminCookie: string;
+
+  beforeEach(async () => {
+    env = {
+      DB: createMemoryD1(),
+      ADMIN_PASSWORD: 'AuditAdminPass!2026',
+      SESSION_SECRET: 'AuditSessionSecret_2026',
+      INGEST_SECRET: 'pp_live_audit_ingest_2026',
+      ALLOW_LOCAL_WEBHOOKS: 'false',
+    };
+    adminCookie = await loginAndGetCookie(env);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('F-001: hides generated_admin_password from unauthenticated /api/auth/me once claimed by first login', async () => {
+    const freshEnv: Env = { DB: createMemoryD1() };
+
+    const beforeClaim = await worker.fetch(new Request('http://localhost/api/auth/me'), freshEnv);
+    expect(beforeClaim.status).toBe(200);
+    const beforeJson = (await beforeClaim.json()) as { generated_admin_password: string | null };
+    expect(beforeJson.generated_admin_password).toMatch(/^pp_/);
+
+    // First successful login claims the bootstrap password
+    await loginAndGetCookie(freshEnv, beforeJson.generated_admin_password!);
+
+    const afterClaim = await worker.fetch(new Request('http://localhost/api/auth/me'), freshEnv);
+    expect(afterClaim.status).toBe(200);
+    const afterJson = (await afterClaim.json()) as {
+      authenticated: boolean;
+      generated_admin_password: string | null;
+    };
+    expect(afterJson.authenticated).toBe(false);
+    expect(afterJson.generated_admin_password).toBeNull();
+  });
+
+  it('F-004: safely decodes huge numeric HTML entities without throwing RangeError', () => {
+    expect(() => decodeHtmlEntities('&#9999999999; &#xFFFFFFFF; &amp; &#65;')).not.toThrow();
+    expect(decodeHtmlEntities('&#9999999999; &#xFFFFFFFF; &amp; &#65;')).toBe('  & A');
+  });
+
+  it('F-007/F-008/F-009: enforces streaming byte cap, WS query param sanitization, and IPv6 SSRF guards', async () => {
+    // 1. Streaming byte limit without Content-Length
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(600_000));
+        controller.enqueue(new Uint8Array(600_000));
+        controller.close();
+      },
+    });
+    await expect(readResponseBytesBounded(new Response(hugeStream), 1024 * 1024, 'Too big')).rejects.toThrow('Too big');
+
+    // 2. IPv6 SIIT / 6to4 / documentation SSRF guards
+    expect(() => assertAllowedWebhookUrl('https://[::ffff:0:127.0.0.1]/hook', false)).toThrow();
+    expect(() => assertAllowedWebhookUrl('https://[2002:7f00:0001::1]/hook', false)).toThrow();
+    expect(() => assertAllowedWebhookUrl('https://[2001:db8::1]/hook', false)).toThrow();
+
+    // 3. WebSocket query param spoofing stripped for admin auth
+    let forwardedUrl = '';
+    const mockStub = {
+      fetch: vi.fn(async (req: Request) => {
+        forwardedUrl = req.url;
+        return new Response('ok', { status: 200 });
+      }),
+    };
+    const wsEnv: Env = {
+      ...env,
+      REALTIME_HUB: {
+        getByName: () => mockStub as unknown as DurableObjectStub<RealtimeHub>,
+      } as unknown as DurableObjectNamespace<RealtimeHub>,
+    };
+    const wsRes = await worker.fetch(
+      new Request('http://localhost/api/realtime/ws?role=staff&banks=VCB', {
+        headers: { Cookie: adminCookie, Upgrade: 'websocket' },
+      }),
+      wsEnv,
+    );
+    expect(wsRes.status).toBe(200);
+    expect(new URL(forwardedUrl).searchParams.get('role')).toBe('admin');
+    expect(new URL(forwardedUrl).searchParams.get('banks')).toBeNull();
   });
 });

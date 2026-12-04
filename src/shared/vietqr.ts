@@ -111,3 +111,29 @@ export function buildVietQRImageUrl(params: {
 export function formatVND(amount: number | string | null | undefined): string {
   return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(Number(amount) || 0);
 }
+
+/**
+ * Returns up to 4 smart thousand-VND multiples when the user types a short prefix
+ * (e.g. 35 -> [35_000, 350_000, 3_500_000, 35_000_000]; 125 -> [125_000, 1_250_000, 12_500_000, 125_000_000]).
+ * Returns [] once a normal full amount (>= 10_000 aligned to 1_000) or 0 is already chosen.
+ */
+export function getSmartVndSuggestions(rawAmount: number): number[] {
+  const n = Math.floor(Number(rawAmount) || 0);
+  if (n <= 0) return [];
+  if (n >= 10_000 && (n >= 100_000 || n % 1_000 === 0)) return [];
+
+  const multipliers = [10, 100, 1_000, 10_000, 100_000, 1_000_000];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const m of multipliers) {
+    const candidate = n * m;
+    if (candidate >= 1_000 && candidate <= 500_000_000 && candidate % 1_000 === 0 && candidate !== n) {
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        out.push(candidate);
+        if (out.length === 4) break;
+      }
+    }
+  }
+  return out;
+}

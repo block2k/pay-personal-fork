@@ -19,15 +19,12 @@ export function decodeHtmlEntities(str: string): string {
     yacute: 'ý', mdash: '—', ndash: '–', hellip: '…',
   };
 
+  const safeCodePointToChar = (code: number): string =>
+    Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+
   return str
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
+    .replace(/&#(\d+);/g, (_, dec) => safeCodePointToChar(Number.parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => safeCodePointToChar(Number.parseInt(hex, 16)))
     .replace(/&([a-zA-Z]+);/g, (m, name) =>
       Object.prototype.hasOwnProperty.call(entities, name) ? entities[name] : m,
     );

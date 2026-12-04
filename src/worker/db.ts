@@ -2,6 +2,8 @@ import type {
   AccountBalanceSummary,
   AppSettings,
   BankAccountRecord,
+  BillSeqMode,
+  CatalogItem,
   DashboardSummary,
   InboundEventRecord,
   PaymentLinkRecord,
@@ -12,7 +14,17 @@ import type {
   WebhookRule,
 } from '../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
+import {
+  DEFAULT_CATALOG_MAPPING,
+  DEFAULT_RECEIPT_STYLE,
+  normalizeCatalogPayload,
+  sanitizeBillPrefix,
+  sanitizeCatalogMapping,
+  sanitizeReceiptLogoDataUrl,
+  sanitizeReceiptStyle,
+} from '../shared/catalog';
 import { generateRandomSecret, sha256Hex } from './crypto';
+import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
 
 const initializedDbs = new WeakSet<object>();
@@ -303,6 +315,7 @@ export interface RuntimeSecrets {
   adminPassword: string;
   sessionSecret: string;
   adminPasswordGenerated: boolean;
+  adminPasswordClaimed: boolean;
 }
 
 async function readOrCreateSetting(db: D1Database, key: string, create: () => string): Promise<string> {
@@ -318,6 +331,14 @@ async function readOrCreateSetting(db: D1Database, key: string, create: () => st
   return stored?.trim() || created;
 }
 
+export async function markGeneratedAdminPasswordClaimed(db: D1Database): Promise<void> {
+  await ensureSchema(db);
+  await db
+    .prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+    .bind('generated_admin_password_claimed', 'true', new Date().toISOString())
+    .run();
+}
+
 /** Admin password and session key: env when set, otherwise generated once and kept in D1 (bound to pass digest). */
 export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<RuntimeSecrets> {
   await ensureSchema(db);
@@ -330,17 +351,23 @@ export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<R
       adminPassword: envAdmin,
       sessionSecret: `${baseSecret}:${passDigest}`,
       adminPasswordGenerated: false,
+      adminPasswordClaimed: false,
     };
   }
 
   const adminPassword = await readOrCreateSetting(db, 'generated_admin_password', () =>
     generateRandomSecret('pp_', 12),
   );
+  const claimedRow = await db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .bind('generated_admin_password_claimed')
+    .first<string>('value');
   const passDigest = await sha256Hex(`admin-pass-bind:${adminPassword}`);
   return {
     adminPassword,
     sessionSecret: `${baseSecret}:${passDigest}`,
     adminPasswordGenerated: true,
+    adminPasswordClaimed: claimedRow === 'true',
   };
 }
 
@@ -376,7 +403,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
 
   const prefixes = map.has('order_prefixes')
     ? parseJsonArray(map.get('order_prefixes'))
-    : ['DH', 'ORD', 'PAY', 'TT'];
+    : ['DH', 'HD', 'ORD', 'PAY', 'TT'];
 
   const allowedSenders = map.has('allowed_email_senders')
     ? parseJsonArray(map.get('allowed_email_senders'))
@@ -414,10 +441,47 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     if (storedMcp) mcpApiKey = storedMcp;
   }
 
+  const billPrefix = sanitizeBillPrefix(map.get('bill_prefix'), 'HD');
+  const rawBillMode = map.get('bill_seq_mode');
+  const billSeqMode: BillSeqMode =
+    rawBillMode === 'counter' || rawBillMode === 'random' || rawBillMode === 'date_random'
+      ? rawBillMode
+      : 'date_random';
+  const rawNextSeq = Number(map.get('bill_next_seq') || 1);
+  const billNextSeq = Number.isFinite(rawNextSeq) ? Math.max(1, Math.floor(rawNextSeq)) : 1;
+
+  let catalogPresetItems: CatalogItem[] = [];
+  if (map.has('catalog_preset_items')) {
+    try {
+      catalogPresetItems = normalizeCatalogPayload(JSON.parse(map.get('catalog_preset_items') || '[]'));
+    } catch {
+      catalogPresetItems = [];
+    }
+  }
+
+  let catalogMapping = DEFAULT_CATALOG_MAPPING;
+  if (map.has('catalog_mapping')) {
+    try {
+      catalogMapping = sanitizeCatalogMapping(JSON.parse(map.get('catalog_mapping') || '{}'));
+    } catch {
+      catalogMapping = DEFAULT_CATALOG_MAPPING;
+    }
+  }
+
+  let receiptStyle = DEFAULT_RECEIPT_STYLE;
+  if (map.has('receipt_style')) {
+    try {
+      receiptStyle = sanitizeReceiptStyle(JSON.parse(map.get('receipt_style') || '{}'));
+    } catch {
+      receiptStyle = DEFAULT_RECEIPT_STYLE;
+    }
+  }
+  const receiptLogo = sanitizeReceiptLogoDataUrl(map.get('receipt_logo'));
+
   return {
     ingest_api_key: apiKey,
     ingest_hmac_secret: hmacSecret,
-    order_prefixes: prefixes.length > 0 ? prefixes : ['DH'],
+    order_prefixes: prefixes.length > 0 ? prefixes : ['DH', billPrefix],
     strict_email_whitelist: map.has('strict_email_whitelist')
       ? map.get('strict_email_whitelist') === 'true'
       : true,
@@ -440,6 +504,15 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     qr_preset_tags: map.has('qr_preset_tags')
       ? parseJsonArray(map.get('qr_preset_tags'))
       : ['THANH TOAN', 'BAN 01', 'BAN 02', 'MANG VE'],
+    bill_prefix: billPrefix,
+    bill_seq_mode: billSeqMode,
+    bill_next_seq: billNextSeq,
+    catalog_api_url: map.get('catalog_api_url') ?? '',
+    catalog_api_key: map.get('catalog_api_key') ?? '',
+    catalog_mapping: catalogMapping,
+    catalog_preset_items: catalogPresetItems,
+    receipt_logo: receiptLogo,
+    receipt_style: receiptStyle,
     mcp_enabled: map.has('mcp_enabled') ? map.get('mcp_enabled') === 'true' : true,
     mcp_allow_write: map.has('mcp_allow_write') ? map.get('mcp_allow_write') === 'true' : true,
     mcp_api_key: mcpApiKey,
@@ -569,6 +642,71 @@ export async function updateSettings(
       ),
     ).slice(0, 20);
     entries.push(['qr_preset_tags', JSON.stringify(cleanTags)]);
+  }
+  if (patch.bill_prefix !== undefined) {
+    const cleanBillPrefix = sanitizeBillPrefix(patch.bill_prefix, '');
+    if (!cleanBillPrefix) {
+      throw new Error('Tiền tố số hoá đơn chỉ gồm chữ cái không dấu hoặc số (tối đa 10 ký tự)');
+    }
+    entries.push(['bill_prefix', cleanBillPrefix]);
+    if (patch.order_prefixes === undefined) {
+      const current = await getSettings(db, env);
+      if (!current.order_prefixes.includes(cleanBillPrefix)) {
+        entries.push(['order_prefixes', JSON.stringify([...current.order_prefixes, cleanBillPrefix])]);
+      }
+    }
+  }
+  if (patch.bill_seq_mode !== undefined) {
+    if (patch.bill_seq_mode !== 'date_random' && patch.bill_seq_mode !== 'counter' && patch.bill_seq_mode !== 'random') {
+      throw new Error('Kiểu tạo số hoá đơn không hợp lệ');
+    }
+    entries.push(['bill_seq_mode', patch.bill_seq_mode]);
+  }
+  if (patch.bill_next_seq !== undefined) {
+    const seq = Math.floor(Number(patch.bill_next_seq));
+    if (!Number.isFinite(seq) || seq < 1 || seq > 9_999_999) {
+      throw new Error('Số thứ tự hoá đơn tiếp theo phải nằm trong khoảng 1 đến 9.999.999');
+    }
+    entries.push(['bill_next_seq', String(seq)]);
+  }
+  if (patch.catalog_api_url !== undefined) {
+    const cleanCatalogUrl = String(patch.catalog_api_url || '').trim().slice(0, 500);
+    if (cleanCatalogUrl) {
+      assertAllowedWebhookUrl(cleanCatalogUrl, env.ALLOW_LOCAL_WEBHOOKS === 'true');
+    }
+    entries.push(['catalog_api_url', cleanCatalogUrl]);
+  }
+  if (patch.catalog_api_key !== undefined) {
+    entries.push(['catalog_api_key', String(patch.catalog_api_key || '').trim().slice(0, 512)]);
+  }
+  if (patch.catalog_mapping !== undefined) {
+    entries.push(['catalog_mapping', JSON.stringify(sanitizeCatalogMapping(patch.catalog_mapping))]);
+  }
+  if (patch.catalog_preset_items !== undefined) {
+    if (!Array.isArray(patch.catalog_preset_items)) {
+      throw new Error('Danh sách món / dịch vụ phải là một mảng');
+    }
+    const cleanItems = normalizeCatalogPayload(patch.catalog_preset_items).slice(0, 300);
+    entries.push(['catalog_preset_items', JSON.stringify(cleanItems)]);
+  }
+  if (patch.receipt_logo !== undefined) {
+    if (typeof patch.receipt_logo !== 'string') {
+      throw new Error('Dữ liệu logo hoá đơn không hợp lệ');
+    }
+    const trimmedLogo = patch.receipt_logo.trim();
+    if (!trimmedLogo) {
+      entries.push(['receipt_logo', '']);
+    } else {
+      const cleanLogo = sanitizeReceiptLogoDataUrl(trimmedLogo);
+      if (!cleanLogo) {
+        throw new Error('Ảnh logo không hợp lệ hoặc vượt quá dung lượng cho phép (tối đa ~100KB PNG/JPG/WebP)');
+      }
+      entries.push(['receipt_logo', cleanLogo]);
+    }
+  }
+  if (patch.receipt_style !== undefined) {
+    const cleanStyle = sanitizeReceiptStyle(patch.receipt_style);
+    entries.push(['receipt_style', JSON.stringify(cleanStyle)]);
   }
   if (patch.mcp_enabled !== undefined) {
     entries.push(['mcp_enabled', patch.mcp_enabled ? 'true' : 'false']);

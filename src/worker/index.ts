@@ -1,6 +1,8 @@
 import QRCode from 'qrcode';
 import { findBank } from '../shared/banks';
-import type { EdgeCapabilities, TransactionRecord } from '../shared/types';
+import type { CatalogFieldMapping, EdgeCapabilities, TransactionRecord } from '../shared/types';
+import { inspectCatalogPayload } from '../shared/catalog';
+import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { generateVietQRPayload } from '../shared/vietqr';
 import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
 import {
@@ -33,6 +35,7 @@ import {
   listStaffCreditTransactions,
   listTransactions,
   listWebhooks,
+  markGeneratedAdminPasswordClaimed,
   recordLoginFailure,
   resolveRuntimeSecrets,
   updateSettings,
@@ -428,7 +431,9 @@ async function handleApiRequest(
       app_title: env.APP_TITLE || 'Pay Personal',
       password_configured: Boolean(secrets.adminPassword),
       generated_admin_password:
-        !auth.authenticated && secrets.adminPasswordGenerated ? secrets.adminPassword : null,
+        !auth.authenticated && secrets.adminPasswordGenerated && !secrets.adminPasswordClaimed
+          ? secrets.adminPassword
+          : null,
       turnstile_site_key: env.TURNSTILE_SITE_KEY?.trim() || null,
       edge_capabilities: getEdgeCapabilities(env),
     });
@@ -473,6 +478,9 @@ async function handleApiRequest(
       return json({ error: 'Mật khẩu quản trị không chính xác' }, 401);
     }
     await clearLoginFailures(env.DB, clientIp);
+    if (secrets.adminPasswordGenerated && !secrets.adminPasswordClaimed) {
+      await markGeneratedAdminPasswordClaimed(env.DB);
+    }
     const token = await signAdminSession(secrets.sessionSecret);
     const isSecure = url.protocol === 'https:';
     const cookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${isSecure ? '; Secure' : ''}`;
@@ -688,13 +696,16 @@ async function handleApiRequest(
       return json({ error: 'Chưa gắn Durable Object REALTIME_HUB trong cấu hình Worker' }, 503);
     }
     const stub = env.REALTIME_HUB.getByName('default');
+    const hubUrl = new URL(request.url);
+    hubUrl.searchParams.delete('role');
+    hubUrl.searchParams.delete('banks');
     if (!isAdmin && staff.ok) {
-      const staffUrl = new URL(request.url);
-      staffUrl.searchParams.set('role', 'staff');
-      staffUrl.searchParams.set('banks', staff.allowedBanks.join(','));
-      return stub.fetch(new Request(staffUrl.toString(), request));
+      hubUrl.searchParams.set('role', 'staff');
+      hubUrl.searchParams.set('banks', staff.allowedBanks.join(','));
+    } else {
+      hubUrl.searchParams.set('role', 'admin');
     }
-    return stub.fetch(request);
+    return stub.fetch(new Request(hubUrl.toString(), request));
   }
 
   if (method === 'GET' && path === '/api/tts') {
@@ -1131,6 +1142,97 @@ async function handleApiRequest(
     };
     const res = await sendTelegramTransactionAlert(settings, sampleTx);
     return json({ data: res }, res.ok ? 200 : 400);
+  }
+
+  // Product / Service Catalog API (SSRF-protected remote sync + JSON mapping + saved preset menu)
+  if (method === 'GET' && path === '/api/catalog/items') {
+    const settings = await getSettings(env.DB, env);
+    return json({ data: await loadMergedCatalog(settings, allowLocal) });
+  }
+
+  if (method === 'POST' && path === '/api/catalog/test') {
+    const body = await readJsonBody<{
+      url?: string;
+      api_key?: string;
+      mapping?: Partial<CatalogFieldMapping>;
+      raw_json?: string;
+    }>(request, 256 * 1024);
+    try {
+      let rawPayload: unknown;
+      if (typeof body.raw_json === 'string' && body.raw_json.trim()) {
+        try {
+          rawPayload = JSON.parse(body.raw_json);
+        } catch {
+          return json({ error: 'Nội dung JSON dán vào chưa đúng định dạng JSON hợp lệ' }, 400);
+        }
+      } else {
+        const cleanUrl = String(body.url || '').trim();
+        let apiKey = typeof body.api_key === 'string' ? body.api_key : '';
+        if (body.api_key === undefined && cleanUrl) {
+          const settings = await getSettings(env.DB, env);
+          if (cleanUrl === settings.catalog_api_url) {
+            apiKey = settings.catalog_api_key;
+          }
+        }
+        rawPayload = await fetchRemoteCatalogPayload(cleanUrl, apiKey, allowLocal);
+      }
+      const report = inspectCatalogPayload(rawPayload, body.mapping);
+      return json({ data: report });
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'Không kết nối được API danh sách sản phẩm' },
+        400,
+      );
+    }
+  }
+
+  if (method === 'POST' && path === '/api/settings/fetch-logo') {
+    const body = await readJsonBody<{ url?: string }>(request, 8 * 1024);
+    const cleanUrl = String(body.url || '').trim();
+    if (!cleanUrl) {
+      return json({ error: 'Vui lòng nhập đường dẫn ảnh logo (https://...)' }, 400);
+    }
+    try {
+      assertAllowedWebhookUrl(cleanUrl, allowLocal);
+      const res = await fetch(cleanUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'image/png,image/jpeg,image/webp,image/*',
+          'User-Agent': 'PayPersonal-LogoFetcher/1.0',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        return json({ error: 'Không hỗ trợ chuyển hướng (redirect) khi tải logo' }, 400);
+      }
+      if (!res.ok) {
+        return json({ error: `Không tải được ảnh (mã lỗi ${res.status})` }, 400);
+      }
+      const rawMime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp' && mime !== 'image/gif') {
+        return json({ error: 'Chỉ hỗ trợ ảnh PNG, JPG, WebP hoặc GIF trực tiếp' }, 400);
+      }
+      const bytes = await readResponseBytesBounded(
+        res,
+        1.5 * 1024 * 1024,
+        'Ảnh logo phải nhỏ hơn 1.5 MB',
+      );
+      if (bytes.byteLength === 0) {
+        return json({ error: 'Ảnh logo phải nhỏ hơn 1.5 MB' }, 400);
+      }
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      return json({ data: { data_url: `data:${mime};base64,${btoa(bin)}` } });
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'Không tải được ảnh logo từ đường dẫn này' },
+        400,
+      );
+    }
   }
 
   if (method === 'POST' && path === '/api/settings/test-ai') {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   Link2,
@@ -11,11 +11,25 @@ import {
 } from 'lucide-react';
 import type { BankAccountRecord, PaymentLinkRecord } from '../../shared/types';
 import { VIETQR_BANKS } from '../../shared/banks';
-import { formatVND } from '../../shared/vietqr';
+import { formatVND, getSmartVndSuggestions } from '../../shared/vietqr';
+import { amountToVietnameseWords } from '../../shared/vn-speech';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
 import { BankBadge, formatShortDateTime, StatusBadge } from './DashboardView';
 import type { SettingsSection } from './SettingsView';
+
+const QUICK_ORDER_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
+  { label: 'Khách tự điền (0đ)', value: 0 },
+  { label: '20k', value: 20_000 },
+  { label: '50k', value: 50_000 },
+  { label: '100k', value: 100_000 },
+  { label: '150k', value: 150_000 },
+  { label: '200k', value: 200_000 },
+  { label: '300k', value: 300_000 },
+  { label: '500k', value: 500_000 },
+  { label: '1 triệu', value: 1_000_000 },
+  { label: '2 triệu', value: 2_000_000 },
+];
 
 export function PaymentLinksView({
   refreshTrigger = 0,
@@ -37,6 +51,7 @@ export function PaymentLinksView({
   const [customerName, setCustomerName] = useState('');
   const [orderCode, setOrderCode] = useState(() => `PAY${Math.floor(100000 + Math.random() * 900000)}`);
   const [expectedAmount, setExpectedAmount] = useState(150_000);
+  const [amountInput, setAmountInput] = useState('150.000');
   const [expiresMinutes, setExpiresMinutes] = useState<string>('60');
   const [bankCode, setBankCode] = useState('TPB');
   const [accountNumber, setAccountNumber] = useState('');
@@ -44,6 +59,41 @@ export function PaymentLinksView({
 
   const { notify } = useToast();
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const applyAmount = (val: number) => {
+    const safe = Math.max(0, Math.floor(Number(val) || 0));
+    setExpectedAmount(safe);
+    setAmountInput(safe === 0 ? '0' : safe.toLocaleString('vi-VN'));
+  };
+
+  const handleAmountInputChange = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 11);
+    if (!digits) {
+      setAmountInput('');
+      setExpectedAmount(0);
+      return;
+    }
+    const num = Number(digits);
+    setExpectedAmount(num);
+    setAmountInput(num === 0 ? '0' : num.toLocaleString('vi-VN'));
+  };
+
+  const smartSuggestions = useMemo(() => getSmartVndSuggestions(expectedAmount), [expectedAmount]);
+
+  const recentCustomAmounts = useMemo(() => {
+    const presetSet = new Set(QUICK_ORDER_AMOUNTS.map((item) => item.value));
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const item of links) {
+      const amt = Math.round(Number(item.expected_amount || 0));
+      if (amt > 0 && !presetSet.has(amt) && !seen.has(amt)) {
+        seen.add(amt);
+        out.push(amt);
+        if (out.length === 3) break;
+      }
+    }
+    return out;
+  }, [links]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -239,27 +289,89 @@ export function PaymentLinksView({
               </div>
 
               <label className="field">
-                <span className="field-label">Số tiền cần thu (VND — nhập 0 nếu khách tự điền)</span>
-                <input
-                  type="number"
-                  min={0}
-                  step={1000}
-                  className="input mono"
-                  value={expectedAmount}
-                  onChange={(e) => setExpectedAmount(Math.max(0, Number(e.target.value)))}
-                />
+                <span className="field-label">Thời hạn thanh toán</span>
+                <select className="select" value={expiresMinutes} onChange={(e) => setExpiresMinutes(e.target.value)}>
+                  <option value="15">15 phút</option>
+                  <option value="60">1 giờ</option>
+                  <option value="1440">24 giờ</option>
+                  <option value="">Không giới hạn</option>
+                </select>
               </label>
             </div>
 
-            <label className="field" style={{ maxWidth: 260 }}>
-              <span className="field-label">Thời hạn thanh toán</span>
-              <select className="select" value={expiresMinutes} onChange={(e) => setExpiresMinutes(e.target.value)}>
-                <option value="15">15 phút</option>
-                <option value="60">1 giờ</option>
-                <option value="1440">24 giờ</option>
-                <option value="">Không giới hạn</option>
-              </select>
-            </label>
+            <div className="field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label htmlFor="order-expected-amount" className="field-label">
+                  Số tiền cần thu (VND — nhập 0 nếu khách tự điền)
+                </label>
+                <strong className="amount-credit mono" style={{ fontSize: '13.5px' }}>
+                  {expectedAmount > 0 ? formatVND(expectedAmount) : 'Khách tự điền số tiền'}
+                </strong>
+              </div>
+              <input
+                id="order-expected-amount"
+                type="text"
+                inputMode="numeric"
+                className="input mono"
+                placeholder="0 — để trống hoặc nhập 0 nếu khách tự điền"
+                value={amountInput}
+                onChange={(e) => handleAmountInputChange(e.target.value)}
+              />
+              {expectedAmount >= 1_000 && (
+                <div style={{ fontSize: '12px', color: 'var(--emerald-ink)', fontWeight: 600 }}>
+                  Bằng chữ: {amountToVietnameseWords(expectedAmount)}
+                </div>
+              )}
+              {smartSuggestions.length > 0 && (
+                <div
+                  className="chip-group"
+                  style={{ alignItems: 'center', marginTop: 2 }}
+                  role="group"
+                  aria-label="Gợi ý mệnh giá theo số đang nhập"
+                >
+                  <span style={{ fontSize: '12px', color: 'var(--ink-muted)', fontWeight: 600 }}>
+                    Gợi ý nhanh:
+                  </span>
+                  {smartSuggestions.map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className="filter-chip is-active"
+                      onClick={() => applyAmount(val)}
+                    >
+                      {formatVND(val)}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div
+                className="chip-group"
+                style={{ marginTop: 2 }}
+                role="group"
+                aria-label="Chọn nhanh số tiền phổ biến"
+              >
+                {QUICK_ORDER_AMOUNTS.map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`filter-chip${expectedAmount === item.value ? ' is-active' : ''}`}
+                    onClick={() => applyAmount(item.value)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+                {recentCustomAmounts.map((val) => (
+                  <button
+                    key={`recent-${val}`}
+                    type="button"
+                    className={`filter-chip${expectedAmount === val ? ' is-active' : ''}`}
+                    onClick={() => applyAmount(val)}
+                  >
+                    Gần đây: {formatVND(val)}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <details className="flat-well" open={accounts.length === 0}>
               <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600, color: 'var(--ink-secondary)' }}>

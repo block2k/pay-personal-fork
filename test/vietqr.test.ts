@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { crc16, generateVietQRPayload, buildVietQRImageUrl } from '../src/shared/vietqr';
+import { crc16, generateVietQRPayload, buildVietQRImageUrl, getSmartVndSuggestions } from '../src/shared/vietqr';
 import { findBank, VIETQR_BANKS } from '../src/shared/banks';
 
 describe('VietQR & Banks Catalog', () => {
@@ -48,5 +48,13 @@ describe('VietQR & Banks Catalog', () => {
     expect(url).toContain('https://img.vietqr.io/image/ACB-10203040-compact2.png');
     expect(url).toContain('amount=50000');
     expect(url).toContain('addInfo=DH999');
+  });
+
+  it('suggests scaled VND amounts for short prefixes and omits already-aligned full amounts', () => {
+    expect(getSmartVndSuggestions(35)).toEqual([35_000, 350_000, 3_500_000, 35_000_000]);
+    expect(getSmartVndSuggestions(125)).toEqual([125_000, 1_250_000, 12_500_000, 125_000_000]);
+    expect(getSmartVndSuggestions(5)).toEqual([5_000, 50_000, 500_000, 5_000_000]);
+    expect(getSmartVndSuggestions(0)).toEqual([]);
+    expect(getSmartVndSuggestions(150_000)).toEqual([]);
   });
 });

@@ -1,8 +1,25 @@
 import { findBank, VIETQR_BANKS } from '../shared/banks';
-import type { AppSettings, BankAccountRecord, PaymentLinkRecord, TransactionRecord, WebhookRule } from '../shared/types';
+import {
+  CATALOG_MAPPING_PRESETS,
+  type CatalogInspectionResult,
+  inspectCatalogPayload,
+  normalizeCatalogPayload,
+  parseQuickMenuLines,
+  sanitizeCatalogMapping,
+} from '../shared/catalog';
+import type {
+  AppSettings,
+  BankAccountRecord,
+  CatalogFieldMapping,
+  CatalogItem,
+  PaymentLinkRecord,
+  TransactionRecord,
+  WebhookRule,
+} from '../shared/types';
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
 import { classifyWithWorkersAi } from './ai-classifier';
+import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
 import { timingSafeEqualStr } from './crypto';
 import {
   cancelPaymentLink,
@@ -56,6 +73,7 @@ interface McpToolDef {
     readOnlyHint: boolean;
     destructiveHint?: boolean;
     idempotentHint?: boolean;
+    openWorldHint?: boolean;
   };
 }
 
@@ -67,6 +85,11 @@ export interface PublicMcpSettingsView {
   qr_subtitle: string;
   qr_preset_tags: string[];
   order_prefixes: string[];
+  bill_prefix: string;
+  catalog_api_url: string;
+  has_catalog_api_key: boolean;
+  catalog_mapping: CatalogFieldMapping;
+  catalog_preset_count: number;
   strict_email_whitelist: boolean;
   allowed_email_senders: string[];
   telegram_enabled: boolean;
@@ -88,6 +111,11 @@ function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
     qr_subtitle: s.qr_subtitle,
     qr_preset_tags: s.qr_preset_tags,
     order_prefixes: s.order_prefixes,
+    bill_prefix: s.bill_prefix,
+    catalog_api_url: s.catalog_api_url,
+    has_catalog_api_key: Boolean(s.catalog_api_key),
+    catalog_mapping: s.catalog_mapping,
+    catalog_preset_count: s.catalog_preset_items.length,
     strict_email_whitelist: s.strict_email_whitelist,
     allowed_email_senders: s.allowed_email_senders,
     telegram_enabled: s.telegram_enabled,
@@ -463,6 +491,83 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
+  {
+    name: 'get_product_catalog',
+    title: 'Xem bảng giá món / dịch vụ & cấu hình API sản phẩm',
+    description:
+      'Đọc catalog_api_url, cấu hình ghép cột JSON (catalog_mapping), danh sách món lưu sẵn và toàn bộ danh sách sản phẩm đã đồng bộ từ nguồn ngoài (đã ẩn mã khoá API).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: 'configure_catalog_api',
+    title: 'Kiểm tra & chuẩn hoá cấu trúc JSON cho catalog_api_url',
+    description:
+      'Kiểm tra cấu trúc JSON trả về từ catalog_api_url (hoặc sample_json mẫu), trả về detected_array_paths, sample_keys, 2 dòng dữ liệu gốc raw_sample để AI tự suy luận và lưu lại catalog_mapping (items_path, name_path, price_path, price_multiplier...) cho chuẩn tên món và giá VND.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Đường dẫn API sản phẩm hoặc Google Apps Script (bỏ trống để dùng url đã lưu; truyền chuỗi rỗng để ngắt kết nối)' },
+        api_key: { type: 'string', description: 'Mã khoá API tuỳ chọn (nếu nguồn yêu cầu)' },
+        sample_json: { description: 'Chuỗi JSON hoặc object/array mẫu để kiểm tra thử ánh xạ mà không cần gọi mạng' },
+        mapping: {
+          type: 'object',
+          description: 'Cấu hình ghép cột JSON sang bảng giá Pay Personal',
+          properties: {
+            preset: { type: 'string', enum: ['auto', 'woocommerce', 'shopify', 'airtable', 'sheets', 'custom'] },
+            items_path: { type: 'string', description: 'Đường dẫn mảng món (VD: data.items, products, records)' },
+            name_path: { type: 'string', description: 'Đường dẫn tên món (VD: name, title, fields.TenMon)' },
+            price_path: { type: 'string', description: 'Đường dẫn giá bán (VD: price, variants.0.price, fields.Gia)' },
+            sku_path: { type: 'string' },
+            category_path: { type: 'string' },
+            unit_path: { type: 'string' },
+            price_multiplier: { type: 'number', description: 'Hệ số nhân giá (1 = VND, 1000 = đơn vị nghìn đồng)' },
+          },
+          additionalProperties: false,
+        },
+        save: { type: 'boolean', description: 'Mặc định true (lưu cấu hình vào D1). Đặt false nếu chỉ muốn đọc cấu trúc để kiểm tra trước.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: 'manage_product_catalog',
+    title: 'Cập nhật nhanh menu món / dịch vụ lưu sẵn trên D1',
+    description:
+      'Thêm, thay thế toàn bộ, nhập theo văn bản từng dòng hoặc xoá món trong danh sách món lưu sẵn (catalog_preset_items) dùng ngay tại màn hình Hoá đơn.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['upsert', 'replace', 'delete', 'import_lines'],
+          description: 'Hành động cập nhật danh sách món lưu sẵn',
+        },
+        items: {
+          type: 'array',
+          description: 'Danh sách object sản phẩm (dùng với upsert hoặc replace)',
+          items: { type: 'object' },
+        },
+        mapping: {
+          type: 'object',
+          description: 'Ánh xạ tuỳ chọn nếu items truyền vào chưa theo chuẩn { name, price }',
+        },
+        lines_text: {
+          type: 'string',
+          description: 'Danh sách nhiều dòng dạng "Cà phê sữa - 29k" (dùng với import_lines)',
+        },
+        delete_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Danh sách ID hoặc tên món cần xoá (dùng với delete)',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
 ];
 
 const MCP_RESOURCES = [
@@ -502,6 +607,12 @@ const MCP_RESOURCES = [
     description: 'Danh sách mã ngân hàng và mã BIN Napas được hỗ trợ.',
     mimeType: 'application/json',
   },
+  {
+    uri: 'pay://catalog/items',
+    name: 'Danh sách sản phẩm / bảng giá hiện tại',
+    description: 'Toàn bộ món / dịch vụ đã đồng bộ từ catalog_api_url và danh sách lưu sẵn cùng cấu hình catalog_mapping.',
+    mimeType: 'application/json',
+  },
 ];
 
 const MCP_PROMPTS = [
@@ -527,6 +638,14 @@ const MCP_PROMPTS = [
     description: 'Kiểm tra khách đã chuyển đủ tiền cho một mã đơn hay chưa.',
     arguments: [
       { name: 'order_code', description: 'Mã đơn hàng cần kiểm tra', required: true },
+    ],
+  },
+  {
+    name: 'chuan-hoa-api-san-pham',
+    title: 'Kiểm tra & chuẩn hoá cấu trúc JSON cho catalog_api_url',
+    description: 'Đọc dữ liệu gốc từ API sản phẩm của cửa hàng, suy luận đường dẫn trường tên/giá/mã rồi tự lưu catalog_mapping chuẩn VND.',
+    arguments: [
+      { name: 'url', description: 'Đường dẫn catalog_api_url mới (bỏ trống để kiểm tra link đã lưu)', required: false },
     ],
   },
 ];
@@ -1077,6 +1196,140 @@ async function executeMcpTool(
         return { result: toolOk(outcome) };
       }
 
+      case 'get_product_catalog': {
+        const catalog = await loadMergedCatalog(settings, allowLocal);
+        return {
+          result: toolOk({
+            catalog_api_url: settings.catalog_api_url,
+            has_catalog_api_key: Boolean(settings.catalog_api_key),
+            preset_items: settings.catalog_preset_items,
+            ...catalog,
+          }),
+        };
+      }
+
+      case 'configure_catalog_api': {
+        const rawMap =
+          args.mapping && typeof args.mapping === 'object' && !Array.isArray(args.mapping)
+            ? (args.mapping as Record<string, unknown>)
+            : null;
+        const baseMap =
+          rawMap &&
+          typeof rawMap.preset === 'string' &&
+          rawMap.preset in CATALOG_MAPPING_PRESETS &&
+          rawMap.preset !== settings.catalog_mapping.preset
+            ? CATALOG_MAPPING_PRESETS[rawMap.preset as keyof typeof CATALOG_MAPPING_PRESETS]
+            : settings.catalog_mapping;
+        const nextMapping = rawMap ? sanitizeCatalogMapping({ ...baseMap, ...rawMap }) : settings.catalog_mapping;
+
+        const targetUrl = args.url !== undefined ? String(args.url).trim() : settings.catalog_api_url;
+        const shouldSave = args.save !== false;
+
+        let report: CatalogInspectionResult | null = null;
+        if (args.sample_json !== undefined) {
+          let parsedSample: unknown = args.sample_json;
+          if (typeof args.sample_json === 'string') {
+            try {
+              parsedSample = JSON.parse(args.sample_json);
+            } catch {
+              return { result: toolErr('sample_json không phải dữ liệu JSON hợp lệ') };
+            }
+          }
+          report = inspectCatalogPayload(parsedSample, nextMapping);
+        } else if (targetUrl) {
+          const keyToUse =
+            typeof args.api_key === 'string'
+              ? args.api_key
+              : targetUrl === settings.catalog_api_url
+                ? settings.catalog_api_key
+                : '';
+          const rawPayload = await fetchRemoteCatalogPayload(targetUrl, keyToUse, allowLocal);
+          report = inspectCatalogPayload(rawPayload, nextMapping);
+        } else if (args.url !== '') {
+          return {
+            result: toolErr('Chưa có catalog_api_url. Hãy truyền url hoặc sample_json để kiểm tra và ánh xạ cấu trúc.'),
+          };
+        }
+
+        let updatedSettings = settings;
+        if (shouldSave) {
+          const patch: Partial<AppSettings> = { catalog_mapping: nextMapping };
+          if (args.url !== undefined) patch.catalog_api_url = targetUrl;
+          if (typeof args.api_key === 'string') patch.catalog_api_key = args.api_key;
+          updatedSettings = await updateSettings(env.DB, patch, env);
+        }
+
+        return {
+          result: toolOk({
+            saved: shouldSave,
+            catalog_api_url: updatedSettings.catalog_api_url,
+            has_catalog_api_key: Boolean(updatedSettings.catalog_api_key),
+            catalog_mapping: nextMapping,
+            count: report?.count ?? 0,
+            detected_array_paths: report?.detected_array_paths ?? [],
+            sample_keys: report?.sample_keys ?? [],
+            raw_sample: report?.raw_sample ?? [],
+            mapped_preview: report ? report.items.slice(0, 15) : [],
+          }),
+        };
+      }
+
+      case 'manage_product_catalog': {
+        const action = typeof args.action === 'string' ? args.action.trim() : '';
+        const current = [...settings.catalog_preset_items];
+        let nextItems: CatalogItem[];
+
+        if (action === 'upsert' || action === 'replace') {
+          if (!Array.isArray(args.items)) {
+            return { result: toolErr(`Thao tác "${action}" cần truyền mảng items`) };
+          }
+          const incomingMapping =
+            args.mapping && typeof args.mapping === 'object' && !Array.isArray(args.mapping)
+              ? sanitizeCatalogMapping(args.mapping)
+              : undefined;
+          const normalized = normalizeCatalogPayload(args.items, incomingMapping);
+          if (action === 'replace') {
+            nextItems = normalized.slice(0, 300);
+          } else {
+            const byName = new Map<string, CatalogItem>();
+            for (const item of current) byName.set(item.name.toLowerCase(), item);
+            for (const item of normalized) byName.set(item.name.toLowerCase(), item);
+            nextItems = Array.from(byName.values()).slice(0, 300);
+          }
+        } else if (action === 'import_lines') {
+          const text = typeof args.lines_text === 'string' ? args.lines_text : '';
+          const parsed = parseQuickMenuLines(text);
+          if (parsed.length === 0) {
+            return { result: toolErr('Không nhận diện được dòng món nào trong lines_text (VD: "Cà phê sữa - 29k")') };
+          }
+          const byName = new Map<string, CatalogItem>();
+          for (const item of current) byName.set(item.name.toLowerCase(), item);
+          for (const item of parsed) byName.set(item.name.toLowerCase(), item);
+          nextItems = Array.from(byName.values()).slice(0, 300);
+        } else if (action === 'delete') {
+          const targets = Array.isArray(args.delete_ids)
+            ? new Set(args.delete_ids.map((x) => String(x).trim().toLowerCase()).filter(Boolean))
+            : new Set<string>();
+          if (targets.size === 0) {
+            return { result: toolErr('Cần truyền mảng delete_ids gồm ID hoặc tên món muốn xoá') };
+          }
+          nextItems = current.filter(
+            (item) => !targets.has(item.id.toLowerCase()) && !targets.has(item.name.toLowerCase()),
+          );
+        } else {
+          return { result: toolErr('action phải là upsert, replace, delete hoặc import_lines') };
+        }
+
+        const updated = await updateSettings(env.DB, { catalog_preset_items: nextItems }, env);
+        return {
+          result: toolOk({
+            action,
+            preset_count: updated.catalog_preset_items.length,
+            preset_items: updated.catalog_preset_items,
+          }),
+        };
+      }
+
       default:
         return { unknownTool: true as const };
     }
@@ -1108,6 +1361,8 @@ async function readMcpResource(uri: string, env: Env, settings: AppSettings) {
         null,
         2,
       );
+    case 'pay://catalog/items':
+      return JSON.stringify(await loadMergedCatalog(settings, env.ALLOW_LOCAL_WEBHOOKS === 'true'), null, 2);
     default:
       return null;
   }
@@ -1155,6 +1410,21 @@ function buildMcpPrompt(name: string, args: Record<string, unknown>) {
             content: {
               type: 'text',
               text: `Hãy gọi check_order_payment với order_code="${orderCode}" và báo rõ khách đã chuyển đủ, chuyển thiếu hay chưa chuyển, kèm số tiền còn thiếu nếu có.`,
+            },
+          },
+        ],
+      };
+    }
+    case 'chuan-hoa-api-san-pham': {
+      const targetUrl = typeof args.url === 'string' && args.url.trim() ? args.url.trim() : '';
+      return {
+        description: 'Tự kiểm tra JSON và lưu catalog_mapping chuẩn cho catalog_api_url',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Hãy làm theo 3 bước sau bằng Pay Personal MCP:\n1. Gọi configure_catalog_api với ${targetUrl ? `url="${targetUrl}", ` : ''}save=false để đọc detected_array_paths, sample_keys và raw_sample.\n2. Quan sát dữ liệu gốc để suy luận đúng đường dẫn (items_path, name_path, price_path, sku_path, category_path, unit_path và price_multiplier nếu giá lưu theo nghìn đồng).\n3. Gọi lại configure_catalog_api với mapping vừa suy luận và save=true để lưu vào D1, sau đó báo lại danh sách sản phẩm mẫu đã đọc được bằng tiếng Việt.`,
             },
           },
         ],

@@ -56,11 +56,12 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
 }
 
 function extractMappedIpv4FromIpv6(host: string): string | null {
-  const dotted = host.match(/^(?:::ffff:|::|64:ff9b::)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+  const dotted = host.match(/^(?:::ffff:(?:0:)?|::|64:ff9b::)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
   if (dotted) return dotted[1];
   const hex =
     host.match(/^(?:0*:){5}ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i) ||
-    host.match(/^(?:::ffff:|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    host.match(/^(?:::ffff:(?:0:)?|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i) ||
+    host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/i);
   if (hex) {
     const hi = Number.parseInt(hex[1], 16);
     const lo = Number.parseInt(hex[2], 16);
@@ -114,6 +115,8 @@ export function assertAllowedWebhookUrl(rawUrl: string, allowLocal = false): URL
       /^fe[89ab][0-9a-f]:/i.test(host) ||
       /^ff[0-9a-f]{2}:/i.test(host) ||
       /^64:ff9b:/i.test(host) ||
+      /^2001:db8:/i.test(host) ||
+      /^2001:0?:/i.test(host) ||
       /^100::/i.test(host);
     if (isPrivateOrLocal) {
       throw new Error('Webhook target nội bộ bị chặn (bật ALLOW_LOCAL_WEBHOOKS khi test local)');
@@ -672,6 +675,32 @@ export async function sendTestWebhook(
   }
 }
 
+export async function sendTelegramMessage(
+  botToken: string,
+  chatId: string,
+  htmlText: string,
+): Promise<{ ok: boolean; description?: string }> {
+  const token = botToken.trim();
+  const chat = chatId.trim();
+  if (!token || !chat) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
+  if (!/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token)) {
+    return { ok: false, description: 'Telegram Bot Token không đúng định dạng' };
+  }
+  const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chat,
+      text: htmlText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }),
+    signal: AbortSignal.timeout(6000),
+  });
+  const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+  return { ok: Boolean(resp.ok && data.ok !== false), description: data.description };
+}
+
 export async function sendTelegramTransactionAlert(
   settings: AppSettings,
   tx: TransactionRecord,
@@ -693,21 +722,9 @@ export async function sendTelegramTransactionAlert(
     `🕒 Thời gian: <code>${formatVietnamSqlDateTime(tx.transaction_date)}</code>`,
   ].filter(Boolean);
 
-  const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: lines.join('\n'),
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    }),
-    signal: AbortSignal.timeout(6000),
-  });
-  const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string };
-  return { ok: Boolean(resp.ok && data.ok !== false), description: data.description };
+  return sendTelegramMessage(token, chatId, lines.join('\n'));
 }
 
-function escapeHtml(s: string): string {
+export function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

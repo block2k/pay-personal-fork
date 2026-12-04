@@ -3427,3 +3427,631 @@ dialog.modal-box {
     margin-left: 0;
   }
 }
+
+/* ─── Receipt Template Studio, 10 Distinct Shapes & Logos ───────────────── */
+.template-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: 8px;
+}
+
+.template-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 10px 10px 9px;
+  border: 1.5px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+}
+
+.template-card:hover {
+  border-color: var(--brand);
+}
+
+.template-card.is-active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.14);
+}
+
+.template-mini-shape {
+  width: 100%;
+  height: 30px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  position: relative;
+  overflow: hidden;
+}
+
+.template-mini-shape.shape-classic_thermal {
+  border-top: 2px dashed var(--ink-muted);
+  border-bottom: 2px dashed var(--ink-muted);
+  border-left: none;
+  border-right: none;
+  background: #fff;
+}
+
+.template-mini-shape.shape-modern_card {
+  border-radius: 10px;
+  background: linear-gradient(180deg, var(--tpl-c, #1d4ed8) 48%, #fff 48%);
+}
+
+.template-mini-shape.shape-ticket_stub {
+  border-radius: 8px;
+  border-style: dashed;
+  background: radial-gradient(circle at 0 65%, var(--bg-well) 5px, transparent 5.5px),
+    radial-gradient(circle at 100% 65%, var(--bg-well) 5px, transparent 5.5px),
+    linear-gradient(180deg, #ffffff 62%, var(--tpl-c, #047857) 62%);
+}
+
+.template-mini-shape.shape-vintage_stamp {
+  background: #fdfaf3;
+  border: 2px dotted var(--tpl-c, #92400e);
+}
+
+.template-mini-shape.shape-luxury_frame {
+  background: #fafaf9;
+  border: 2px double var(--tpl-c, #7c2d12);
+  clip-path: polygon(8px 0, calc(100% - 8px) 0, 100% 8px, 100% calc(100% - 8px), calc(100% - 8px) 100%, 8px 100%, 0 calc(100% - 8px), 0 8px);
+}
+
+.template-mini-shape.shape-minimal_nordic {
+  background: linear-gradient(90deg, var(--tpl-c, #0f172a) 0 5px, #ffffff 5px 100%);
+}
+
+.template-mini-shape.shape-bold_street {
+  border: 2px solid #0f172a;
+  box-shadow: 3px 3px 0 #0f172a;
+  background: linear-gradient(180deg, #0f172a 42%, #ffffff 42%);
+}
+
+.template-mini-shape.shape-corporate_invoice {
+  border-top: 4px solid var(--tpl-c, #1e40af);
+  background: repeating-linear-gradient(180deg, #ffffff 0 8px, #f1f5f9 8px 16px);
+}
+
+.template-mini-shape.shape-pastel_ribbon {
+  border-radius: 10px;
+  background: radial-gradient(ellipse 80% 55% at 50% 0, var(--tpl-c, #be185d) 92%, #ffffff 94%);
+}
+
+.template-mini-shape.shape-dark_vip {
+  border-radius: 8px;
+  background: #111827;
+  border: 1.5px solid #d97706;
+}
+
+.template-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.template-card-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.25;
+}
+
+.color-swatch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.color-swatch-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+  padding: 0;
+}
+
+.color-swatch-btn.is-active {
+  box-shadow: 0 0 0 2px var(--brand), 0 0 0 4px rgba(29, 78, 216, 0.2);
+  transform: scale(1.08);
+}
+
+/* Printable Sheet Shared Custom Elements */
+.printable-receipt-sheet {
+  position: relative;
+}
+
+.printable-receipt-sheet.font-mono {
+  font-family: var(--font-mono);
+}
+
+.printable-receipt-sheet.font-serif {
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+.printable-receipt-sheet.header-left .r-header {
+  text-align: left;
+}
+
+.printable-receipt-sheet.header-left .r-logo-wrap {
+  justify-content: flex-start;
+}
+
+.r-logo-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+
+.r-logo-img {
+  object-fit: cover;
+  display: block;
+}
+
+.r-logo-img.is-rounded {
+  border-radius: 10px;
+}
+
+.r-logo-img.is-circle {
+  border-radius: 999px;
+}
+
+.r-logo-img.is-square {
+  border-radius: 2px;
+}
+
+.r-tagline {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--r-accent, #1d4ed8);
+  margin-top: 2px;
+}
+
+.r-divider.div-dotted {
+  border-top-style: dotted;
+}
+
+.r-divider.div-solid {
+  border-top-style: solid;
+}
+
+.r-divider.div-double {
+  border-top: 3px double var(--r-accent, #475569);
+}
+
+.r-divider-ornament {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  color: var(--r-accent, #92400e);
+  font-size: 11px;
+}
+
+.r-divider-ornament::before,
+.r-divider-ornament::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed currentColor;
+  opacity: 0.45;
+}
+
+.r-stamp-wrap {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.r-stamp-badge {
+  display: inline-block;
+  padding: 2px 9px;
+  border: 2px solid var(--r-accent, #059669);
+  outline: 1px solid var(--r-accent, #059669);
+  outline-offset: -4px;
+  color: var(--r-accent, #059669);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  transform: rotate(-7deg);
+}
+
+/* ─── 10 Distinct Receipt Shapes on .printable-receipt-sheet ───────────── */
+.printable-receipt-sheet.tpl-classic_thermal {
+  border-radius: 0;
+  border-top: none;
+  border-bottom: none;
+  padding-top: 20px;
+  padding-bottom: 20px;
+}
+
+.printable-receipt-sheet.tpl-classic_thermal::before,
+.printable-receipt-sheet.tpl-classic_thermal::after {
+  content: '';
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  height: 8px;
+  background-size: 14px 8px;
+  background-repeat: repeat-x;
+}
+
+.printable-receipt-sheet.tpl-classic_thermal::before {
+  top: -7px;
+  background-image: linear-gradient(135deg, transparent 50%, #ffffff 50%),
+    linear-gradient(225deg, transparent 50%, #ffffff 50%);
+}
+
+.printable-receipt-sheet.tpl-classic_thermal::after {
+  bottom: -7px;
+  background-image: linear-gradient(315deg, transparent 50%, #ffffff 50%),
+    linear-gradient(45deg, transparent 50%, #ffffff 50%);
+}
+
+.printable-receipt-sheet.tpl-modern_card {
+  border-radius: 18px;
+  overflow: hidden;
+  padding: 0 16px 16px;
+  border-color: var(--r-accent, #1d4ed8);
+}
+
+.printable-receipt-sheet.tpl-modern_card .r-header {
+  background: var(--r-accent, #1d4ed8);
+  color: #ffffff;
+  margin: 0 -16px 12px;
+  padding: 16px 16px 14px;
+}
+
+.printable-receipt-sheet.tpl-modern_card .r-sub,
+.printable-receipt-sheet.tpl-modern_card .r-tagline {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.printable-receipt-sheet.tpl-ticket_stub {
+  border-radius: 14px;
+  border: 1.5px solid var(--r-accent, #047857);
+  overflow: visible;
+}
+
+.printable-receipt-sheet.tpl-ticket_stub .r-ticket-perf {
+  position: relative;
+  border-top: 2px dashed var(--r-accent, #047857);
+  margin: 12px 0;
+}
+
+.printable-receipt-sheet.tpl-ticket_stub .r-ticket-perf::before,
+.printable-receipt-sheet.tpl-ticket_stub .r-ticket-perf::after {
+  content: '';
+  position: absolute;
+  top: -9px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--bg-well);
+  border: 1.5px solid var(--r-accent, #047857);
+}
+
+.printable-receipt-sheet.tpl-ticket_stub .r-ticket-perf::before {
+  left: -22px;
+}
+
+.printable-receipt-sheet.tpl-ticket_stub .r-ticket-perf::after {
+  right: -22px;
+}
+
+.printable-receipt-sheet.tpl-vintage_stamp {
+  background: #fdfaf3;
+  border-radius: 2px;
+  border: 3px dotted var(--r-accent, #92400e);
+  box-shadow: inset 0 0 0 5px #fdfaf3, inset 0 0 0 6.5px rgba(146, 64, 14, 0.35);
+  padding: 20px 18px;
+}
+
+.printable-receipt-sheet.tpl-luxury_frame {
+  background: #fafaf9;
+  border: 2px solid var(--r-accent, #7c2d12);
+  border-radius: 0;
+  clip-path: polygon(
+    14px 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    14px 100%,
+    0 calc(100% - 14px),
+    0 14px
+  );
+  outline: 1px solid rgba(124, 45, 18, 0.35);
+  outline-offset: -8px;
+  padding: 20px 18px;
+}
+
+.printable-receipt-sheet.tpl-minimal_nordic {
+  border-radius: 0;
+  box-shadow: inset 6px 0 0 var(--r-accent, #0f172a);
+  padding-left: 20px;
+}
+
+.printable-receipt-sheet.tpl-bold_street {
+  border-radius: 0;
+  border: 3px solid #0f172a;
+  box-shadow: 6px 6px 0 #0f172a;
+  padding: 0 15px 16px;
+}
+
+.printable-receipt-sheet.tpl-bold_street .r-header {
+  background: var(--r-accent, #111827);
+  color: #ffffff;
+  margin: 0 -15px 12px;
+  padding: 15px;
+  border-bottom: 3px solid #0f172a;
+}
+
+.printable-receipt-sheet.tpl-bold_street .r-sub,
+.printable-receipt-sheet.tpl-bold_street .r-tagline {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.printable-receipt-sheet.tpl-corporate_invoice {
+  border-radius: 0;
+  box-shadow: inset 0 6px 0 var(--r-accent, #1e40af);
+  padding-top: 22px;
+}
+
+.printable-receipt-sheet.tpl-corporate_invoice .r-table tbody tr:nth-child(even) {
+  background: #f8fafc;
+}
+
+.printable-receipt-sheet.tpl-pastel_ribbon {
+  border-radius: 22px;
+  overflow: hidden;
+  padding: 0 16px 16px;
+  border-color: rgba(190, 24, 93, 0.28);
+}
+
+.printable-receipt-sheet.tpl-pastel_ribbon .r-header {
+  background: var(--r-accent, #be185d);
+  color: #ffffff;
+  margin: 0 -16px 14px;
+  padding: 16px 16px 20px;
+  border-radius: 0 0 50% 50% / 0 0 22px 22px;
+}
+
+.printable-receipt-sheet.tpl-pastel_ribbon .r-sub,
+.printable-receipt-sheet.tpl-pastel_ribbon .r-tagline {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.printable-receipt-sheet.tpl-pastel_ribbon .r-total-box {
+  background: #fdf2f8;
+  border-radius: 12px;
+  padding: 8px;
+}
+
+.printable-receipt-sheet.tpl-dark_vip {
+  background: #111827;
+  color: #f8fafc;
+  border: 2px solid var(--r-accent, #d97706);
+  border-radius: 16px;
+  box-shadow: inset 0 0 0 5px #111827, inset 0 0 0 6px rgba(217, 119, 6, 0.45);
+  padding: 18px 16px;
+}
+
+.printable-receipt-sheet.tpl-dark_vip .r-sub,
+.printable-receipt-sheet.tpl-dark_vip .r-words,
+.printable-receipt-sheet.tpl-dark_vip .r-footer,
+.printable-receipt-sheet.tpl-dark_vip .r-item-unit,
+.printable-receipt-sheet.tpl-dark_vip .r-total-label {
+  color: #cbd5e1;
+}
+
+.printable-receipt-sheet.tpl-dark_vip .r-title,
+.printable-receipt-sheet.tpl-dark_vip .r-total-val,
+.printable-receipt-sheet.tpl-dark_vip .r-tagline {
+  color: var(--r-accent, #f59e0b);
+}
+
+.printable-receipt-sheet.tpl-dark_vip .r-divider {
+  border-top-color: rgba(255, 255, 255, 0.22);
+}
+
+.printable-receipt-sheet.tpl-dark_vip .r-table th {
+  border-bottom-color: rgba(255, 255, 255, 0.25);
+}
+
+.printable-receipt-sheet.tpl-dark_vip .r-table td {
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+}
+
+.printable-receipt-sheet.tpl-dark_vip .r-qr-block img {
+  background: #ffffff;
+  padding: 6px;
+  border-radius: 8px;
+}
+
+@media print {
+  .printable-receipt-sheet {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+}
+
+/* ─── Inbound iPhone Shortcuts Visual Guide ─────────────────────────────── */
+.iphone-guide-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.iphone-step-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.iphone-step-list strong {
+  color: var(--ink-primary);
+}
+
+.iphone-guide-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.iphone-shot-card {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+
+.iphone-shot-trigger {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  cursor: zoom-in;
+  overflow: hidden;
+  transition: border-color 150ms ease, transform 150ms ease;
+}
+
+.iphone-shot-trigger:hover {
+  border-color: var(--brand);
+}
+
+.iphone-shot-trigger:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.iphone-shot-img {
+  display: block;
+  max-width: 100%;
+  width: auto;
+  max-height: 520px;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+.iphone-shot-zoom-badge {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  pointer-events: none;
+}
+
+.iphone-shot-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.iphone-shot-caption strong {
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+
+.iphone-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(11, 20, 38, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.iphone-lightbox-card {
+  width: min(760px, 100%);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  padding: 16px;
+}
+
+.iphone-lightbox-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.iphone-lightbox-switcher {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.iphone-lightbox-img-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+
+.iphone-lightbox-img-wrap img {
+  display: block;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+@media (max-width: 780px) {
+  .iphone-guide-gallery {
+    grid-template-columns: 1fr;
+  }
+  .iphone-shot-img {
+    max-height: 460px;
+  }
+}

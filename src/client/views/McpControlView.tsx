@@ -82,6 +82,28 @@ const SAMPLE_ARGS_BY_TOOL: Record<string, Record<string, unknown>> = {
     sender_name: 'KHACH TEST MCP',
     description: 'DH1024 thanh toan qua AI MCP',
   },
+  get_product_catalog: {},
+  configure_catalog_api: {
+    save: false,
+    sample_json: {
+      products: [
+        { title: 'Cà phê sữa đá', variants: [{ price: 29, sku: 'CF01' }], product_type: 'Đồ uống' },
+      ],
+    },
+    mapping: {
+      preset: 'custom',
+      items_path: 'products',
+      name_path: 'title',
+      price_path: 'variants.0.price',
+      sku_path: 'variants.0.sku',
+      category_path: 'product_type',
+      price_multiplier: 1000,
+    },
+  },
+  manage_product_catalog: {
+    action: 'import_lines',
+    lines_text: 'Cà phê muối - 35k\nTrà đào cam sả | 39.000',
+  },
 };
 
 export function McpControlView({
