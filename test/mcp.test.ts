@@ -115,7 +115,7 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     expect(getInfo.status).toBe(200);
     const infoJson = (await getInfo.json()) as { tools_count: number; resources_count: number; prompts_count: number };
     expect(infoJson.tools_count).toBe(26);
-    expect(infoJson.resources_count).toBe(8);
+    expect(infoJson.resources_count).toBe(11);
     expect(infoJson.prompts_count).toBe(5);
 
     const getSse = await worker.fetch(
@@ -204,7 +204,7 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     const batchJson = (await batchRes.json()) as Array<{ id: string; result: Record<string, unknown[]> }>;
     expect(batchJson).toHaveLength(3);
     expect(batchJson[0].result.tools).toHaveLength(26);
-    expect(batchJson[1].result.resources).toHaveLength(8);
+    expect(batchJson[1].result.resources).toHaveLength(11);
     expect(batchJson[2].result.prompts).toHaveLength(5);
 
     const promptRes = await callMcp(env, mcpKey, {

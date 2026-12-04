@@ -740,4 +740,176 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
     );
     expect(burnedRes.status).toBe(400);
   });
+
+  it('enforces full E2E cross-module flow: DCR -> PKCE mcp:read -> POST /mcp read/write gating -> Admin revoke -> 401 WWW-Authenticate', async () => {
+    // 1. Register client via POST /oauth/register
+    const redirectUri = 'https://chatgpt.com/connector_platform_oauth_redirect';
+    const regRes = await worker.fetch(
+      new Request('https://pay.example.com/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'E2E ChatGPT Connector',
+          redirect_uris: [redirectUri],
+        }),
+      }),
+      env,
+    );
+    expect(regRes.status).toBe(201);
+    const { client_id: clientId } = (await regRes.json()) as { client_id: string };
+
+    // 2. Authorize with scope="mcp:read" on /oauth/authorize
+    const verifier = 'e2e_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz';
+    const challenge = await pkceChallenge(verifier);
+    const authRes = await worker.fetch(
+      new Request('https://pay.example.com/oauth/authorize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'https://pay.example.com',
+        },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          state: 'e2e-state',
+          resource: 'https://pay.example.com/mcp',
+          scope: 'mcp:read',
+          password: env.ADMIN_PASSWORD!,
+          decision: 'allow',
+        }),
+      }),
+      env,
+    );
+    expect(authRes.status).toBe(302);
+    const code = new URL(authRes.headers.get('location')!).searchParams.get('code')!;
+    expect(code.startsWith('mcp_code_')).toBe(true);
+
+    // 3. Exchange PKCE S256 code on /oauth/token
+    const tokRes = await worker.fetch(
+      new Request('https://pay.example.com/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: redirectUri,
+          client_id: clientId,
+          code_verifier: verifier,
+        }),
+      }),
+      env,
+    );
+    expect(tokRes.status).toBe(200);
+    const tokJson = (await tokRes.json()) as { access_token: string; scope: string };
+    expect(tokJson.access_token.startsWith('mcp_oa_')).toBe(true);
+    expect(tokJson.scope).toBe('mcp:read');
+
+    // Ensure settings.mcp_allow_write is explicitly true
+    const settingsPut = await worker.fetch(
+      new Request('http://localhost/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ mcp_allow_write: true }),
+      }),
+      env,
+    );
+    expect(settingsPut.status).toBe(200);
+
+    // 4a. Read tool (get_shop_settings) SUCCEEDS (200) and returns can_write: false
+    const readToolRes = await worker.fetch(
+      new Request('https://pay.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${tokJson.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'get_shop_settings', arguments: {} },
+        }),
+      }),
+      env,
+    );
+    expect(readToolRes.status).toBe(200);
+    const readToolJson = (await readToolRes.json()) as {
+      result: { isError?: boolean; structuredContent: { can_write: boolean; mcp_allow_write: boolean } };
+    };
+    expect(readToolJson.result.isError).toBeFalsy();
+    expect(readToolJson.result.structuredContent.mcp_allow_write).toBe(true);
+    expect(readToolJson.result.structuredContent.can_write).toBe(false);
+
+    // 4b. Write tool (configure_receipt_style) is REJECTED (isError: true) even when settings.mcp_allow_write is true
+    const writeToolRes = await worker.fetch(
+      new Request('https://pay.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${tokJson.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'configure_receipt_style', arguments: { template: 'dark_vip' } },
+        }),
+      }),
+      env,
+    );
+    expect(writeToolRes.status).toBe(200);
+    const writeToolJson = (await writeToolRes.json()) as {
+      result: { isError: boolean; structuredContent: { error: string } };
+    };
+    expect(writeToolJson.result.isError).toBe(true);
+    expect(writeToolJson.result.structuredContent.error).toContain('mcp:read');
+
+    // 5. Revoke session via Admin DELETE /api/mcp/oauth/sessions/:id -> subsequent POST /mcp returns 401 with WWW-Authenticate
+    const listRes = await worker.fetch(
+      new Request('http://localhost/api/mcp/oauth/sessions', {
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+    );
+    expect(listRes.status).toBe(200);
+    const sessions = ((await listRes.json()) as { data: Array<{ id: number; client_id: string }> }).data;
+    const targetSession = sessions.find((s) => s.client_id === clientId);
+    expect(targetSession).toBeDefined();
+
+    const delRes = await worker.fetch(
+      new Request(`http://localhost/api/mcp/oauth/sessions/${targetSession!.id}`, {
+        method: 'DELETE',
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+    );
+    expect(delRes.status).toBe(200);
+
+    const afterRevokeRes = await worker.fetch(
+      new Request('https://pay.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${tokJson.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'get_shop_settings', arguments: {} },
+        }),
+      }),
+      env,
+    );
+    expect(afterRevokeRes.status).toBe(401);
+    const wwwAuth = afterRevokeRes.headers.get('www-authenticate') || '';
+    expect(wwwAuth).toContain('Bearer ');
+    expect(wwwAuth).toContain('resource_metadata="https://pay.example.com/.well-known/oauth-protected-resource"');
+  });
 });
