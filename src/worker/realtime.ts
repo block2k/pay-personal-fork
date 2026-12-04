@@ -63,7 +63,7 @@ export class RealtimeHub extends DurableObject<Env> {
     }
 
     const url = new URL(request.url);
-    const role = url.searchParams.get('role') === 'staff' ? 'staff' : 'admin';
+    const role = url.searchParams.get('role') === 'admin' ? 'admin' : 'staff';
     const banksParam = (url.searchParams.get('banks') || '')
       .split(',')
       .map((s) => s.trim().toUpperCase())
@@ -183,7 +183,11 @@ export class RealtimeHub extends DurableObject<Env> {
     return closed;
   }
 
-  async broadcastTransaction(tx: TransactionRecord, staffAllowedBanks?: string[]): Promise<number> {
+  async broadcastTransaction(
+    tx: TransactionRecord,
+    staffAllowedBanks?: string[],
+    staffViewerEnabled = true,
+  ): Promise<number> {
     const nowIso = new Date().toISOString();
     if (this.ctx.storage?.sql) {
       this.ctx.storage.sql.exec(
@@ -207,17 +211,21 @@ export class RealtimeHub extends DurableObject<Env> {
 
     let delivered = this.sendToSockets(adminSockets, adminPayload);
 
-    if (staffSockets.length > 0 && tx.transaction_type === 'credit') {
-      const staffPayload = JSON.stringify({
-        type: 'transaction.created',
-        transaction: sanitizeForStaff(tx),
-        timestamp: nowIso,
-      } satisfies RealtimeEventPayload);
-      for (const entry of staffSockets) {
-        const effectiveAllowed =
-          staffAllowedBanks && staffAllowedBanks.length > 0 ? staffAllowedBanks : entry.banks;
-        if (isAllowedForStaff(tx, effectiveAllowed)) {
-          delivered += this.sendToSockets([entry.ws], staffPayload);
+    if (staffSockets.length > 0) {
+      if (!staffViewerEnabled) {
+        await this.disconnectStaffSockets();
+      } else if (tx.transaction_type === 'credit') {
+        const staffPayload = JSON.stringify({
+          type: 'transaction.created',
+          transaction: sanitizeForStaff(tx),
+          timestamp: nowIso,
+        } satisfies RealtimeEventPayload);
+        for (const entry of staffSockets) {
+          const effectiveAllowed =
+            staffAllowedBanks && staffAllowedBanks.length > 0 ? staffAllowedBanks : entry.banks;
+          if (isAllowedForStaff(tx, effectiveAllowed)) {
+            delivered += this.sendToSockets([entry.ws], staffPayload);
+          }
         }
       }
     }
@@ -253,15 +261,30 @@ export class RealtimeHub extends DurableObject<Env> {
   }
 }
 
+export async function revokeStaffRealtimeSockets(env: Env): Promise<void> {
+  if (!env.REALTIME_HUB) return;
+  try {
+    const stub = env.REALTIME_HUB.getByName('default') as unknown as {
+      disconnectStaffSockets?: () => Promise<number>;
+    };
+    if (typeof stub.disconnectStaffSockets === 'function') {
+      await stub.disconnectStaffSockets();
+    }
+  } catch (err) {
+    console.warn('[pay-personal] Failed to revoke staff sockets:', err instanceof Error ? err.message : err);
+  }
+}
+
 export async function broadcastRealtimeTransaction(
   env: Env,
   tx: TransactionRecord,
   staffAllowedBanks?: string[],
+  staffViewerEnabled = true,
 ): Promise<void> {
   if (!env.REALTIME_HUB) return;
   try {
     const stub = env.REALTIME_HUB.getByName('default');
-    await stub.broadcastTransaction(tx, staffAllowedBanks);
+    await stub.broadcastTransaction(tx, staffAllowedBanks, staffViewerEnabled);
   } catch (err) {
     console.warn('[pay-personal] Realtime broadcast error:', err instanceof Error ? err.message : err);
   }

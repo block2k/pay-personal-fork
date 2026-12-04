@@ -76,6 +76,7 @@ import {
 import type { Env } from './env';
 import { parseBankNotification } from './parser';
 import { ingestWebhookJson } from './pipeline';
+import { revokeStaffRealtimeSockets } from './realtime';
 
 const SUPPORTED_MCP_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 const MAX_BATCH_SIZE = 20;
@@ -197,6 +198,101 @@ function redactWebhookRule(rule: WebhookRule): WebhookRule {
     secret_key: rule.secret_key ? '***' : null,
     api_key: rule.api_key ? '***' : null,
     extra_headers: rule.extra_headers ? '***' : null,
+  };
+}
+
+function redactDashboardSummaryForMcp(
+  summary: Awaited<ReturnType<typeof getDashboardSummary>>,
+  allowSensitiveTokens: boolean,
+) {
+  return {
+    ...summary,
+    pending_confirmations: summary.pending_confirmations.map((ev) => {
+      const mail = parseStoredMail(ev.payload_json);
+      return {
+        id: ev.id,
+        channel: ev.channel,
+        external_event_id: ev.external_event_id,
+        status: ev.status,
+        sender: ev.sender,
+        recipient: ev.recipient,
+        subject: ev.subject,
+        has_confirmation: true,
+        ...(allowSensitiveTokens
+          ? {
+              preview: ev.preview,
+              confirmation_code: mail?.confirmation_code || null,
+              confirmation_link: mail?.confirmation_link || null,
+              requested_by: mail?.requested_by || null,
+            }
+          : {}),
+        received_at: ev.received_at,
+      };
+    }),
+  };
+}
+
+async function resolveOwnedMcpBankAccount(
+  db: D1Database,
+  args: Record<string, unknown>,
+): Promise<
+  | {
+      ok: true;
+      bank: NonNullable<ReturnType<typeof findBank>>;
+      accountNumber: string;
+      accountHolder: string;
+    }
+  | { ok: false; error: string }
+> {
+  const accounts = await listBankAccounts(db);
+  if (accounts.length === 0) {
+    return {
+      ok: false,
+      error: 'Chưa có tài khoản ngân hàng nào được cấu hình trong shop. Hãy gọi upsert_bank_account trước.',
+    };
+  }
+  const reqBankCode = typeof args.bank_code === 'string' && args.bank_code.trim() ? args.bank_code.trim() : '';
+  const reqAccNum = typeof args.account_number === 'string' && args.account_number.trim() ? args.account_number.trim() : '';
+
+  if (reqBankCode || reqAccNum) {
+    const reqBank = reqBankCode ? findBank(reqBankCode) : undefined;
+    if (reqBankCode && !reqBank) {
+      return { ok: false, error: `Mã ngân hàng "${reqBankCode}" không hợp lệ` };
+    }
+    const matched = accounts.find((a) => {
+      const codeMatch = reqBank ? (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === reqBank.code : true;
+      const accMatch = reqAccNum ? a.account_number.trim() === reqAccNum : true;
+      return codeMatch && accMatch;
+    });
+    if (!matched) {
+      return {
+        ok: false,
+        error:
+          'Tài khoản ngân hàng chưa được đăng ký trong cấu hình shop (bank_accounts). Hãy gọi upsert_bank_account để thêm tài khoản trước.',
+      };
+    }
+    const bank = findBank(matched.bank_code);
+    if (!bank) {
+      return { ok: false, error: 'Tài khoản ngân hàng đã lưu có mã ngân hàng không hợp lệ' };
+    }
+    return {
+      ok: true,
+      bank,
+      accountNumber: matched.account_number.trim(),
+      accountHolder: matched.account_holder,
+    };
+  }
+
+  const defAcc = getDefaultBankAccount(accounts)!;
+  const bank = findBank(defAcc.bank_code);
+  if (!bank) {
+    return { ok: false, error: 'Tài khoản ngân hàng mặc định không hợp lệ' };
+  }
+  return {
+    ok: true,
+    bank,
+    accountNumber: defAcc.account_number.trim(),
+    accountHolder: defAcc.account_holder,
   };
 }
 
@@ -1042,7 +1138,7 @@ async function executeMcpTool(
     switch (name) {
       case 'get_dashboard_summary': {
         const summary = await getDashboardSummary(env.DB);
-        return { result: toolOk(summary) };
+        return { result: toolOk(redactDashboardSummaryForMcp(summary, settings.mcp_allow_write)) };
       }
 
       case 'list_transactions': {
@@ -1097,26 +1193,11 @@ async function executeMcpTool(
       }
 
       case 'generate_vietqr': {
-        const accounts = await listBankAccounts(env.DB);
-        const defAcc = getDefaultBankAccount(accounts);
-        const rawBankCode = typeof args.bank_code === 'string' && args.bank_code.trim() ? args.bank_code.trim() : defAcc?.bank_code;
-        const accNumber =
-          typeof args.account_number === 'string' && args.account_number.trim()
-            ? args.account_number.trim()
-            : defAcc?.account_number;
-        const accHolder =
-          typeof args.account_holder === 'string' && args.account_holder.trim()
-            ? args.account_holder.trim().toUpperCase()
-            : defAcc?.account_holder || '';
-
-        const bank = findBank(rawBankCode);
-        if (!bank || !accNumber) {
-          return {
-            result: toolErr(
-              'Chưa có tài khoản ngân hàng mặc định và không truyền bank_code / account_number. Hãy gọi upsert_bank_account hoặc truyền đủ thông tin.',
-            ),
-          };
+        const owned = await resolveOwnedMcpBankAccount(env.DB, args);
+        if (!owned.ok) {
+          return { result: toolErr(owned.error) };
         }
+        const { bank, accountNumber: accNumber, accountHolder: accHolder } = owned;
 
         const rawTemplate = typeof args.template === 'string' ? args.template.trim().toLowerCase() : 'sepay';
         if (!VALID_QR_TEMPLATES.has(rawTemplate as QrStudioTemplate)) {
@@ -1243,26 +1324,12 @@ async function executeMcpTool(
       }
 
       case 'create_payment_link': {
-        const accounts = await listBankAccounts(env.DB);
-        const defAcc = getDefaultBankAccount(accounts);
-        const bankCode =
-          typeof args.bank_code === 'string' && args.bank_code.trim() ? args.bank_code.trim() : defAcc?.bank_code || '';
-        const accountNumber =
-          typeof args.account_number === 'string' && args.account_number.trim()
-            ? args.account_number.trim()
-            : defAcc?.account_number || '';
-        const accountHolder =
-          typeof args.account_holder === 'string' && args.account_holder.trim()
-            ? args.account_holder.trim()
-            : defAcc?.account_holder || '';
-
-        if (!bankCode || !accountNumber || !accountHolder) {
-          return {
-            result: toolErr(
-              'Chưa có tài khoản ngân hàng mặc định. Hãy cấu hình bằng upsert_bank_account hoặc truyền đủ bank_code, account_number, account_holder.',
-            ),
-          };
+        const owned = await resolveOwnedMcpBankAccount(env.DB, args);
+        if (!owned.ok) {
+          return { result: toolErr(owned.error) };
         }
+        const { bank, accountNumber, accountHolder } = owned;
+        const bankCode = bank.code;
 
         const created: PaymentLinkRecord = await createPaymentLink(env.DB, {
           title: typeof args.title === 'string' ? args.title : '',
@@ -1787,6 +1854,9 @@ async function executeMcpTool(
         }
 
         const updated = await updateSettings(env.DB, patch, env);
+        if (patch.staff_viewer_enabled === false || patch.staff_allowed_banks !== undefined) {
+          await revokeStaffRealtimeSockets(env);
+        }
         return { result: toolOk(toPublicMcpSettings(updated)) };
       }
 
@@ -1842,6 +1912,9 @@ async function executeMcpTool(
         }
 
         const updated = await updateSettings(env.DB, patch, env);
+        if (patch.staff_viewer_enabled === false || patch.staff_allowed_banks !== undefined) {
+          await revokeStaffRealtimeSockets(env);
+        }
         return { result: toolOk(toPublicMcpSettings(updated)) };
       }
 
@@ -1942,15 +2015,29 @@ async function executeMcpTool(
         const rows = await listInboundEvents(env.DB, { status, channel, limit, includePayload: true });
         const events = rows.map((ev) => {
           const mail = parseStoredMail(ev.payload_json);
-          const confirmation =
-            mail && (mail.confirmation_code || mail.confirmation_link || mail.requested_by)
+          const hasConfirmation = Boolean(mail && (mail.confirmation_code || mail.confirmation_link || mail.requested_by));
+          const confirmation = hasConfirmation
+            ? settings.mcp_allow_write
               ? {
-                  confirmation_code: mail.confirmation_code,
-                  confirmation_link: mail.confirmation_link,
-                  requested_by: mail.requested_by,
+                  confirmation_code: mail!.confirmation_code,
+                  confirmation_link: mail!.confirmation_link,
+                  requested_by: mail!.requested_by,
                 }
-              : null;
-          const summary = mail?.text ? mail.text.slice(0, 240) : ev.preview || null;
+              : {
+                  has_confirmation: true,
+                  confirmation_code: null,
+                  confirmation_link: null,
+                  requested_by: null,
+                }
+            : null;
+          const hideBodyInReadOnly =
+            !settings.mcp_allow_write &&
+            (ev.status === 'forward_confirmation' || ev.status === 'skipped' || ev.status === 'rejected_spoof');
+          const summary = hideBodyInReadOnly
+            ? null
+            : mail?.text
+              ? mail.text.slice(0, 240)
+              : ev.preview || null;
           return {
             id: ev.id,
             channel: ev.channel,
@@ -1959,7 +2046,7 @@ async function executeMcpTool(
             sender: ev.sender,
             recipient: ev.recipient,
             subject: ev.subject,
-            preview: ev.preview,
+            preview: hideBodyInReadOnly ? null : ev.preview,
             summary,
             has_body: ev.has_body ?? Boolean(ev.payload_json && ev.payload_json.length > 2),
             confirmation,
@@ -1990,7 +2077,11 @@ async function executeMcpTool(
 async function readMcpResource(uri: string, env: Env, settings: AppSettings) {
   switch (uri) {
     case 'pay://dashboard/summary':
-      return JSON.stringify(await getDashboardSummary(env.DB), null, 2);
+      return JSON.stringify(
+        redactDashboardSummaryForMcp(await getDashboardSummary(env.DB), settings.mcp_allow_write),
+        null,
+        2,
+      );
     case 'pay://accounts/list':
       return JSON.stringify(await listBankAccounts(env.DB), null, 2);
     case 'pay://transactions/recent':
@@ -2334,22 +2425,27 @@ export async function handleMcpRequest(
     if (parsedBody.length === 0 || parsedBody.length > MAX_BATCH_SIZE) {
       return mcpJson(rpcErr(null, -32600, `Invalid Request: Batch phải có từ 1 đến ${MAX_BATCH_SIZE} mục`), 400);
     }
+    let currentSettings = settings;
     const responses: Record<string, unknown>[] = [];
     for (const item of parsedBody) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) {
         responses.push(rpcErr(null, -32600, 'Invalid Request'));
         continue;
       }
+      const reqItem = item as JsonRpcRequest;
       const out = await dispatchSingleRpc(
-        item as JsonRpcRequest,
+        reqItem,
         env,
         url.origin,
-        settings,
+        currentSettings,
         negotiatedVersion,
         waitUntil,
       );
       if (out.negotiated) negotiatedVersion = out.negotiated;
       if (out.response) responses.push(out.response);
+      if (reqItem.method === 'tools/call') {
+        currentSettings = await getSettings(env.DB, env);
+      }
     }
     if (responses.length === 0) {
       return new Response(null, {

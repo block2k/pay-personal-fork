@@ -157,44 +157,68 @@ async function commitParsedTransaction(params: {
     eventKey = `derived:${hash.slice(0, 32)}`;
   }
 
-  // Layer 1 Idempotency check on (channel, external_event_id)
-  const existingEvent = await db
-    .prepare('SELECT id, status, transaction_id FROM inbound_events WHERE channel = ? AND external_event_id = ?')
-    .bind(channel, eventKey)
-    .first<{ id: number; status: string; transaction_id: number | null }>();
+  // Layer 1 Idempotency check on (channel, external_event_id): atomic claim via ON CONFLICT DO NOTHING
+  const insEv = await db
+    .prepare(
+      `INSERT INTO inbound_events (
+        channel, external_event_id, status, sender, recipient, subject, preview, payload_json, received_at
+      ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(channel, external_event_id) DO NOTHING`,
+    )
+    .bind(
+      channel,
+      eventKey,
+      sender || null,
+      recipient || null,
+      subject || null,
+      preview.slice(0, 400),
+      rawData.slice(0, STORED_PAYLOAD_LIMIT),
+      nowIso,
+    )
+    .run();
 
-  if (existingEvent && existingEvent.status === 'processed' && existingEvent.transaction_id) {
-    const existingTx = await getTransactionDetail(db, Number(existingEvent.transaction_id));
-    return {
-      status: 'duplicate',
-      message: 'Sự kiện đã được xử lý trước đó (trùng idempotency key)',
-      duplicate: true,
-      event_id: Number(existingEvent.id),
-      transaction: existingTx,
-      parsed,
-    };
-  }
+  let eventRowId = Number(insEv.meta.last_row_id);
+  if (Number(insEv.meta.changes || 0) === 0) {
+    const existingEvent = await db
+      .prepare('SELECT id, status, transaction_id FROM inbound_events WHERE channel = ? AND external_event_id = ?')
+      .bind(channel, eventKey)
+      .first<{ id: number; status: string; transaction_id: number | null }>();
 
-  let eventRowId = existingEvent?.id ? Number(existingEvent.id) : 0;
-  if (!eventRowId) {
-    const insEv = await db
-      .prepare(
-        `INSERT INTO inbound_events (
-          channel, external_event_id, status, sender, recipient, subject, preview, payload_json, received_at
-        ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        channel,
-        eventKey,
-        sender || null,
-        recipient || null,
-        subject || null,
-        preview.slice(0, 400),
-        rawData.slice(0, STORED_PAYLOAD_LIMIT),
-        nowIso,
-      )
-      .run();
-    eventRowId = Number(insEv.meta.last_row_id);
+    if (!existingEvent) {
+      throw new Error('Không thể đọc bản ghi inbound_events sau xung đột idempotency');
+    }
+    if (existingEvent.status === 'processed' && existingEvent.transaction_id) {
+      const existingTx = await getTransactionDetail(db, Number(existingEvent.transaction_id));
+      return {
+        status: 'duplicate',
+        message: 'Sự kiện đã được xử lý trước đó (trùng idempotency key)',
+        duplicate: true,
+        event_id: Number(existingEvent.id),
+        transaction: existingTx,
+        parsed,
+      };
+    }
+    if (
+      existingEvent.status === 'pending' ||
+      existingEvent.status === 'duplicate' ||
+      existingEvent.status === 'skipped'
+    ) {
+      const existingTx = existingEvent.transaction_id
+        ? await getTransactionDetail(db, Number(existingEvent.transaction_id))
+        : null;
+      return {
+        status: 'duplicate',
+        message:
+          existingEvent.status === 'pending'
+            ? 'Sự kiện đang được xử lý đồng thời (trùng idempotency key)'
+            : 'Sự kiện đã được xử lý trước đó (trùng idempotency key)',
+        duplicate: true,
+        event_id: Number(existingEvent.id),
+        transaction: existingTx,
+        parsed,
+      };
+    }
+    eventRowId = Number(existingEvent.id);
   }
 
   if (!parsed.is_transaction || parsed.amount <= 0) {
@@ -212,32 +236,37 @@ async function commitParsedTransaction(params: {
   }
 
   // Layer 2 Dedupe: 10-minute window on (bank_code, transaction_type, amount, order_id) when order_id exists
-  if (parsed.order_id) {
-    const windowStartIso = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
-    const dupRow = await db
+  const windowStartIso = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
+  const roundedAmount = Math.round(parsed.amount);
+  const findWindowDup = async () =>
+    db
       .prepare(
         'SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1',
       )
-      .bind(parsed.bank_code, parsed.transaction_type, Math.round(parsed.amount), parsed.order_id, windowStartIso)
+      .bind(parsed.bank_code, parsed.transaction_type, roundedAmount, parsed.order_id, windowStartIso)
       .first<Record<string, unknown>>();
 
-    if (dupRow) {
-      const dupTx = mapTransactionRow(dupRow);
-      await db
-        .prepare(
-          "UPDATE inbound_events SET status = 'duplicate', transaction_id = ?, error_message = ?, processed_at = ? WHERE id = ?",
-        )
-        .bind(dupTx.id, 'Trùng giao dịch trong cửa sổ 10 phút', nowIso, eventRowId)
-        .run();
-      return {
-        status: 'duplicate',
-        message: 'Giao dịch trùng lặp trong cửa sổ 10 phút',
-        duplicate: true,
-        event_id: eventRowId,
-        transaction: dupTx,
-        parsed,
-      };
-    }
+  const markWindowDuplicate = async (dupRow: Record<string, unknown>): Promise<IngestOutcome> => {
+    const dupTx = mapTransactionRow(dupRow);
+    await db
+      .prepare(
+        "UPDATE inbound_events SET status = 'duplicate', transaction_id = ?, error_message = ?, processed_at = ? WHERE id = ?",
+      )
+      .bind(dupTx.id, 'Trùng giao dịch trong cửa sổ 10 phút', nowIso, eventRowId)
+      .run();
+    return {
+      status: 'duplicate',
+      message: 'Giao dịch trùng lặp trong cửa sổ 10 phút',
+      duplicate: true,
+      event_id: eventRowId,
+      transaction: dupTx,
+      parsed,
+    };
+  };
+
+  if (parsed.order_id) {
+    const dupRow = await findWindowDup();
+    if (dupRow) return markWindowDuplicate(dupRow);
   }
 
   const txDateIso = (() => {
@@ -248,31 +277,72 @@ async function commitParsedTransaction(params: {
     return nowIso;
   })();
 
-  const txInsert = await db
-    .prepare(
-      `INSERT INTO transactions (
-        order_id, reference_code, amount, bank_code, bank_name, account_number,
-        sender_name, transaction_type, transaction_date, description, balance_after,
-        source, webhook_status, raw_data, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-    )
-    .bind(
-      parsed.order_id,
-      parsed.reference_code,
-      Math.round(parsed.amount),
-      parsed.bank_code,
-      parsed.bank_name,
-      parsed.account_number,
-      parsed.sender_name,
-      parsed.transaction_type,
-      txDateIso,
-      parsed.description,
-      parsed.balance_after,
-      channel,
-      rawData.slice(0, STORED_PAYLOAD_LIMIT),
-      nowIso,
-    )
-    .run();
+  const txInsert = parsed.order_id
+    ? await db
+        .prepare(
+          `INSERT INTO transactions (
+            order_id, reference_code, amount, bank_code, bank_name, account_number,
+            sender_name, transaction_type, transaction_date, description, balance_after,
+            source, webhook_status, raw_data, created_at
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM transactions
+            WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ?
+          )`,
+        )
+        .bind(
+          parsed.order_id,
+          parsed.reference_code,
+          roundedAmount,
+          parsed.bank_code,
+          parsed.bank_name,
+          parsed.account_number,
+          parsed.sender_name,
+          parsed.transaction_type,
+          txDateIso,
+          parsed.description,
+          parsed.balance_after,
+          channel,
+          rawData.slice(0, STORED_PAYLOAD_LIMIT),
+          nowIso,
+          parsed.bank_code,
+          parsed.transaction_type,
+          roundedAmount,
+          parsed.order_id,
+          windowStartIso,
+        )
+        .run()
+    : await db
+        .prepare(
+          `INSERT INTO transactions (
+            order_id, reference_code, amount, bank_code, bank_name, account_number,
+            sender_name, transaction_type, transaction_date, description, balance_after,
+            source, webhook_status, raw_data, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        )
+        .bind(
+          parsed.order_id,
+          parsed.reference_code,
+          roundedAmount,
+          parsed.bank_code,
+          parsed.bank_name,
+          parsed.account_number,
+          parsed.sender_name,
+          parsed.transaction_type,
+          txDateIso,
+          parsed.description,
+          parsed.balance_after,
+          channel,
+          rawData.slice(0, STORED_PAYLOAD_LIMIT),
+          nowIso,
+        )
+        .run();
+
+  if (parsed.order_id && Number(txInsert.meta.changes || 0) === 0) {
+    const dupRow = await findWindowDup();
+    if (dupRow) return markWindowDuplicate(dupRow);
+  }
 
   const txId = Number(txInsert.meta.last_row_id);
   await db
@@ -298,7 +368,12 @@ async function commitParsedTransaction(params: {
 
   const refreshedTx = await getTransactionDetail(db, txId);
   if (refreshedTx) {
-    const rtPromise = broadcastRealtimeTransaction(env, refreshedTx, settings.staff_allowed_banks);
+    const rtPromise = broadcastRealtimeTransaction(
+      env,
+      refreshedTx,
+      settings.staff_allowed_banks,
+      settings.staff_viewer_enabled,
+    );
     if (waitUntil) {
       waitUntil(rtPromise);
     } else {

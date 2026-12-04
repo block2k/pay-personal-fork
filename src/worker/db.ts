@@ -1631,27 +1631,38 @@ export async function reconcilePaymentLinkForTransaction(
   }
 
   if (!matchedRow) return null;
-  const link = mapPaymentLinkRow(matchedRow);
-  const newPaid = link.paid_amount + Math.round(tx.amount);
-  let nextStatus: PaymentLinkStatus = 'paid';
-  if (link.expected_amount > 0) {
-    if (newPaid < link.expected_amount) nextStatus = 'underpaid';
-    else if (newPaid > link.expected_amount) nextStatus = 'overpaid';
-    else nextStatus = 'paid';
-  }
+  const linkId = Number(matchedRow.id);
+  const roundedAmount = Math.round(tx.amount);
   const nowIso = new Date().toISOString();
-  const paidAt = nextStatus === 'paid' || nextStatus === 'overpaid' ? link.paid_at || nowIso : link.paid_at;
 
-  await db
+  const upd = await db
     .prepare(
-      'UPDATE payment_links SET paid_amount = ?, status = ?, matched_tx_id = ?, paid_at = ?, updated_at = ? WHERE id = ?',
+      `UPDATE payment_links
+       SET paid_amount = paid_amount + ?,
+           status = CASE
+             WHEN expected_amount <= 0 THEN 'paid'
+             WHEN paid_amount + ? < expected_amount THEN 'underpaid'
+             WHEN paid_amount + ? > expected_amount THEN 'overpaid'
+             ELSE 'paid'
+           END,
+           matched_tx_id = ?,
+           paid_at = CASE
+             WHEN expected_amount <= 0 OR paid_amount + ? >= expected_amount THEN COALESCE(paid_at, ?)
+             ELSE paid_at
+           END,
+           updated_at = ?
+       WHERE id = ? AND status IN ('pending', 'underpaid', 'expired')`,
     )
-    .bind(newPaid, nextStatus, tx.id, paidAt, nowIso, link.id)
+    .bind(roundedAmount, roundedAmount, roundedAmount, tx.id, roundedAmount, nowIso, nowIso, linkId)
     .run();
+
+  if (Number(upd.meta.changes || 0) === 0) {
+    return null;
+  }
 
   const updated = await db
     .prepare('SELECT * FROM payment_links WHERE id = ?')
-    .bind(link.id)
+    .bind(linkId)
     .first<Record<string, unknown>>();
   return updated ? mapPaymentLinkRow(updated) : null;
 }

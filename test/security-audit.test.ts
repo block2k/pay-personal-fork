@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/worker/index';
 import { signAdminSession } from '../src/worker/crypto';
@@ -6,7 +8,9 @@ import { exportTransactionsCsv } from '../src/worker/db';
 import { readResponseBytesBounded } from '../src/worker/catalog-fetcher';
 import { assertAllowedWebhookUrl } from '../src/worker/dispatcher';
 import { decodeHtmlEntities } from '../src/worker/parser';
+import { ingestWebhookJson } from '../src/worker/pipeline';
 import { RealtimeHub } from '../src/worker/realtime';
+import { packRgbGrid, sanitizeHalftonePreset, unpackDarkBits, unpackRgbGrid } from '../src/shared/halftone';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 
 async function loginAndGetCookie(env: Env, password = env.ADMIN_PASSWORD!): Promise<string> {
@@ -508,5 +512,429 @@ describe('Security Audit Regression Suite Phase 2 (F-001 .. F-009)', () => {
     expect(wsRes.status).toBe(200);
     expect(new URL(forwardedUrl).searchParams.get('role')).toBe('admin');
     expect(new URL(forwardedUrl).searchParams.get('banks')).toBeNull();
+  });
+});
+
+describe('Security Audit Regression Suite Phase 3 (2026-12-04 Post-MCP/Studio)', () => {
+  let env: Env;
+  let adminCookie: string;
+  let mcpKey: string;
+
+  beforeEach(async () => {
+    env = {
+      DB: createMemoryD1(),
+      ADMIN_PASSWORD: 'AuditPhase3Pass!2026',
+      SESSION_SECRET: 'AuditPhase3Session_2026',
+      INGEST_SECRET: 'pp_live_audit3_ingest_2026',
+      ALLOW_LOCAL_WEBHOOKS: 'false',
+    };
+    adminCookie = await loginAndGetCookie(env);
+    const setRes = await worker.fetch(
+      new Request('http://localhost/api/settings', { headers: { Cookie: adminCookie } }),
+      env,
+    );
+    mcpKey = ((await setRes.json()) as { data: { mcp_api_key: string } }).data.mcp_api_key;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('F-001: public/_headers enforces wildcard /* CSP, X-Frame-Options, and nosniff for Cloudflare Static Assets SPA routes', () => {
+    const headersPath = path.resolve(__dirname, '../public/_headers');
+    const content = fs.readFileSync(headersPath, 'utf8');
+    expect(content).toMatch(/^\/\*/m);
+    expect(content).toContain('X-Frame-Options: DENY');
+    expect(content).toContain('X-Content-Type-Options: nosniff');
+    expect(content).toContain("frame-ancestors 'none'");
+    expect(content).toContain("script-src 'self'");
+  });
+
+  it('F-002: revokes staff WebSockets on MCP staff disablement and gates RealtimeHub broadcast by staff_viewer_enabled', async () => {
+    const disconnectSpy = vi.fn(async () => 1);
+    const broadcastSpy = vi.fn(async () => 0);
+    const rtEnv: Env = {
+      ...env,
+      REALTIME_HUB: {
+        getByName: () =>
+          ({
+            disconnectStaffSockets: disconnectSpy,
+            broadcastTransaction: broadcastSpy,
+          }) as unknown as DurableObjectStub<RealtimeHub>,
+      } as unknown as DurableObjectNamespace<RealtimeHub>,
+    };
+
+    // Deny: MCP configure_alerts_and_security disabling staff_viewer_enabled must revoke sockets
+    const mcpRes = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'configure_alerts_and_security',
+            arguments: { staff_viewer_enabled: false },
+          },
+        }),
+      }),
+      rtEnv,
+    );
+    expect(mcpRes.status).toBe(200);
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+
+    // Broadcast during transaction ingest passes staffViewerEnabled=false
+    const rtBody = {
+      event_id: 'rt-gate-1',
+      sender: 'TPB',
+      message: 'TPBank: +50.000 VND vao TK 69238686888. Noi dung: DH1001',
+    };
+    await ingestWebhookJson({
+      db: rtEnv.DB,
+      env: rtEnv,
+      rawBody: JSON.stringify(rtBody),
+      body: rtBody,
+    });
+    expect(broadcastSpy).toHaveBeenCalledTimes(1);
+    expect(broadcastSpy.mock.calls[0][2]).toBe(false);
+
+    // Direct RealtimeHub unit check: disabled staffViewerEnabled disconnects staffSockets and sends only to admin
+    const adminWs = { send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    const staffWs = { send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    const hub = new RealtimeHub(
+      {
+        blockConcurrencyWhile: (fn: () => Promise<void>) => {
+          void fn();
+        },
+        storage: { sql: { exec: () => ({ toArray: () => [] }) } },
+        getWebSockets: (tag?: string) =>
+          tag === 'admin' ? [adminWs] : tag === 'staff' ? [staffWs] : [adminWs, staffWs],
+        getTags: (ws: WebSocket) => (ws === adminWs ? ['admin'] : ['staff']),
+      } as unknown as DurableObjectState,
+      rtEnv,
+    );
+    await hub.broadcastTransaction(
+      {
+        id: 1,
+        order_id: 'DH1001',
+        reference_code: 'REF1',
+        amount: 50000,
+        bank_code: 'TPB',
+        bank_name: 'TPBank',
+        account_number: '69238686888',
+        sender_name: 'KHACH',
+        transaction_type: 'credit',
+        transaction_date: new Date().toISOString(),
+        description: 'DH1001',
+        balance_after: 100000,
+        source: 'webhook',
+        webhook_status: 'success',
+        raw_data: null,
+        created_at: new Date().toISOString(),
+      },
+      ['TPB'],
+      false,
+    );
+    expect((adminWs as unknown as { send: ReturnType<typeof vi.fn> }).send).toHaveBeenCalledTimes(1);
+    expect((staffWs as unknown as { send: ReturnType<typeof vi.fn> }).send).not.toHaveBeenCalled();
+    expect((staffWs as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
+  });
+
+  it('F-003: prevents TOCTOU duplicate transactions & double payment_links credit while allowing concurrent partial payments', async () => {
+    await worker.fetch(
+      new Request('http://localhost/api/bank-accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          bank_code: 'TPB',
+          account_number: '69238686888',
+          account_holder: 'PHAM THANH NAM',
+          is_default: true,
+        }),
+      }),
+      env,
+    );
+
+    const linkRes = await worker.fetch(
+      new Request('http://localhost/api/payment-links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          title: 'Race Test Order',
+          order_code: 'RACE01',
+          expected_amount: 200000,
+          bank_code: 'TPB',
+          account_number: '69238686888',
+          account_holder: 'PHAM THANH NAM',
+        }),
+      }),
+      env,
+    );
+    const linkSlug = ((await linkRes.json()) as { data: { slug: string } }).data.slug;
+
+    // Concurrent duplicate delivery with same event_id + concurrent delivery with different event_id in 10m window
+    const raceBody1 = {
+      event_id: 'dup-race-id',
+      sender: 'TPB',
+      message: 'TPBank: +120.000 VND vao TK 69238686888. Noi dung: RACE01 dot 1',
+    };
+    const raceBody2 = {
+      event_id: 'dup-race-other',
+      sender: 'TPB',
+      message: 'TPBank: +120.000 VND vao TK 69238686888. Noi dung: RACE01 dot 1',
+    };
+    const [r1, r2, r3] = await Promise.all([
+      ingestWebhookJson({ db: env.DB, env, rawBody: JSON.stringify(raceBody1), body: raceBody1 }),
+      ingestWebhookJson({ db: env.DB, env, rawBody: JSON.stringify(raceBody1), body: raceBody1 }),
+      ingestWebhookJson({ db: env.DB, env, rawBody: JSON.stringify(raceBody2), body: raceBody2 }),
+    ]);
+    const processedCount = [r1, r2, r3].filter((r) => r.status === 'processed').length;
+    expect(processedCount).toBe(1);
+
+    const afterPart1 = await worker.fetch(new Request(`http://localhost/api/public/pay/${linkSlug}`), env);
+    const part1Json = (await afterPart1.json()) as { data: { paid_amount: number; status: string } };
+    expect(part1Json.data.paid_amount).toBe(120000);
+    expect(part1Json.data.status).toBe('underpaid');
+
+    // Legitimate second partial payment (different amount 80,000) completes atomically
+    const part2Body = {
+      event_id: 'legit-part-2',
+      sender: 'TPB',
+      message: 'TPBank: +80.000 VND vao TK 69238686888. Noi dung: RACE01 dot 2',
+    };
+    const r4 = await ingestWebhookJson({ db: env.DB, env, rawBody: JSON.stringify(part2Body), body: part2Body });
+    expect(r4.status).toBe('processed');
+    const afterPart2 = await worker.fetch(new Request(`http://localhost/api/public/pay/${linkSlug}`), env);
+    const part2Json = (await afterPart2.json()) as { data: { paid_amount: number; status: string } };
+    expect(part2Json.data.paid_amount).toBe(200000);
+    expect(part2Json.data.status).toBe('paid');
+  });
+
+  it('F-004: redacts Gmail confirmation links/codes and non-transaction mail bodies from read-only MCP tools & resources', async () => {
+    await env.DB.prepare(
+      `INSERT INTO inbound_events (
+        channel, external_event_id, status, sender, recipient, subject, preview, payload_json, received_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        'email',
+        'evt-fwd-ro',
+        'forward_confirmation',
+        'forwarding-noreply@google.com',
+        'pay@shop.example',
+        'Gmail Forwarding Confirmation',
+        'Confirmation code: 555666777',
+        JSON.stringify({
+          kind: 'email',
+          from: 'forwarding-noreply@google.com',
+          to: 'pay@shop.example',
+          subject: 'Gmail Forwarding Confirmation',
+          text: 'Sensitive confirmation token body https://mail.google.com/mail/vf-secret-token',
+          confirmation_code: '555666777',
+          confirmation_link: 'https://mail.google.com/mail/vf-secret-token',
+          requested_by: 'owner@gmail.com',
+        }),
+        new Date().toISOString(),
+      )
+      .run();
+
+    // Switch MCP to Read-Only mode
+    await worker.fetch(
+      new Request('http://localhost/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ mcp_allow_write: false }),
+      }),
+      env,
+    );
+
+    const listRes = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'list_inbound_events', arguments: { status: 'forward_confirmation' } },
+        }),
+      }),
+      env,
+    );
+    const listText = await listRes.text();
+    expect(listText).not.toContain('vf-secret-token');
+    expect(listText).not.toContain('555666777');
+    expect(listText).not.toContain('Sensitive confirmation token body');
+
+    const dashRes = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'get_dashboard_summary', arguments: {} },
+        }),
+      }),
+      env,
+    );
+    const dashText = await dashRes.text();
+    expect(dashText).not.toContain('vf-secret-token');
+    expect(dashText).not.toContain('555666777');
+    expect(dashText).not.toContain('payload_json');
+
+    const resRead = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'resources/read',
+          params: { uri: 'pay://dashboard/summary' },
+        }),
+      }),
+      env,
+    );
+    const resText = await resRead.text();
+    expect(resText).not.toContain('vf-secret-token');
+    expect(resText).not.toContain('555666777');
+  });
+
+  it('F-005/F-006: enforces shop bank_accounts allowlist on /api/qr/img and MCP generate_vietqr & create_payment_link', async () => {
+    // Register only TPB / 69238686888
+    await worker.fetch(
+      new Request('http://localhost/api/bank-accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          bank_code: 'TPB',
+          account_number: '69238686888',
+          account_holder: 'PHAM THANH NAM',
+          is_default: true,
+        }),
+      }),
+      env,
+    );
+
+    // Deny: unauthenticated /api/qr/img for unregistered account -> 403
+    const unauthSvg = await worker.fetch(
+      new Request('http://localhost/api/qr/img?bank=VCB&acc=999988887777&amount=100000'),
+      env,
+    );
+    expect(unauthSvg.status).toBe(403);
+
+    // Allow: unauthenticated /api/qr/img for registered account -> 200 public
+    const okPublicSvg = await worker.fetch(
+      new Request('http://localhost/api/qr/img?bank=TPB&acc=69238686888&amount=100000'),
+      env,
+    );
+    expect(okPublicSvg.status).toBe(200);
+    expect(okPublicSvg.headers.get('cache-control')).toContain('public');
+
+    // Allow: admin /api/qr/img for preview -> 200 private
+    const okAdminSvg = await worker.fetch(
+      new Request('http://localhost/api/qr/img?bank=VCB&acc=999988887777&amount=100000', {
+        headers: { Cookie: adminCookie },
+      }),
+      env,
+    );
+    expect(okAdminSvg.status).toBe(200);
+    expect(okAdminSvg.headers.get('cache-control')).toContain('private');
+
+    // Deny: MCP generate_vietqr and create_payment_link with unregistered external account
+    const mcpGenBad = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'generate_vietqr',
+            arguments: { bank_code: 'VCB', account_number: '999988887777', amount: 50000 },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(((await mcpGenBad.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+    const mcpLinkBad = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'create_payment_link',
+            arguments: {
+              title: 'Divert attempt',
+              expected_amount: 50000,
+              bank_code: 'VCB',
+              account_number: '999988887777',
+              account_holder: 'ATTACKER',
+            },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(((await mcpLinkBad.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+    // Allow: registered account succeeds
+    const mcpGenOk = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpKey}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'generate_vietqr',
+            arguments: { bank_code: 'TPB', account_number: '69238686888', amount: 50000 },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(((await mcpGenOk.json()) as { result: { isError?: boolean } }).result.isError).toBeUndefined();
+  });
+
+  it('F-007: sanitizeHalftonePreset handles omitted fg/bg safely, rejects malformed base64, and unpackers do not throw', () => {
+    // Omitted fg/bg must not throw TypeError
+    const sanitized = sanitizeHalftonePreset({
+      preset_id: 'safe_1',
+      bits_pack: 'b64:AA==',
+    });
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.fg).toBe('#0f172a');
+    expect(sanitized?.bg).toBe('#ffffff');
+
+    // Malformed base64 bits_pack rejected cleanly
+    expect(sanitizeHalftonePreset({ preset_id: 'bad_1', bits_pack: 'b64:!!!' })).toBeNull();
+
+    // Unpackers never throw even if Buffer is unavailable or base64 is malformed
+    expect(() => unpackDarkBits('b64:!!!', 16)).not.toThrow();
+    expect(unpackDarkBits('b64:!!!', 16)).toEqual(new Array(16).fill(false));
+    expect(() => unpackRgbGrid('b64:!!!', 4)).not.toThrow();
+    expect(unpackRgbGrid('b64:!!!', 4)).toBeUndefined();
+
+    // Photo preset up to grid_w = 270 preserves rgb_pack cleanly
+    const maxPhoto = packRgbGrid(new Array(270 * 270).fill([10, 20, 30]));
+    const sanitizedPhoto = sanitizeHalftonePreset({
+      preset_id: 'photo_270',
+      grid_w: 270,
+      color_mode: 'photo',
+      bits_pack: 'b64:AA==',
+      rgb_pack: maxPhoto,
+    });
+    expect(sanitizedPhoto?.rgb_pack).toBe(maxPhoto);
   });
 });

@@ -298,6 +298,20 @@ describe('SePay Feature Parity (Payment Links, Staff Portal, Pull API, Dynamic Q
   });
 
   it('serves dynamic SVG VietQR images on /api/qr/img and SePay-compatible Pull APIs', async () => {
+    await worker.fetch(
+      new Request('http://localhost/api/bank-accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          bank_code: 'TPB',
+          account_number: '1234567890',
+          account_holder: 'NGUYEN VAN TEST',
+          is_default: true,
+        }),
+      }),
+      env,
+    );
+
     const qrRes = await worker.fetch(
       new Request('http://localhost/api/qr/img?bank=TPB&acc=1234567890&amount=150000&des=DH1024'),
       env,

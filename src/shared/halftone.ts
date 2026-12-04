@@ -167,16 +167,28 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+function isValidBase64Body(b64: string): boolean {
+  return b64.length > 0 && b64.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64);
+}
+
 function base64ToBytes(b64: string): Uint8Array {
+  const clean = b64.trim();
+  if (!isValidBase64Body(clean)) {
+    return new Uint8Array(0);
+  }
   if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(b64, 'base64'));
+    return new Uint8Array(Buffer.from(clean, 'base64'));
   }
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
+  try {
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return new Uint8Array(0);
   }
-  return out;
 }
 
 export function packDarkBits(bits: boolean[]): string {
@@ -382,11 +394,24 @@ export function sanitizeHalftonePreset(raw: unknown): HalftonePreset | null {
     .trim()
     .replace(/[^A-Za-z0-9_-]/g, '')
     .slice(0, 48);
-  const bitsPack = String(obj.bits_pack || '').trim();
+  const bitsPack = typeof obj.bits_pack === 'string' ? obj.bits_pack.trim() : '';
   const gridW = Math.max(63, Math.min(270, Math.floor(Number(obj.grid_w) || CANONICAL_HALFTONE_GRID_W)));
-  if (!presetId || !bitsPack || bitsPack.length > 65536) return null;
+  const validBitsPack = bitsPack.startsWith('b64:')
+    ? isValidBase64Body(bitsPack.slice(4))
+    : bitsPack.length > 0 && bitsPack.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(bitsPack);
+  if (!presetId || !validBitsPack || bitsPack.length > 65536) return null;
 
-  const rgbPack = typeof obj.rgb_pack === 'string' && obj.rgb_pack.length <= 262144 ? obj.rgb_pack.trim() : undefined;
+  const rawRgbPack = typeof obj.rgb_pack === 'string' ? obj.rgb_pack.trim() : '';
+  const rgbPack =
+    rawRgbPack &&
+    rawRgbPack.length <= 300000 &&
+    rawRgbPack.startsWith('b64:') &&
+    isValidBase64Body(rawRgbPack.slice(4))
+      ? rawRgbPack
+      : undefined;
+
+  const parsedFg = typeof obj.fg === 'string' ? parseHexRgb(obj.fg) : null;
+  const parsedBg = typeof obj.bg === 'string' ? parseHexRgb(obj.bg) : null;
 
   return {
     preset_id: presetId,
@@ -396,12 +421,8 @@ export function sanitizeHalftonePreset(raw: unknown): HalftonePreset | null {
     contrast: Math.max(0.2, Math.min(3.0, Number(obj.contrast) || 1.25)),
     brightness: Math.max(-0.8, Math.min(0.8, Number(obj.brightness) || 0)),
     color_mode: normalizeColorMode(typeof obj.color_mode === 'string' ? obj.color_mode : undefined),
-    fg: parseHexRgb(typeof obj.fg === 'string' ? obj.fg : '#0f172a')
-      ? formatHexRgb(parseHexRgb(String(obj.fg))!)
-      : '#0f172a',
-    bg: parseHexRgb(typeof obj.bg === 'string' ? obj.bg : '#ffffff')
-      ? formatHexRgb(parseHexRgb(String(obj.bg))!)
-      : '#ffffff',
+    fg: parsedFg ? formatHexRgb(parsedFg) : '#0f172a',
+    bg: parsedBg ? formatHexRgb(parsedBg) : '#ffffff',
     bits_pack: bitsPack,
     ...(rgbPack ? { rgb_pack: rgbPack } : {}),
     created_at: typeof obj.created_at === 'string' && obj.created_at ? obj.created_at : new Date().toISOString(),

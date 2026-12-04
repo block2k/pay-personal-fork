@@ -68,6 +68,7 @@ import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPay
 import { verifyCloudflareAccessJwt, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
 import { handleMcpRequest } from './mcp';
+import { revokeStaffRealtimeSockets } from './realtime';
 import { synthesizeVietnameseSpeech } from './tts';
 
 export { RealtimeHub } from './realtime';
@@ -183,18 +184,89 @@ async function recordTokenFailure(db: D1Database, request: Request): Promise<voi
   await recordLoginFailure(db, `tok:${getClientIp(request)}`);
 }
 
-async function revokeStaffRealtimeSockets(env: Env): Promise<void> {
-  if (!env.REALTIME_HUB) return;
-  try {
-    const stub = env.REALTIME_HUB.getByName('default') as unknown as {
-      disconnectStaffSockets?: () => Promise<number>;
-    };
-    if (typeof stub.disconnectStaffSockets === 'function') {
-      await stub.disconnectStaffSockets();
+async function resolveQrAccountForRequest(
+  request: Request,
+  env: Env,
+  bankParam: string,
+  accParam: string,
+  allowDefaultFallback: boolean,
+): Promise<
+  | {
+      ok: true;
+      bank: NonNullable<ReturnType<typeof findBank>>;
+      accountNumber: string;
+      accountHolder: string;
+      isAdmin: boolean;
     }
-  } catch (err) {
-    console.warn('[pay-personal] Failed to revoke staff sockets:', err instanceof Error ? err.message : err);
+  | { ok: false; response: Response }
+> {
+  const accounts = await listBankAccounts(env.DB);
+  const isAdmin = await isAdminAuthenticated(request, env);
+
+  let resolvedAccNumber = accParam;
+  let resolvedHolder = '';
+  let bank = bankParam ? findBank(bankParam) : undefined;
+
+  if (!resolvedAccNumber) {
+    if (!allowDefaultFallback) {
+      return { ok: false, response: json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400) };
+    }
+    const preferred =
+      (bank
+        ? accounts.find((a) => (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code)
+        : undefined) ||
+      accounts.find((a) => a.is_default) ||
+      accounts[0];
+    if (!preferred) {
+      return { ok: false, response: json({ error: 'Chưa cấu hình tài khoản ngân hàng nhận tiền trong shop' }, 400) };
+    }
+    resolvedAccNumber = preferred.account_number.trim();
+    resolvedHolder = preferred.account_holder;
+    bank = bank || findBank(preferred.bank_code);
+  } else if (!bank) {
+    if (!allowDefaultFallback) {
+      return { ok: false, response: json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400) };
+    }
+    const matched = accounts.find((a) => a.account_number.trim() === resolvedAccNumber);
+    if (matched) {
+      bank = findBank(matched.bank_code);
+      resolvedHolder = matched.account_holder;
+    }
+  } else {
+    const matched = accounts.find(
+      (a) =>
+        a.account_number.trim() === resolvedAccNumber &&
+        (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
+    );
+    if (matched) {
+      resolvedHolder = matched.account_holder;
+    }
   }
+
+  if (!bank || !/^[A-Za-z0-9]{4,24}$/.test(resolvedAccNumber)) {
+    return { ok: false, response: json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400) };
+  }
+
+  // Enforce shop bank_accounts allowlist for public / unauthenticated requests
+  const isOwnedShopAccount = accounts.some(
+    (a) =>
+      a.account_number.trim() === resolvedAccNumber &&
+      (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
+  );
+  if (!isAdmin && !isOwnedShopAccount) {
+    return {
+      ok: false,
+      response: json({ error: 'Số tài khoản chưa được đăng ký trong cấu hình shop của bạn' }, 403),
+    };
+  }
+
+  return {
+    ok: true,
+    bank,
+    accountNumber: resolvedAccNumber,
+    accountHolder: resolvedHolder,
+    isAdmin,
+  };
 }
 function readCookie(request: Request, name: string): string | null {
   const raw = request.headers.get('cookie');
@@ -604,56 +676,9 @@ async function handleApiRequest(
     const bgParam = (url.searchParams.get('bg') || '').trim();
     const presetIdParam = (url.searchParams.get('preset') || '').trim();
 
-    const accounts = await listBankAccounts(env.DB);
-    const isAdmin = await isAdminAuthenticated(request, env);
-
-    let resolvedAccNumber = accParam;
-    let resolvedHolder = '';
-    let bank = bankParam ? findBank(bankParam) : undefined;
-
-    if (!resolvedAccNumber) {
-      const preferred =
-        (bank
-          ? accounts.find((a) => (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code)
-          : undefined) ||
-        accounts.find((a) => a.is_default) ||
-        accounts[0];
-      if (!preferred) {
-        return json({ error: 'Chưa cấu hình tài khoản ngân hàng nhận tiền trong shop' }, 400);
-      }
-      resolvedAccNumber = preferred.account_number.trim();
-      resolvedHolder = preferred.account_holder;
-      bank = bank || findBank(preferred.bank_code);
-    } else if (!bank) {
-      const matched = accounts.find((a) => a.account_number.trim() === resolvedAccNumber);
-      if (matched) {
-        bank = findBank(matched.bank_code);
-        resolvedHolder = matched.account_holder;
-      }
-    } else {
-      const matched = accounts.find(
-        (a) =>
-          a.account_number.trim() === resolvedAccNumber &&
-          (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
-      );
-      if (matched) {
-        resolvedHolder = matched.account_holder;
-      }
-    }
-
-    if (!bank || !/^[A-Za-z0-9]{4,24}$/.test(resolvedAccNumber)) {
-      return json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400);
-    }
-
-    // Enforce shop bank_accounts allowlist for public / unauthenticated requests
-    const isOwnedShopAccount = accounts.some(
-      (a) =>
-        a.account_number.trim() === resolvedAccNumber &&
-        (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
-    );
-    if (!isAdmin && !isOwnedShopAccount) {
-      return json({ error: 'Số tài khoản chưa được đăng ký trong cấu hình shop của bạn' }, 403);
-    }
+    const resolved = await resolveQrAccountForRequest(request, env, bankParam, accParam, true);
+    if (!resolved.ok) return resolved.response;
+    const { bank, accountNumber: resolvedAccNumber, accountHolder: resolvedHolder, isAdmin } = resolved;
 
     const settings = await getSettings(env.DB, env);
     const preset = presetIdParam
@@ -704,13 +729,13 @@ async function handleApiRequest(
     const accParam = (url.searchParams.get('acc') || url.searchParams.get('account') || '').trim();
     const amountRaw = Number(url.searchParams.get('amount') || 0);
     const desParam = (url.searchParams.get('des') || url.searchParams.get('addInfo') || '').trim();
-    const bank = findBank(bankParam);
-    if (!bank || !/^[A-Za-z0-9]{4,24}$/.test(accParam)) {
-      return json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400);
-    }
+    const resolved = await resolveQrAccountForRequest(request, env, bankParam, accParam, false);
+    if (!resolved.ok) return resolved.response;
+    const { bank, accountNumber: resolvedAccNumber, isAdmin } = resolved;
+
     const payload = generateVietQRPayload({
       bin: bank.bin,
-      accountNumber: accParam,
+      accountNumber: resolvedAccNumber,
       amount: Number.isFinite(amountRaw) && amountRaw > 0 ? Math.round(amountRaw) : undefined,
       addInfo: desParam || undefined,
     });
@@ -724,7 +749,7 @@ async function handleApiRequest(
       status: 200,
       headers: {
         'Content-Type': 'image/svg+xml; charset=utf-8',
-        'Cache-Control': 'public, max-age=86400',
+        'Cache-Control': isAdmin ? 'private, max-age=300' : 'public, max-age=86400',
         'Cross-Origin-Resource-Policy': 'cross-origin',
         ...SECURITY_HEADERS,
       },
