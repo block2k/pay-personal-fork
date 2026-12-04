@@ -23,8 +23,6 @@ import type { SettingsSection } from './SettingsView';
 
 const DEFAULT_TAGS = ['THANH TOAN', 'BAN 01', 'BAN 02', 'MANG VE'];
 const QUICK_AMOUNTS = [0, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000];
-const ADD_AMOUNTS = [10_000, 20_000, 50_000, 100_000];
-const POPULAR_BANK_CODES = ['TPB', 'VBA', 'VCB', 'MB', 'ACB', 'TCB', 'BIDV', 'VPB', 'CAKE', 'ICB'] as const;
 
 function normalizeMatchText(s: string): string {
   return s
@@ -164,10 +162,6 @@ export function QrDisplayView({
     () => findBank(selectedBankCode) || VIETQR_BANKS[0],
     [selectedBankCode],
   );
-  const popularBanks = useMemo(
-    () => POPULAR_BANK_CODES.map((c) => findBank(c)).filter((b): b is NonNullable<typeof b> => Boolean(b)),
-    [],
-  );
 
   const emvPayload = useMemo(() => {
     if (!accountNumber.trim()) return '';
@@ -295,7 +289,17 @@ export function QrDisplayView({
             <QrCode size={22} />
           </div>
           <h3>Chưa có số tài khoản nhận</h3>
-          <p>Chọn tài khoản đã lưu hoặc nhập số tài khoản bên trái để hiển thị màn hình QR quầy.</p>
+          <p>Vui lòng thêm tài khoản ngân hàng nhận tiền trong Cài đặt cửa hàng để hiển thị mã QR tại quầy.</p>
+          {onOpenSettings && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onOpenSettings('accounts')}
+            >
+              <Settings size={14} aria-hidden="true" />
+              <span>Cấu hình tài khoản nhận tiền</span>
+            </button>
+          )}
         </div>
       ) : matchedTx ? (
         <div className="kiosk-paid-banner" role="status" aria-live="polite">
@@ -513,68 +517,6 @@ export function QrDisplayView({
               </div>
             </div>
 
-            <details className="flat-well" open={accounts.length === 0}>
-              <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                {accounts.length > 0 ? 'Đổi sang số tài khoản khác (tạm thời)' : 'Hoặc nhập nhanh số tài khoản tạm thời'}
-              </summary>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
-                <div className="bank-quick-grid">
-                  {popularBanks.map((b) => (
-                    <button
-                      key={b.code}
-                      type="button"
-                      className={`bank-quick-btn${selectedBankCode === b.code ? ' is-active' : ''}`}
-                      onClick={() => setSelectedBankCode(b.code)}
-                    >
-                      <img
-                        src={b.logo}
-                        alt=""
-                        aria-hidden="true"
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                        }}
-                      />
-                      <span>{b.shortName}</span>
-                    </button>
-                  ))}
-                </div>
-                <div className="form-grid">
-                  <label className="field">
-                    <span className="field-label">Ngân hàng</span>
-                    <select
-                      className="select"
-                      value={selectedBankCode}
-                      onChange={(e) => setSelectedBankCode(e.target.value)}
-                    >
-                      {VIETQR_BANKS.map((b) => (
-                        <option key={b.code} value={b.code}>
-                          {b.shortName} ({b.code})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span className="field-label">Số tài khoản</span>
-                    <input
-                      className="input mono"
-                      placeholder="Nhập số tài khoản..."
-                      value={accountNumber}
-                      onChange={(e) => setAccountNumber(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <label className="field">
-                  <span className="field-label">Chủ tài khoản</span>
-                  <input
-                    className="input"
-                    placeholder="NGUYEN VAN A"
-                    value={accountHolder}
-                    onChange={(e) => setAccountHolder(e.target.value.toUpperCase())}
-                  />
-                </label>
-              </div>
-            </details>
-
             <div className="field">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                 <span className="field-label">Số tiền thanh toán (VND)</span>
@@ -614,21 +556,8 @@ export function QrDisplayView({
                   </button>
                 ))}
               </div>
-              <div className="chip-group" style={{ marginTop: 4 }}>
-                {ADD_AMOUNTS.map((delta) => (
-                  <button
-                    key={delta}
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setMatchedTx(null);
-                      setAmount((prev) => prev + delta);
-                    }}
-                  >
-                    +{delta / 1000}k
-                  </button>
-                ))}
-                {matchedTx && (
+              {matchedTx && (
+                <div style={{ marginTop: 6 }}>
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -640,8 +569,8 @@ export function QrDisplayView({
                   >
                     Đặt lại trạng thái chờ
                   </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           </div>
         </section>
