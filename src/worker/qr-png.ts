@@ -86,7 +86,7 @@ export function encodeRgbPng(rgb: Uint8Array, width: number, height: number): Ui
   ihdr[11] = 0;
   ihdr[12] = 0;
 
-  const compressed = deflateSync(raw, { level: 9 });
+  const compressed = deflateSync(raw, { level: 4 });
   const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdrChunk = makeChunk('IHDR', ihdr);
   const idatChunk = makeChunk('IDAT', compressed);
@@ -191,13 +191,34 @@ class RgbCanvas {
     const y0 = Math.max(0, Math.floor(y));
     const x1 = Math.min(this.width, Math.floor(x + w));
     const y1 = Math.min(this.height, Math.floor(y + h));
-    for (let py = y0; py < y1; py++) {
-      for (let px = x0; px < x1; px++) {
-        const idx = (py * this.width + px) * 3;
-        this.data[idx] = color[0];
-        this.data[idx + 1] = color[1];
-        this.data[idx + 2] = color[2];
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const spanW = x1 - x0;
+    const spanBytes = spanW * 3;
+    const rowBytes = this.width * 3;
+    const [r, g, b] = color;
+
+    // Fast path: full-width grayscale fill -> single native TypedArray.fill
+    if (x0 === 0 && spanW === this.width && r === g && g === b) {
+      this.data.fill(r, y0 * rowBytes, y1 * rowBytes);
+      return;
+    }
+
+    // Fill first row once, then copyWithin across subsequent rows
+    const firstRowStart = y0 * rowBytes + x0 * 3;
+    if (r === g && g === b) {
+      this.data.fill(r, firstRowStart, firstRowStart + spanBytes);
+    } else {
+      for (let i = 0; i < spanBytes; i += 3) {
+        this.data[firstRowStart + i] = r;
+        this.data[firstRowStart + i + 1] = g;
+        this.data[firstRowStart + i + 2] = b;
       }
+    }
+
+    const firstRowEnd = firstRowStart + spanBytes;
+    for (let py = y0 + 1; py < y1; py++) {
+      this.data.copyWithin(py * rowBytes + x0 * 3, firstRowStart, firstRowEnd);
     }
   }
 
@@ -292,13 +313,63 @@ function spaceAccount(acc: string): string {
   return acc.replace(/(.{4})/g, '$1 ').trim();
 }
 
+const QR_PNG_CACHE_MAX = 64;
+const qrPngCache = new Map<string, Uint8Array>();
+
+function buildQrPngCacheKey(
+  opts: RenderVietQrPngOptions,
+  template: QrStudioTemplate,
+  safeAddInfo: string,
+  safeBadge: string,
+): string {
+  const p = opts.preset;
+  const presetKey = p ? `${p.preset_id}:${p.created_at}:${p.bits_pack.slice(0, 24)}` : '';
+  return JSON.stringify([
+    opts.payload,
+    template,
+    opts.bankCode,
+    opts.bankShortName || '',
+    opts.accountNumber,
+    opts.accountHolder || '',
+    opts.amount ?? 0,
+    safeAddInfo,
+    opts.shopName || '',
+    safeBadge,
+    opts.dither || '',
+    opts.contrast ?? '',
+    opts.brightness ?? '',
+    opts.colorMode || '',
+    opts.fgColor || '',
+    opts.bgColor || '',
+    presetKey,
+  ]);
+}
+
+function cacheQrPng(cacheKey: string, png: Uint8Array): Uint8Array {
+  if (qrPngCache.size >= QR_PNG_CACHE_MAX) {
+    const oldestKey = qrPngCache.keys().next().value;
+    if (oldestKey !== undefined) qrPngCache.delete(oldestKey);
+  }
+  qrPngCache.set(cacheKey, png);
+  return png.slice();
+}
+
 export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
+  const template: QrStudioTemplate = opts.template || 'sepay';
+  const safeAddInfo = typeof opts.addInfo === 'string' ? opts.addInfo.trim().slice(0, 80) : '';
+  const badgeClean = typeof opts.badge === 'string' ? opts.badge.trim().slice(0, 12) : '';
+  const cacheKey = buildQrPngCacheKey(opts, template, safeAddInfo, badgeClean);
+  const cached = qrPngCache.get(cacheKey);
+  if (cached) {
+    qrPngCache.delete(cacheKey);
+    qrPngCache.set(cacheKey, cached);
+    return cached.slice();
+  }
+
   const qr = QRCode.create(opts.payload, { errorCorrectionLevel: 'H' });
   const n = qr.modules.size;
   const data = qr.modules.data;
-  const template: QrStudioTemplate = opts.template || 'sepay';
   const brand = getBankBrandRgb(opts.bankCode);
-  const badgeClean = (opts.badge || '').trim();
   const showDefaultBadge = badgeClean.toLowerCase() !== 'none';
   const resolvedBadge = badgeClean && badgeClean.toLowerCase() !== 'auto' && badgeClean.toLowerCase() !== 'none'
     ? badgeClean
@@ -387,12 +458,12 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
           [11, 107, 67],
         );
       }
-      if (opts.addInfo) {
-        canvas.drawTextCentered(canvas.width / 2, qrPx + 70, opts.addInfo, 2, [71, 85, 105]);
+      if (safeAddInfo) {
+        canvas.drawTextCentered(canvas.width / 2, qrPx + 70, safeAddInfo, 2, [71, 85, 105]);
       }
     }
 
-    return encodeRgbPng(canvas.data, canvas.width, canvas.height);
+    return cacheQrPng(cacheKey, encodeRgbPng(canvas.data, canvas.width, canvas.height));
   }
 
   // Standard sharp geometric templates: qronly | compact | sepay | standee
@@ -472,10 +543,10 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
       canvas.drawTextCentered(canvasW / 2, fy, asciiUpper(formatVND(opts.amount), 36), 2, [11, 107, 67]);
       fy += 26;
     }
-    if (opts.addInfo) {
-      canvas.drawTextCentered(canvasW / 2, fy, `ND: ${opts.addInfo}`, 2, [71, 85, 105]);
+    if (safeAddInfo) {
+      canvas.drawTextCentered(canvasW / 2, fy, `ND: ${safeAddInfo}`, 2, [71, 85, 105]);
     }
   }
 
-  return encodeRgbPng(canvas.data, canvas.width, canvas.height);
+  return cacheQrPng(cacheKey, encodeRgbPng(canvas.data, canvas.width, canvas.height));
 }

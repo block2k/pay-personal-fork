@@ -1,3 +1,4 @@
+import { readResponseBytesBounded } from './catalog-fetcher';
 import type { Env } from './env';
 
 export interface AccessJwk extends JsonWebKey {
@@ -9,8 +10,43 @@ export interface AccessJwk extends JsonWebKey {
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 const GOOGLE_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_UPSTREAM_AUTH_BYTES = 64 * 1024;
+const RSA_KEY_CACHE_MAX = 64;
+const decoder = new TextDecoder();
 const jwksCache = new Map<string, { fetchedAt: number; keys: AccessJwk[] }>();
+const rsaVerifyKeyCache = new Map<string, CryptoKey>();
 let googleJwksCache: { fetchedAt: number; keys: AccessJwk[] } | null = null;
+
+async function readJsonBounded<T>(resp: Response, label: string): Promise<T> {
+  const bytes = await readResponseBytesBounded(
+    resp,
+    MAX_UPSTREAM_AUTH_BYTES,
+    `${label} response exceeded 64KB limit`,
+  );
+  return JSON.parse(decoder.decode(bytes)) as T;
+}
+
+async function getCachedRsaVerifyKey(jwk: AccessJwk): Promise<CryptoKey> {
+  const cacheKey = JSON.stringify(jwk);
+  const cached = rsaVerifyKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+  if (!rsaVerifyKeyCache.has(cacheKey)) {
+    if (rsaVerifyKeyCache.size >= RSA_KEY_CACHE_MAX) {
+      const oldest = rsaVerifyKeyCache.keys().next().value;
+      if (oldest !== undefined) rsaVerifyKeyCache.delete(oldest);
+    }
+    rsaVerifyKeyCache.set(cacheKey, cryptoKey);
+  }
+  return cryptoKey;
+}
 
 export function normalizeTeamDomain(raw: string): string {
   const cleaned = raw
@@ -58,7 +94,7 @@ async function fetchAccessJwks(teamHost: string): Promise<AccessJwk[]> {
   if (!resp.ok) {
     throw new Error(`Access certs HTTP ${resp.status}`);
   }
-  const data = (await resp.json()) as { keys?: AccessJwk[] };
+  const data = await readJsonBounded<{ keys?: AccessJwk[] }>(resp, 'Access certs');
   const keys = Array.isArray(data.keys) ? data.keys : [];
   jwksCache.set(teamHost, { fetchedAt: Date.now(), keys });
   return keys;
@@ -75,13 +111,7 @@ async function verifyRs256JwtSignature(
   for (const jwk of candidateKeys) {
     if (jwk.alg && jwk.alg !== 'RS256') continue;
     try {
-      const cryptoKey = await crypto.subtle.importKey(
-        'jwk',
-        jwk,
-        { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-        false,
-        ['verify'],
-      );
+      const cryptoKey = await getCachedRsaVerifyKey(jwk);
       const valid = await crypto.subtle.verify(
         'RSASSA-PKCS1-v1_5',
         cryptoKey,
@@ -109,7 +139,7 @@ async function fetchGoogleJwks(
   if (!resp.ok) {
     throw new Error(`Google certs HTTP ${resp.status}`);
   }
-  const data = (await resp.json()) as { keys?: AccessJwk[] };
+  const data = await readJsonBounded<{ keys?: AccessJwk[] }>(resp, 'Google certs');
   const keys = Array.isArray(data.keys) ? data.keys : [];
   googleJwksCache = { fetchedAt: Date.now(), keys };
   return { keys, fromCache: false };
@@ -314,11 +344,11 @@ export async function verifyTurnstileToken(params: {
     if (!resp.ok) {
       return { ok: false, error: 'Không thể xác minh Turnstile với Cloudflare' };
     }
-    const result = (await resp.json()) as {
+    const result = await readJsonBounded<{
       success?: boolean;
       action?: string;
       hostname?: string;
-    };
+    }>(resp, 'Turnstile verify');
     if (!result.success) {
       return { ok: false, error: 'Xác minh Turnstile không hợp lệ hoặc đã hết hạn' };
     }
@@ -340,8 +370,10 @@ export async function verifyTurnstileToken(params: {
 
 export function clearAccessJwksCache(): void {
   jwksCache.clear();
+  rsaVerifyKeyCache.clear();
 }
 
 export function clearGoogleJwksCache(): void {
   googleJwksCache = null;
+  rsaVerifyKeyCache.clear();
 }
