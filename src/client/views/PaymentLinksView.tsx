@@ -6,11 +6,11 @@ import {
   Trash2,
   XCircle,
   RefreshCw,
+  Send,
   Settings,
   Sparkles,
 } from 'lucide-react';
 import type { BankAccountRecord, PaymentLinkRecord } from '../../shared/types';
-import { VIETQR_BANKS } from '../../shared/banks';
 import { formatVND, getSmartVndSuggestions } from '../../shared/vietqr';
 import { amountToVietnameseWords } from '../../shared/vn-speech';
 import { api } from '../api';
@@ -19,16 +19,12 @@ import { BankBadge, formatShortDateTime, StatusBadge } from './DashboardView';
 import type { SettingsSection } from './SettingsView';
 
 const QUICK_ORDER_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
-  { label: 'Khách tự điền (0đ)', value: 0 },
-  { label: '20k', value: 20_000 },
+  { label: '0đ', value: 0 },
   { label: '50k', value: 50_000 },
   { label: '100k', value: 100_000 },
-  { label: '150k', value: 150_000 },
   { label: '200k', value: 200_000 },
-  { label: '300k', value: 300_000 },
   { label: '500k', value: 500_000 },
   { label: '1 triệu', value: 1_000_000 },
-  { label: '2 triệu', value: 2_000_000 },
 ];
 
 export function PaymentLinksView({
@@ -78,22 +74,10 @@ export function PaymentLinksView({
     setAmountInput(num === 0 ? '0' : num.toLocaleString('vi-VN'));
   };
 
-  const smartSuggestions = useMemo(() => getSmartVndSuggestions(expectedAmount), [expectedAmount]);
-
-  const recentCustomAmounts = useMemo(() => {
-    const presetSet = new Set(QUICK_ORDER_AMOUNTS.map((item) => item.value));
-    const seen = new Set<number>();
-    const out: number[] = [];
-    for (const item of links) {
-      const amt = Math.round(Number(item.expected_amount || 0));
-      if (amt > 0 && !presetSet.has(amt) && !seen.has(amt)) {
-        seen.add(amt);
-        out.push(amt);
-        if (out.length === 3) break;
-      }
-    }
-    return out;
-  }, [links]);
+  const smartSuggestions = useMemo(
+    () => (expectedAmount > 0 && expectedAmount < 10_000 ? getSmartVndSuggestions(expectedAmount) : []),
+    [expectedAmount],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -104,7 +88,10 @@ export function PaymentLinksView({
       ]);
       setLinks(linksRes.data);
       setAccounts(accRes.data);
-      if (accRes.data.length > 0 && (!accountNumber || !accRes.data.some((a) => a.account_number === accountNumber))) {
+      if (accRes.data.length === 0) {
+        setAccountNumber('');
+        setAccountHolder('');
+      } else if (!accountNumber || !accRes.data.some((a) => a.account_number === accountNumber)) {
         const def = accRes.data.find((a) => a.is_default) || accRes.data[0];
         setBankCode(def.bank_code);
         setAccountNumber(def.account_number);
@@ -123,8 +110,8 @@ export function PaymentLinksView({
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!accountNumber.trim() || !accountHolder.trim()) {
-      notify('Vui lòng chọn hoặc nhập tài khoản ngân hàng nhận tiền', 'error');
+    if (accounts.length === 0 || !accountNumber.trim() || !accountHolder.trim()) {
+      notify('Vui lòng cấu hình tài khoản ngân hàng nhận tiền trong Cài đặt trước', 'error');
       return;
     }
     setCreating(true);
@@ -168,6 +155,31 @@ export function PaymentLinksView({
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không thể xoá link', 'error');
     }
+  };
+
+  const handleShareZalo = async (lk: PaymentLinkRecord) => {
+    const payUrl = `${origin}/pay/${lk.slug}`;
+    const amountPart = lk.expected_amount > 0 ? ` - ${formatVND(lk.expected_amount)}` : '';
+    const shareText = `Đơn ${lk.order_code}${amountPart}. Mời quý khách mở link để quét mã VietQR thanh toán:\n${payUrl}`;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `Thanh toán đơn ${lk.order_code}`,
+          text: shareText,
+          url: payUrl,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard?.writeText(shareText);
+      notify('Đã chép tin nhắn kèm link — mở Zalo và dán (Ctrl+V) gửi khách');
+    } catch {
+      notify('Đang mở Zalo — hãy sao chép link thanh toán để gửi khách', 'info');
+    }
+    window.open('https://chat.zalo.me/', '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -257,163 +269,114 @@ export function PaymentLinksView({
                   required
                 />
               </label>
-              <label className="field">
-                <span className="field-label">Tên khách hàng (tuỳ chọn)</span>
-                <input
-                  className="input"
-                  placeholder="VD: Anh Minh - Zalo"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                />
-              </label>
-            </div>
 
-            <div className="form-grid">
               <div className="field">
-                <span className="field-label">Mã đơn đối soát (Bắt buộc khách ghi đúng)</span>
-                <div className="copy-row">
-                  <input
-                    className="input mono"
-                    value={orderCode}
-                    onChange={(e) => setOrderCode(e.target.value.toUpperCase())}
-                    required
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setOrderCode(`PAY${Math.floor(100000 + Math.random() * 900000)}`)}
-                  >
-                    <Sparkles size={13} aria-hidden="true" />
-                  </button>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <label htmlFor="order-expected-amount" className="field-label">
+                    Số tiền cần thu (VND)
+                  </label>
+                  <strong className="amount-credit mono" style={{ fontSize: '13.5px' }}>
+                    {expectedAmount > 0 ? formatVND(expectedAmount) : 'Khách tự điền'}
+                  </strong>
                 </div>
+                <input
+                  id="order-expected-amount"
+                  type="text"
+                  inputMode="numeric"
+                  className="input mono"
+                  placeholder="0 nếu khách tự điền"
+                  value={amountInput}
+                  onChange={(e) => handleAmountInputChange(e.target.value)}
+                />
+                {expectedAmount >= 1_000 && (
+                  <div style={{ fontSize: '12px', color: 'var(--emerald-ink)', fontWeight: 600 }}>
+                    Bằng chữ: {amountToVietnameseWords(expectedAmount)}
+                  </div>
+                )}
               </div>
-
-              <label className="field">
-                <span className="field-label">Thời hạn thanh toán</span>
-                <select className="select" value={expiresMinutes} onChange={(e) => setExpiresMinutes(e.target.value)}>
-                  <option value="15">15 phút</option>
-                  <option value="60">1 giờ</option>
-                  <option value="1440">24 giờ</option>
-                  <option value="">Không giới hạn</option>
-                </select>
-              </label>
             </div>
 
-            <div className="field">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <label htmlFor="order-expected-amount" className="field-label">
-                  Số tiền cần thu (VND — nhập 0 nếu khách tự điền)
-                </label>
-                <strong className="amount-credit mono" style={{ fontSize: '13.5px' }}>
-                  {expectedAmount > 0 ? formatVND(expectedAmount) : 'Khách tự điền số tiền'}
-                </strong>
-              </div>
-              <input
-                id="order-expected-amount"
-                type="text"
-                inputMode="numeric"
-                className="input mono"
-                placeholder="0 — để trống hoặc nhập 0 nếu khách tự điền"
-                value={amountInput}
-                onChange={(e) => handleAmountInputChange(e.target.value)}
-              />
-              {expectedAmount >= 1_000 && (
-                <div style={{ fontSize: '12px', color: 'var(--emerald-ink)', fontWeight: 600 }}>
-                  Bằng chữ: {amountToVietnameseWords(expectedAmount)}
-                </div>
-              )}
-              {smartSuggestions.length > 0 && (
-                <div
-                  className="chip-group"
-                  style={{ alignItems: 'center', marginTop: 2 }}
-                  role="group"
-                  aria-label="Gợi ý mệnh giá theo số đang nhập"
+            <div
+              className="chip-group"
+              role="group"
+              aria-label="Chọn nhanh số tiền phổ biến"
+            >
+              {smartSuggestions.map((val) => (
+                <button
+                  key={`suggest-${val}`}
+                  type="button"
+                  className="filter-chip is-active"
+                  onClick={() => applyAmount(val)}
                 >
-                  <span style={{ fontSize: '12px', color: 'var(--ink-muted)', fontWeight: 600 }}>
-                    Gợi ý nhanh:
-                  </span>
-                  {smartSuggestions.map((val) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className="filter-chip is-active"
-                      onClick={() => applyAmount(val)}
-                    >
-                      {formatVND(val)}
-                    </button>
-                  ))}
-                </div>
-              )}
-              <div
-                className="chip-group"
-                style={{ marginTop: 2 }}
-                role="group"
-                aria-label="Chọn nhanh số tiền phổ biến"
-              >
-                {QUICK_ORDER_AMOUNTS.map((item) => (
-                  <button
-                    key={item.value}
-                    type="button"
-                    className={`filter-chip${expectedAmount === item.value ? ' is-active' : ''}`}
-                    onClick={() => applyAmount(item.value)}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-                {recentCustomAmounts.map((val) => (
-                  <button
-                    key={`recent-${val}`}
-                    type="button"
-                    className={`filter-chip${expectedAmount === val ? ' is-active' : ''}`}
-                    onClick={() => applyAmount(val)}
-                  >
-                    Gần đây: {formatVND(val)}
-                  </button>
-                ))}
-              </div>
+                  {formatVND(val)}
+                </button>
+              ))}
+              {QUICK_ORDER_AMOUNTS.map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  className={`filter-chip${expectedAmount === item.value ? ' is-active' : ''}`}
+                  onClick={() => applyAmount(item.value)}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
 
-            <details className="flat-well" open={accounts.length === 0}>
+            <details className="flat-well">
               <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                {accounts.length > 0 ? 'Tuỳ chỉnh / nhập tài khoản nhận khác' : 'Thông tin tài khoản nhận chuyển khoản'}
+                Tuỳ chọn thêm: Khách hàng, thời hạn ({expiresMinutes ? `${expiresMinutes} phút` : 'không giới hạn'}) &amp; mã đơn ({orderCode})
               </summary>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
-                <div className="form-grid">
-                  <label className="field">
-                    <span className="field-label">Ngân hàng nhận</span>
-                    <select className="select" value={bankCode} onChange={(e) => setBankCode(e.target.value)}>
-                      {VIETQR_BANKS.map((b) => (
-                        <option key={b.code} value={b.code}>
-                          {b.shortName} ({b.code})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span className="field-label">Số tài khoản nhận</span>
-                    <input
-                      className="input mono"
-                      value={accountNumber}
-                      onChange={(e) => setAccountNumber(e.target.value)}
-                      required
-                    />
-                  </label>
-                </div>
-
+              <div className="form-grid-3" style={{ marginTop: 12 }}>
                 <label className="field">
-                  <span className="field-label">Chủ tài khoản</span>
+                  <span className="field-label">Tên khách hàng</span>
                   <input
                     className="input"
-                    value={accountHolder}
-                    onChange={(e) => setAccountHolder(e.target.value.toUpperCase())}
-                    required
+                    placeholder="VD: Anh Minh - Zalo"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
                   />
                 </label>
+
+                <label className="field">
+                  <span className="field-label">Thời hạn thanh toán</span>
+                  <select className="select" value={expiresMinutes} onChange={(e) => setExpiresMinutes(e.target.value)}>
+                    <option value="15">15 phút</option>
+                    <option value="60">1 giờ</option>
+                    <option value="1440">24 giờ</option>
+                    <option value="">Không giới hạn</option>
+                  </select>
+                </label>
+
+                <div className="field">
+                  <span className="field-label">Mã đơn đối soát</span>
+                  <div className="copy-row">
+                    <input
+                      className="input mono"
+                      value={orderCode}
+                      onChange={(e) => setOrderCode(e.target.value.toUpperCase())}
+                      required
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Tạo mã đơn ngẫu nhiên"
+                      aria-label="Tạo mã đơn ngẫu nhiên"
+                      onClick={() => setOrderCode(`PAY${Math.floor(100000 + Math.random() * 900000)}`)}
+                    >
+                      <Sparkles size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
               </div>
             </details>
 
             <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-              <button type="submit" className="btn btn-primary" disabled={creating}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={creating || accounts.length === 0 || !accountNumber.trim()}
+              >
                 <Plus size={15} aria-hidden="true" />
                 <span>{creating ? 'Đang tạo...' : 'Tạo Link thanh toán'}</span>
               </button>
@@ -510,7 +473,7 @@ export function PaymentLinksView({
                         <StatusBadge status={lk.status} />
                       </td>
                       <td>
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                           <CopyButton value={payUrl} label="link thanh toán" text="Chép Link" size="sm" />
                           <a
                             href={`/pay/${lk.slug}`}
@@ -521,6 +484,16 @@ export function PaymentLinksView({
                             <ExternalLink size={13} aria-hidden="true" />
                             <span>Mở</span>
                           </a>
+                          {(lk.status === 'pending' || lk.status === 'underpaid') && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              onClick={() => void handleShareZalo(lk)}
+                            >
+                              <Send size={13} aria-hidden="true" />
+                              <span>Gửi Zalo</span>
+                            </button>
+                          )}
                         </div>
                       </td>
                       <td className="align-right">

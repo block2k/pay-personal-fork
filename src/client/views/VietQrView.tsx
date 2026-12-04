@@ -55,8 +55,6 @@ const QUICK_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
   { label: '1 triệu', value: 1_000_000 },
 ];
 
-const POPULAR_BANK_CODES = ['TPB', 'VBA', 'VCB', 'MB', 'ACB', 'TCB', 'BIDV', 'VPB', 'CAKE', 'ICB'] as const;
-
 const STUDIO_TEMPLATES: ReadonlyArray<{
   id: QrStudioTemplate;
   name: string;
@@ -121,7 +119,10 @@ export function VietQrView({
       const [accRes, setRes] = await Promise.all([api.listBankAccounts(), api.getSettings()]);
       const list = Array.isArray(accRes?.data) ? accRes.data : [];
       setAccounts(list);
-      if (list.length > 0 && (!accountNumber || !list.some((a) => a.account_number === accountNumber))) {
+      if (list.length === 0) {
+        setAccountNumber('');
+        setAccountHolder('');
+      } else if (!accountNumber || !list.some((a) => a.account_number === accountNumber)) {
         const def = list.find((a) => a.is_default) || list[0];
         setSelectedBankCode(def.bank_code);
         setAccountNumber(def.account_number);
@@ -144,21 +145,6 @@ export function VietQrView({
   const activeBank = useMemo(
     () => findBank(selectedBankCode) || VIETQR_BANKS[0],
     [selectedBankCode],
-  );
-
-  const popularBanks = useMemo(
-    () => POPULAR_BANK_CODES.map((c) => findBank(c)).filter((b): b is NonNullable<typeof b> => Boolean(b)),
-    [],
-  );
-
-  const isOwnedShopAccount = useMemo(
-    () =>
-      accounts.some(
-        (a) =>
-          a.account_number.trim() === accountNumber.trim() &&
-          (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === activeBank.code,
-      ),
-    [accounts, accountNumber, activeBank.code],
   );
 
   const resolvedBadgeParam = useMemo(() => {
@@ -654,74 +640,6 @@ export function VietQrView({
                   </button>
                 ))}
               </div>
-
-              <details className="flat-well" open={accounts.length === 0}>
-                <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                  {accounts.length > 0 ? 'Hoặc nhập nhanh số tài khoản khác' : 'Hoặc nhập nhanh số tài khoản'}
-                </summary>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
-                  <div className="bank-quick-grid" role="group" aria-label="Chọn nhanh ngân hàng phổ biến">
-                    {popularBanks.map((b) => {
-                      const active = selectedBankCode === b.code;
-                      return (
-                        <button
-                          key={b.code}
-                          type="button"
-                          className={`bank-quick-btn${active ? ' is-active' : ''}`}
-                          onClick={() => setSelectedBankCode(b.code)}
-                        >
-                          <img
-                            src={b.logo}
-                            alt=""
-                            aria-hidden="true"
-                            onError={(e) => {
-                              e.currentTarget.style.display = 'none';
-                            }}
-                          />
-                          <span>{b.shortName}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="form-grid">
-                    <label className="field">
-                      <span className="field-label">Chọn trong 40+ ngân hàng VN</span>
-                      <select
-                        className="select"
-                        value={selectedBankCode}
-                        onChange={(e) => setSelectedBankCode(e.target.value)}
-                      >
-                        {VIETQR_BANKS.map((b) => (
-                          <option key={b.code} value={b.code}>
-                            {b.shortName} ({b.code})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <label className="field">
-                      <span className="field-label">Số tài khoản nhận tiền</span>
-                      <input
-                        className="input mono"
-                        placeholder="VD: 1234567890"
-                        value={accountNumber}
-                        onChange={(e) => setAccountNumber(e.target.value)}
-                      />
-                    </label>
-                  </div>
-
-                  <label className="field">
-                    <span className="field-label">Tên chủ tài khoản (không dấu)</span>
-                    <input
-                      className="input"
-                      placeholder="VD: NGUYEN VAN A"
-                      value={accountHolder}
-                      onChange={(e) => setAccountHolder(e.target.value.toUpperCase())}
-                    />
-                  </label>
-                </div>
-              </details>
             </div>
           </section>
 
@@ -962,11 +880,6 @@ export function VietQrView({
                 Ảnh PNG tạo trực tiếp từ máy chủ `/img` — an toàn tốc độ cao, không phụ thuộc bên thứ ba.
               </p>
             </div>
-            {!isOwnedShopAccount && accountNumber.trim() && (
-              <span className="badge badge-warning" title="Tài khoản chưa đăng ký trong Cài đặt shop chỉ xem được khi đang đăng nhập Admin">
-                Ngoài danh sách shop
-              </span>
-            )}
           </div>
 
           <div
@@ -978,10 +891,20 @@ export function VietQrView({
                 <div className="empty-state-icon" aria-hidden="true">
                   <QrCode size={20} />
                 </div>
-                <h3>Nhập số tài khoản ở khung bên trái</h3>
+                <h3>Chưa có tài khoản nhận tiền</h3>
                 <p>
-                  Thẻ thanh toán VietQR chuẩn ngân hàng sẽ hiển thị ngay lập tức để bạn sao chép hoặc tải ảnh về điện thoại.
+                  Thêm tài khoản ngân hàng trong Cài đặt để tạo thẻ VietQR Studio và xuất ảnh PNG từ `/img`.
                 </p>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => onOpenSettings('accounts')}
+                  >
+                    <Settings size={14} aria-hidden="true" />
+                    <span>Cấu hình tài khoản →</span>
+                  </button>
+                )}
               </div>
             ) : (
               <>

@@ -1,7 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Volume2,
-  VolumeX,
   Play,
   Pause,
   Square,
@@ -42,6 +41,7 @@ import {
   saveVoicePrefs,
   VOICE_PREFS_EVENT,
   type RealtimeStatus,
+  type SpeechEngineMode,
   type VoicePrefs,
 } from '../realtime';
 import { BankBadge, formatShortDateTime } from './DashboardView';
@@ -243,16 +243,27 @@ export function VoiceAnnouncerView({
     { includeBank: prefs.includeBank, includeOrder: prefs.includeOrder },
   );
 
+  const creditTxs = useMemo(
+    () => recentTxs.filter((tx) => tx.transaction_type === 'credit'),
+    [recentTxs],
+  );
+
   return (
     <div>
       <header className="page-header">
         <div>
           <h1>Loa đọc tiền về</h1>
           <p>
-            Phát tiếng chuông và đọc rõ số tiền vừa nhận bằng giọng tiếng Việt tự nhiên ngay khi khách chuyển khoản.
+            Phát chuông Ting Ting và đọc rõ số tiền tiếng Việt ngay khi khách chuyển khoản vào tài khoản.
           </p>
         </div>
         <div className="header-actions">
+          {wakeLockActive && (
+            <span className="badge badge-success">
+              <Sun size={12} aria-hidden="true" />
+              <span>Giữ màn hình sáng</span>
+            </span>
+          )}
           <span className={`rt-badge rt-${realtimeStatus}`}>
             <Radio size={13} aria-hidden="true" />
             <span>
@@ -263,207 +274,185 @@ export function VoiceAnnouncerView({
                   : 'Tạm ngắt kết nối'}
             </span>
           </span>
+          {onOpenSettings && (
+            <button type="button" className="btn btn-sm" onClick={() => onOpenSettings('alerts')}>
+              <Settings size={13} aria-hidden="true" />
+              <span>Cài đặt nâng cao →</span>
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Activation Banner */}
-      <section className="panel" style={{ marginBottom: 18 }}>
-        <div
-          className="panel-body"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 14,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <span className="brand-mark" style={{ width: 42, height: 42 }} aria-hidden="true">
-              {prefs.voiceEnabled || prefs.chimeEnabled ? <Volume2 size={20} /> : <VolumeX size={20} />}
-            </span>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: '15px' }}>
-                {audioUnlocked && (prefs.voiceEnabled || prefs.chimeEnabled)
-                  ? 'Loa báo tiền về đang hoạt động'
-                  : 'Bấm kích hoạt loa để trình duyệt cho phép phát tiếng tự động'}
-              </div>
-              <div style={{ fontSize: '13px', color: 'var(--ink-secondary)', marginTop: 2 }}>
-                Mở trang này trên điện thoại, máy tính bảng hoặc máy tính tại quầy để nghe đọc số tiền ngay khi có khách chuyển khoản.
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            {wakeLockActive && (
-              <span className="badge badge-success">
-                <Sun size={12} aria-hidden="true" />
-                <span>Giữ màn hình sáng</span>
-              </span>
-            )}
-            <button type="button" className="btn btn-primary" onClick={() => void handleActivateSpeaker()}>
-              <Volume2 size={15} aria-hidden="true" />
-              <span>{audioUnlocked ? 'Đang bật loa · Nghe lại' : 'Bật Loa Báo Tiền Về'}</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
       <div className="grid-2">
-        {/* Left: Voice Settings & Test */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Cấu hình loa hiện tại</h2>
-                <p className="panel-sub">Cài đặt chi tiết chuông, giọng Google và âm lượng được quản lý tập trung tại Cài đặt.</p>
+        {/* Left: Primary Voice Controls */}
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Điều khiển loa &amp; Giọng đọc</h2>
+            </div>
+            <span className={audioUnlocked && (prefs.voiceEnabled || prefs.chimeEnabled) ? 'badge badge-success' : 'badge badge-neutral'}>
+              {audioUnlocked && (prefs.voiceEnabled || prefs.chimeEnabled) ? 'Loa sẵn sàng' : 'Chưa mở khoá loa'}
+            </span>
+          </div>
+
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <label className="switch-row" style={{ cursor: 'pointer' }}>
+              <div className="switch-copy">
+                <strong>Bật chuông Ting Ting</strong>
+                <span>Phát tiếng chuông báo hiệu ngay khi có tiền vào</span>
               </div>
-              {onOpenSettings && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onOpenSettings('alerts')}
+              <input
+                type="checkbox"
+                checked={prefs.chimeEnabled}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  updatePrefs({ chimeEnabled: enabled });
+                  if (enabled) {
+                    void unlockAudioEngine();
+                    setAudioUnlocked(true);
+                  }
+                }}
+              />
+            </label>
+
+            <label className="switch-row" style={{ cursor: 'pointer' }}>
+              <div className="switch-copy">
+                <strong>Bật giọng đọc tiếng Việt</strong>
+                <span>Tự động đọc số tiền và ngân hàng vừa nhận</span>
+              </div>
+              <input
+                type="checkbox"
+                checked={prefs.voiceEnabled}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  updatePrefs({ voiceEnabled: enabled });
+                  if (enabled) {
+                    void unlockAudioEngine();
+                    setAudioUnlocked(true);
+                  }
+                }}
+              />
+            </label>
+
+            <div className="form-grid">
+              <label className="field">
+                <span className="field-label">
+                  Nguồn giọng đọc ({googleTtsConfigured ? 'Có Google TTS' : `${nativeVoices.length} giọng máy`})
+                </span>
+                <select
+                  className="select"
+                  value={prefs.engineMode}
+                  onChange={(e) => updatePrefs({ engineMode: e.target.value as SpeechEngineMode })}
                 >
-                  <Settings size={13} aria-hidden="true" />
-                  <span>Tuỳ chỉnh tại Cài đặt →</span>
-                </button>
-              )}
+                  <option value="hybrid">Tự động kết hợp (Khuyên dùng)</option>
+                  <option value="cloud">Giọng Google trực tuyến</option>
+                  <option value="native">Giọng trên thiết bị ({nativeVoices.length})</option>
+                </select>
+              </label>
+
+              <label className="field">
+                <span className="field-label">Âm lượng ({Math.round(prefs.volume * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1}
+                  step={0.05}
+                  value={prefs.volume}
+                  onChange={(e) => updatePrefs({ volume: Number(e.target.value) })}
+                />
+              </label>
             </div>
 
-            <div className="panel-body">
-              <div className="ledger-table">
-                <div className="ledger-cell">
-                  <span className="ledger-label">Cách phát giọng đọc</span>
-                  <div className="ledger-val">
-                    <span className="badge badge-brand">
-                      {prefs.engineMode === 'native'
-                        ? 'Giọng trên thiết bị'
-                        : prefs.engineMode === 'cloud'
-                          ? 'Giọng đọc Google'
-                          : 'Tự động kết hợp'}
-                    </span>
-                  </div>
-                </div>
-                <div className="ledger-cell">
-                  <span className="ledger-label">Chuông &amp; Đọc tiền</span>
-                  <div className="ledger-val" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <span className={prefs.chimeEnabled ? 'badge badge-success' : 'badge badge-neutral'}>
-                      {prefs.chimeEnabled ? 'Chuông Bật' : 'Chuông Tắt'}
-                    </span>
-                    <span className={prefs.voiceEnabled ? 'badge badge-success' : 'badge badge-neutral'}>
-                      {prefs.voiceEnabled ? 'Giọng Bật' : 'Giọng Tắt'}
-                    </span>
-                  </div>
-                </div>
-                <div className="ledger-cell">
-                  <span className="ledger-label">Giọng có sẵn trên máy</span>
-                  <div className="ledger-val mono" style={{ fontSize: '12px' }}>
-                    {nativeVoices.length > 0 ? `${nativeVoices.length} giọng tiếng Việt` : 'Dùng giọng Google trực tuyến'}
-                    {googleTtsConfigured ? ' · Cao cấp' : ''}
-                  </div>
-                </div>
-                <div className="ledger-cell">
-                  <span className="ledger-label">Tốc độ · Cao độ · Âm lượng</span>
-                  <div className="ledger-val mono" style={{ fontSize: '12.5px' }}>
-                    {prefs.rate.toFixed(2)}x · {prefs.pitch.toFixed(2)} · {Math.round(prefs.volume * 100)}%
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          {/* Interactive ReaderController + Live Sentence/Word Boundary Highlight */}
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Điều khiển phát giọng đọc</h2>
-                <p className="panel-sub">
-                  Hỗ trợ tạm dừng, đọc tiếp, quay lại câu trước và tự động tô sáng từng chữ đang đọc.
-                </p>
-              </div>
-              <span
-                className={
-                  player.status === 'playing'
-                    ? 'badge badge-success'
-                    : player.status === 'paused'
-                      ? 'badge badge-brand'
-                      : 'badge badge-neutral'
-                }
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-primary" onClick={() => void handleTestSpeak()}>
+                <Play size={14} aria-hidden="true" />
+                <span>Phát thử giọng đọc</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  void unlockAudioEngine();
+                  setAudioUnlocked(true);
+                  playTingTingSound(prefs.volume);
+                }}
               >
-                {player.status === 'playing'
-                  ? 'Đang đọc'
-                  : player.status === 'paused'
-                    ? 'Đang tạm dừng'
-                    : player.status === 'loading'
-                      ? 'Đang chuẩn bị giọng...'
-                      : 'Đang chờ'}
-              </span>
+                <Volume2 size={14} aria-hidden="true" />
+                <span>Thử chuông</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={readingReport}
+                onClick={() => void handleSpeakDailyReport()}
+              >
+                <FileText size={14} aria-hidden="true" />
+                <span>{readingReport ? 'Đang đọc...' : 'Đọc doanh thu hôm nay'}</span>
+              </button>
             </div>
 
-            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {player.status === 'paused' ? (
-                  <button type="button" className="btn btn-primary btn-sm" onClick={resumeSpeech}>
-                    <Play size={13} aria-hidden="true" />
-                    <span>Tiếp tục</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={player.status !== 'playing'}
-                    onClick={pauseSpeech}
-                  >
-                    <Pause size={13} aria-hidden="true" />
-                    <span>Tạm dừng</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={player.sentences.length <= 1 || player.sentenceIndex <= 0}
-                  onClick={() => skipSpeechSentence(-1)}
-                >
-                  <SkipBack size={13} aria-hidden="true" />
-                  <span>Câu trước</span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={player.sentences.length <= 1 || player.sentenceIndex >= player.sentences.length - 1}
-                  onClick={() => skipSpeechSentence(1)}
-                >
-                  <SkipForward size={13} aria-hidden="true" />
-                  <span>Câu tiếp</span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={player.status === 'idle'}
-                  onClick={stopSpeech}
-                >
-                  <Square size={13} aria-hidden="true" />
-                  <span>Dừng hẳn</span>
-                </button>
-              </div>
-
-              {player.sentences.length > 0 && (
-                <div
-                  className="flat-well"
-                  role="region"
-                  aria-label="Tiến trình đọc từng câu"
-                  style={{ display: 'flex', flexDirection: 'column', gap: 6, lineHeight: 1.6, fontSize: '13.5px' }}
-                >
+            {(player.status !== 'idle' || player.sentences.length > 0) && (
+              <div
+                className="flat-well"
+                role="region"
+                aria-label="Điều khiển phát giọng đọc"
+                style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+              >
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {player.status === 'paused' ? (
+                      <button type="button" className="btn btn-primary btn-sm" onClick={resumeSpeech}>
+                        <Play size={13} aria-hidden="true" />
+                        <span>Tiếp tục</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={player.status !== 'playing'}
+                        onClick={pauseSpeech}
+                      >
+                        <Pause size={13} aria-hidden="true" />
+                        <span>Tạm dừng</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={player.sentences.length <= 1 || player.sentenceIndex <= 0}
+                      onClick={() => skipSpeechSentence(-1)}
+                      aria-label="Câu trước"
+                    >
+                      <SkipBack size={13} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={player.sentences.length <= 1 || player.sentenceIndex >= player.sentences.length - 1}
+                      onClick={() => skipSpeechSentence(1)}
+                      aria-label="Câu tiếp"
+                    >
+                      <SkipForward size={13} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={player.status === 'idle'}
+                      onClick={stopSpeech}
+                    >
+                      <Square size={13} aria-hidden="true" />
+                      <span>Dừng</span>
+                    </button>
+                  </div>
                   {player.activeVoiceLabel && (
-                    <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                      Giọng đang phát: <span className="mono">{player.activeVoiceLabel}</span> · Câu{' '}
-                      {player.sentenceIndex + 1}/{player.sentences.length}
-                    </div>
+                    <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
+                      {player.activeVoiceLabel} · {player.sentenceIndex + 1}/{player.sentences.length}
+                    </span>
                   )}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                </div>
+
+                {player.sentences.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '13px', lineHeight: 1.55 }}>
                     {player.sentences.map((sent, idx) => {
                       const isCurrent = idx === player.sentenceIndex;
                       const showWordHighlight =
@@ -489,7 +478,7 @@ export function VoiceAnnouncerView({
                             background: isCurrent ? 'var(--brand-soft)' : 'transparent',
                             color: isCurrent ? 'var(--brand-ink)' : 'var(--ink-secondary)',
                             fontWeight: isCurrent ? 600 : 400,
-                            padding: '5px 8px',
+                            padding: '4px 8px',
                             borderRadius: 6,
                             cursor: 'pointer',
                             fontFamily: 'inherit',
@@ -518,133 +507,108 @@ export function VoiceAnnouncerView({
                       );
                     })}
                   </div>
-                </div>
-              )}
-            </div>
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Nghe thử đọc số tiền &amp; Báo cáo nhiều câu</h2>
-                <p className="panel-sub">Kiểm tra âm lượng, đọc báo cáo doanh thu hôm nay hoặc bất kỳ thông báo tiếng Việt dài nào.</p>
+                )}
               </div>
-            </div>
-            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="form-grid">
+            )}
+
+            <details className="raw-details">
+              <summary>
+                <span>Khắc phục lỗi tự phát trên trình duyệt &amp; Tuỳ chỉnh câu thử</span>
+              </summary>
+              <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+                  <div>• Trình duyệt chặn tự phát âm thanh nếu bạn chưa chạm vào trang: hãy bấm <strong>Phát thử giọng đọc</strong> hoặc nút mở khoá bên dưới khi mới mở ca.</div>
+                  <div>• Trên iPhone / iPad, hãy gạt tắt chế độ Im lặng bên hông máy và giữ tab này sáng trên màn hình quầy.</div>
+                </div>
+                <div>
+                  <button type="button" className="btn btn-sm" onClick={() => void handleActivateSpeaker()}>
+                    <Volume2 size={13} aria-hidden="true" />
+                    <span>Mở khoá loa &amp; Giữ sáng màn hình</span>
+                  </button>
+                </div>
+
+                <hr className="section-divider" />
+
+                <div className="form-grid-3">
+                  <label className="field">
+                    <span className="field-label">Số tiền thử (VND)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1000}
+                      className="input mono"
+                      value={sampleAmount}
+                      onChange={(e) => setSampleAmount(Math.max(0, Number(e.target.value)))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Ngân hàng</span>
+                    <input
+                      className="input"
+                      value={sampleBank}
+                      onChange={(e) => setSampleBank(e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Mã đơn</span>
+                    <input
+                      className="input mono"
+                      value={sampleOrder}
+                      onChange={(e) => setSampleOrder(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                  Câu sẽ đọc: <strong>"{sampleSentence}"</strong>
+                </div>
+
                 <label className="field">
-                  <span className="field-label">Số tiền mẫu (VND)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={1000}
-                    className="input mono"
-                    value={sampleAmount}
-                    onChange={(e) => setSampleAmount(Math.max(0, Number(e.target.value)))}
+                  <span className="field-label">Đọc thử đoạn văn / lời chào tuỳ chọn</span>
+                  <textarea
+                    className="textarea"
+                    rows={2}
+                    value={customArticleText}
+                    onChange={(e) => setCustomArticleText(e.target.value)}
                   />
                 </label>
-                <label className="field">
-                  <span className="field-label">Ngân hàng / Ví</span>
-                  <input
-                    className="input"
-                    value={sampleBank}
-                    onChange={(e) => setSampleBank(e.target.value)}
-                  />
-                </label>
-              </div>
-
-              <label className="field">
-                <span className="field-label">Mã đơn hàng (tuỳ chọn)</span>
-                <input
-                  className="input mono"
-                  value={sampleOrder}
-                  onChange={(e) => setSampleOrder(e.target.value)}
-                />
-              </label>
-
-              <div className="flat-well" style={{ fontSize: '13.5px', lineHeight: 1.55 }}>
-                <div style={{ fontSize: '12px', color: 'var(--ink-muted)', marginBottom: 4 }}>Câu sẽ đọc:</div>
-                <strong>"{sampleSentence}"</strong>
-                <div style={{ fontSize: '12px', color: 'var(--emerald-ink)', marginTop: 4 }}>
-                  Số tiền bằng chữ: {amountToVietnameseWords(sampleAmount)}
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!customArticleText.trim()}
+                    onClick={() => void handleSpeakArticle(customArticleText, false)}
+                  >
+                    <Play size={13} aria-hidden="true" />
+                    <span>Đọc đoạn văn trên</span>
+                  </button>
                 </div>
               </div>
+            </details>
+          </div>
+        </section>
 
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn-primary" onClick={() => void handleTestSpeak()}>
-                  <Play size={14} aria-hidden="true" />
-                  <span>Nghe thử ngay</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    void unlockAudioEngine();
-                    playTingTingSound(prefs.volume);
-                  }}
-                >
-                  <span>Chỉ thử chuông Ting Ting</span>
-                </button>
-              </div>
-
-              <hr className="section-divider" />
-
-              <label className="field">
-                <span className="field-label">Đọc thử lời chào hoặc thông báo dài tại quầy</span>
-                <textarea
-                  className="textarea"
-                  rows={3}
-                  value={customArticleText}
-                  onChange={(e) => setCustomArticleText(e.target.value)}
-                />
-              </label>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!customArticleText.trim()}
-                  onClick={() => void handleSpeakArticle(customArticleText, false)}
-                >
-                  <Play size={13} aria-hidden="true" />
-                  <span>Đọc đoạn văn trên</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={readingReport}
-                  onClick={() => void handleSpeakDailyReport()}
-                >
-                  <FileText size={13} aria-hidden="true" />
-                  <span>{readingReport ? 'Đang tổng hợp...' : 'Đọc tổng kết doanh thu hôm nay'}</span>
-                </button>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        {/* Right: Recent Transactions with Replay & Print */}
+        {/* Right: Live Recent Credit Log with Replay & Print */}
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Giao dịch gần đây &amp; đọc lại</h2>
-              <p className="panel-sub">Tự động cập nhật ngay khi có tiền vào tài khoản.</p>
+              <h2>Tiền về gần đây &amp; Đọc lại</h2>
             </div>
             <span className="badge badge-neutral">
               <ShieldCheck size={12} aria-hidden="true" />
-              <span>{recentTxs.length} giao dịch</span>
+              <span>{creditTxs.length} giao dịch</span>
             </span>
           </div>
 
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {recentTxs.length === 0 ? (
+            {creditTxs.length === 0 ? (
               <div className="empty-state">
-                <h3>Chưa có giao dịch nào</h3>
-                <p>Khi có tiền về qua Email hoặc thông báo điện thoại, giao dịch sẽ hiện tại đây và phát loa ngay.</p>
+                <h3>Chưa có giao dịch tiền vào</h3>
+                <p>Giao dịch chuyển khoản đến sẽ hiện trực tiếp tại đây và tự động phát loa.</p>
               </div>
             ) : (
-              recentTxs.map((tx) => {
+              creditTxs.map((tx) => {
                 const dt = formatShortDateTime(tx.transaction_date);
-                const isDebit = tx.transaction_type === 'debit';
                 return (
                   <div key={tx.id} className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -654,22 +618,14 @@ export function VoiceAnnouncerView({
                           {dt.time} · {dt.date}
                         </span>
                       </div>
-                      <strong className={isDebit ? 'amount-debit mono' : 'amount-credit mono'} style={{ fontSize: '15px' }}>
-                        {isDebit ? '-' : '+'}
-                        {formatVND(tx.amount)}
+                      <strong className="amount-credit mono" style={{ fontSize: '15px' }}>
+                        +{formatVND(tx.amount)}
                       </strong>
-                    </div>
-
-                    <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
-                      {buildTransactionSpeechText(tx, {
-                        includeBank: prefs.includeBank,
-                        includeOrder: prefs.includeOrder,
-                      })}
                     </div>
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                        {tx.order_id ? `Mã đơn: ${tx.order_id}` : tx.description?.slice(0, 48) || '—'}
+                        {tx.order_id ? `Mã: ${tx.order_id}` : tx.description?.slice(0, 48) || '—'}
                       </span>
                       <div style={{ display: 'flex', gap: 6 }}>
                         <button type="button" className="btn btn-sm" onClick={() => void replayTransaction(tx)}>
@@ -678,7 +634,7 @@ export function VoiceAnnouncerView({
                         </button>
                         <button type="button" className="btn btn-sm" onClick={() => onPrintTransaction(tx)}>
                           <Printer size={13} aria-hidden="true" />
-                          <span>In hoá đơn</span>
+                          <span>In</span>
                         </button>
                       </div>
                     </div>

@@ -9,7 +9,6 @@ import {
   FileText,
   Link2,
   Monitor,
-  Palette,
   Plus,
   Printer,
   Receipt,
@@ -1014,61 +1013,6 @@ export function ReceiptPrinterView({
               </div>
             </section>
           )}
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Thông tin quán &amp; Mẫu hoá đơn đang dùng</h2>
-                <p className="panel-sub">Cấu hình 1 lần tại Cài đặt để giữ màn hình In hoá đơn gọn nhẹ khi thu ngân sử dụng.</p>
-              </div>
-              {onOpenSettings && (
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onOpenSettings('receipt')}
-                  >
-                    <Palette size={13} aria-hidden="true" />
-                    <span>Đổi mẫu &amp; Logo →</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => onOpenSettings('accounts')}
-                  >
-                    <Settings size={13} aria-hidden="true" />
-                    <span>Sửa thông tin quán</span>
-                  </button>
-                </div>
-              )}
-            </div>
-            <div className="panel-body">
-              <div className="flat-well" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: '13px', lineHeight: 1.65 }}>
-                <div>
-                  <div>
-                    <strong>{shop.shopName}</strong>
-                    {shop.phone && <span className="mono"> · ĐT: {shop.phone}</span>}
-                  </div>
-                  <div style={{ color: 'var(--ink-secondary)' }}>
-                    {shop.address || 'Chưa nhập địa chỉ cửa hàng'}
-                  </div>
-                  <div style={{ color: 'var(--ink-muted)', fontSize: '12px', marginTop: 2 }}>
-                    Mẫu: <strong>{tplMeta.name}</strong> ({tplMeta.shapeLabel}) · Chân bill: “{shop.footerNote}”
-                  </div>
-                </div>
-                {receiptStyle.show_logo && receiptLogo && (
-                  <img
-                    src={receiptLogo}
-                    alt="Logo cửa hàng"
-                    width={42}
-                    height={42}
-                    className={`r-logo-img is-${receiptStyle.logo_shape}`}
-                    style={{ border: '1px solid var(--border-subtle)' }}
-                  />
-                )}
-              </div>
-            </div>
-          </section>
         </div>
 
         {/* Right: Printable Receipt Paper Preview */}
@@ -1076,12 +1020,17 @@ export function ReceiptPrinterView({
           <div className="panel-header no-print">
             <div>
               <h2>Xem trước bản in ({paperSize.toUpperCase()})</h2>
-              <p className="panel-sub" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <p className="panel-sub" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <span>{tplMeta.name} · {tplMeta.shapeLabel}</span>
                 {onOpenSettings && (
-                  <button type="button" className="link-btn" onClick={() => onOpenSettings('receipt')}>
-                    Đổi mẫu tại Cài đặt →
-                  </button>
+                  <>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('receipt')}>
+                      Đổi mẫu tại Cài đặt →
+                    </button>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts')}>
+                      Sửa thông tin quán
+                    </button>
+                  </>
                 )}
               </p>
             </div>
