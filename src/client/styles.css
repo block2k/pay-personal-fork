@@ -2629,3 +2629,528 @@ dialog.modal-box {
     transition: none !important;
   }
 }
+
+/* ─── Realtime Pill, Counter QR Kiosk & Receipt Printer ─────────────────── */
+.rt-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.rt-badge.rt-live {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald-ink);
+}
+
+.rt-badge.rt-connecting {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.tag-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tag-pill-del {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tag-pill-del:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.kiosk-fullscreen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: var(--bg-canvas);
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.kiosk-stage {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-surface);
+}
+
+.kiosk-stage.is-fullscreen {
+  width: min(720px, 100%);
+  height: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.kiosk-stage-head {
+  padding: 16px 20px;
+  background: var(--rail-bg);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.kiosk-shop-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.kiosk-shop-sub {
+  font-size: 12.5px;
+  color: #cbd5e1;
+  margin-top: 2px;
+}
+
+.kiosk-qr-content {
+  padding: 24px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  text-align: center;
+}
+
+.kiosk-bank-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.kiosk-bank-pill img {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #ffffff;
+  padding: 1px;
+}
+
+.kiosk-qr-box {
+  padding: 14px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 2px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.kiosk-qr-img {
+  display: block;
+  width: clamp(220px, 34vw, 320px);
+  height: clamp(220px, 34vw, 320px);
+}
+
+.kiosk-amount-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kiosk-amount-num {
+  font-size: clamp(24px, 3.2vw, 34px);
+  font-weight: 800;
+  color: var(--emerald-ink);
+}
+
+.kiosk-amount-words {
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.kiosk-meta-grid {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.kiosk-meta-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.kiosk-meta-item > span:first-child {
+  color: var(--ink-muted);
+}
+
+.kiosk-wait-foot {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.kiosk-paid-banner {
+  padding: 36px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  background: var(--emerald-soft);
+}
+
+.kiosk-paid-icon {
+  color: var(--emerald-ink);
+}
+
+.kiosk-paid-title {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--emerald-ink);
+  letter-spacing: 0.02em;
+}
+
+.kiosk-paid-amount {
+  font-size: 36px;
+  font-weight: 800;
+  color: var(--emerald-ink);
+}
+
+.kiosk-paid-words {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.kiosk-paid-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.kiosk-paid-desc {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--emerald-border);
+  font-size: 13px;
+}
+
+/* ─── Receipt Printer Workspace & Printable Sheet ───────────────────────── */
+.receipt-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.85fr);
+  gap: 18px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .receipt-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+.bill-item-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 68px 118px 34px;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 560px) {
+  .bill-item-row {
+    grid-template-columns: 1fr 64px 102px 32px;
+  }
+}
+
+.receipt-canvas {
+  padding: 20px;
+  background: var(--bg-well);
+  display: flex;
+  justify-content: center;
+}
+
+.printable-receipt-sheet {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 16px 14px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: var(--shadow-sm);
+}
+
+.printable-receipt-sheet.paper-k80 {
+  width: 302px;
+}
+
+.printable-receipt-sheet.paper-k58 {
+  width: 224px;
+  font-size: 11.5px;
+  padding: 12px 10px;
+}
+
+.printable-receipt-sheet.paper-a5 {
+  width: 100%;
+  max-width: 480px;
+  padding: 24px 26px;
+  font-size: 13.5px;
+}
+
+.r-header {
+  text-align: center;
+}
+
+.r-shop {
+  font-size: 16px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.r-sub {
+  font-size: 11.5px;
+  color: #334155;
+}
+
+.r-title {
+  text-align: center;
+  font-weight: 800;
+  font-size: 13.5px;
+  margin-bottom: 8px;
+}
+
+.r-divider {
+  border-top: 1px dashed #94a3b8;
+  margin: 9px 0;
+}
+
+.r-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.r-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.r-table th {
+  text-align: left;
+  border-bottom: 1px solid #cbd5e1;
+  padding: 4px 0;
+}
+
+.r-table td {
+  padding: 5px 0;
+  vertical-align: top;
+  border-bottom: 1px dotted #e2e8f0;
+}
+
+.r-item-unit {
+  font-size: 10.5px;
+  color: #475569;
+}
+
+.r-total-box {
+  text-align: center;
+  padding: 6px 0;
+}
+
+.r-total-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+}
+
+.r-total-val {
+  font-size: 20px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.r-words {
+  font-size: 11.5px;
+  font-style: italic;
+  color: #334155;
+  margin-top: 2px;
+}
+
+.r-note {
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.r-qr-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+}
+
+.r-qr-block img {
+  display: block;
+}
+
+.r-footer {
+  text-align: center;
+  font-size: 11.5px;
+  color: #334155;
+  font-weight: 600;
+}
+
+@media print {
+  @page {
+    margin: 6mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print,
+  .sidebar,
+  .workspace-topbar,
+  .mobile-bottom-nav,
+  .toast-stack,
+  dialog {
+    display: none !important;
+  }
+
+  .app-shell,
+  .main-area,
+  .page-container,
+  .receipt-workspace,
+  .receipt-preview-wrap,
+  .receipt-canvas {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  .printable-receipt-sheet {
+    border: none !important;
+    box-shadow: none !important;
+    margin: 0 auto !important;
+  }
+}
+
+/* ─── SePay-Style Public Checkout, Staff Portal & Account Cards ─────────── */
+.account-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 12px;
+}
+
+.account-summary-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.public-shell {
+  min-height: 100vh;
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 14px;
+}
+
+.public-card {
+  width: min(480px, 100%);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.public-head {
+  background: var(--rail-bg);
+  padding: 16px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.public-body {
+  padding: 22px 20px;
+}
+
+.public-qr-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.staff-shell {
+  min-height: 100vh;
+  background: var(--bg-canvas);
+}
+
+.staff-topbar {
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 14px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.staff-body {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 20px 16px;
+}

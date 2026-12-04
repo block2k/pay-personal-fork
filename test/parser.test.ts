@@ -316,4 +316,71 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(parts[2]).toContain('Agribank: 20:59');
     expect(parts[3]).toContain('Agribank: 20:56');
   });
+
+  it('rejects MoMo bill-due reminders, payment requests, promos, and failed payments as non-transactions', () => {
+    const momoBillReminder = parseBankNotification({
+      sender: 'Iphone',
+      text: 'Hóa đơn đã đến kỳ thanh toán Hóa đơn CTĐL Lâm Đồng (mã hóa đơn PC13EE0307424) tháng này của bạn là 284.416đ, giảm 20% so với tháng trước. Nếu chưa thanh toán, chạm để thanh toán ngay nhé!',
+    });
+    expect(momoBillReminder.is_transaction).toBe(false);
+    expect(momoBillReminder.amount).toBe(0);
+
+    const nonTransactions = [
+      {
+        sender: 'MoMo',
+        text: 'Hoa don dien thang 12 cua ban la 350.000d. Han thanh toan 15/12/2026',
+      },
+      {
+        sender: 'Iphone',
+        text: 'Hóa đơn CTĐL Lâm Đồng tháng 12: 284.416đ',
+      },
+      {
+        sender: 'MoMo',
+        text: 'NGUYEN VAN A gửi yêu cầu chuyển tiền 150.000đ cho bạn',
+      },
+      {
+        sender: 'MoMo',
+        text: 'MoMo: Tặng bạn thẻ quà 50.000đ khi thanh toán hóa đơn điện',
+      },
+      {
+        sender: 'MoMo',
+        text: 'MoMo: Giao dịch thanh toán 284.416đ thất bại do không đủ số dư',
+      },
+    ];
+
+    for (const sample of nonTransactions) {
+      const parsed = parseBankNotification(sample);
+      expect(parsed.is_transaction).toBe(false);
+    }
+  });
+
+  it('parses real MoMo incoming credits and completed outgoing bill payments accurately', () => {
+    const momoIn = parseBankNotification({
+      sender: 'Iphone',
+      text: 'MoMo: Bạn vừa nhận được 200.000đ từ NGUYEN VAN A. Lời nhắn: DH1024 thanh toan',
+    });
+    expect(momoIn.is_transaction).toBe(true);
+    expect(momoIn.bank_code).toBe('MOMO');
+    expect(momoIn.transaction_type).toBe('credit');
+    expect(momoIn.amount).toBe(200000);
+    expect(momoIn.order_id).toBe('DH1024');
+    expect(momoIn.description).toBe('DH1024 thanh toan');
+
+    const momoInWithBillWordNote = parseBankNotification({
+      sender: 'MoMo',
+      text: 'Bạn vừa nhận được 284.416đ từ NGUYEN VAN A. Lời nhắn: thanh toan hoa don thang nay',
+    });
+    expect(momoInWithBillWordNote.is_transaction).toBe(true);
+    expect(momoInWithBillWordNote.transaction_type).toBe('credit');
+    expect(momoInWithBillWordNote.amount).toBe(284416);
+
+    const momoOutPaid = parseBankNotification({
+      sender: 'Iphone',
+      text: 'MoMo: Thanh toán thành công 284.416đ cho Hóa đơn CTĐL Lâm Đồng (mã hóa đơn PC13EE0307424)',
+    });
+    expect(momoOutPaid.is_transaction).toBe(true);
+    expect(momoOutPaid.bank_code).toBe('MOMO');
+    expect(momoOutPaid.transaction_type).toBe('debit');
+    expect(momoOutPaid.amount).toBe(284416);
+  });
 });

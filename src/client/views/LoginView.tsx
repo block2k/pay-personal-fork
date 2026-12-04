@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Lock,
   ShieldCheck,
@@ -15,9 +15,30 @@ import {
 import { api } from '../api';
 import { CopyButton, useToast } from '../components/Toast';
 
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (
+        container: HTMLElement,
+        opts: {
+          sitekey: string;
+          action?: string;
+          theme?: 'light' | 'dark' | 'auto';
+          callback?: (token: string) => void;
+          'expired-callback'?: () => void;
+          'error-callback'?: () => void;
+        },
+      ) => string;
+      reset: (widgetId?: string) => void;
+      remove: (widgetId?: string) => void;
+    };
+  }
+}
+
 interface LoginViewProps {
   appTitle: string;
   passwordConfigured: boolean;
+  turnstileSiteKey?: string | null;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   onSuccess: () => void;
@@ -26,28 +47,88 @@ interface LoginViewProps {
 export function LoginView({
   appTitle,
   passwordConfigured,
+  turnstileSiteKey,
   theme = 'light',
   onToggleTheme,
   onSuccess,
 }: LoginViewProps) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const widgetContainerRef = useRef<HTMLDivElement>(null);
+  const widgetIdRef = useRef<string | undefined>(undefined);
   const { notify } = useToast();
+
+  useEffect(() => {
+    if (!turnstileSiteKey) {
+      setTurnstileToken('');
+      return;
+    }
+
+    let cancelled = false;
+    const renderWidget = () => {
+      if (cancelled || !widgetContainerRef.current || !window.turnstile) return;
+      if (widgetIdRef.current) {
+        window.turnstile.remove(widgetIdRef.current);
+      }
+      widgetIdRef.current = window.turnstile.render(widgetContainerRef.current, {
+        sitekey: turnstileSiteKey,
+        action: 'login',
+        theme: theme === 'dark' ? 'dark' : 'light',
+        callback: (token) => setTurnstileToken(token),
+        'expired-callback': () => setTurnstileToken(''),
+        'error-callback': () => setTurnstileToken(''),
+      });
+    };
+
+    if (window.turnstile) {
+      renderWidget();
+    } else {
+      const existing = document.querySelector<HTMLScriptElement>('script[data-cf-turnstile="1"]');
+      if (existing) {
+        existing.addEventListener('load', renderWidget, { once: true });
+      } else {
+        const script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.defer = true;
+        script.dataset.cfTurnstile = '1';
+        script.addEventListener('load', renderWidget, { once: true });
+        document.head.appendChild(script);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (widgetIdRef.current && window.turnstile) {
+        window.turnstile.remove(widgetIdRef.current);
+        widgetIdRef.current = undefined;
+      }
+    };
+  }, [turnstileSiteKey, theme]);
 
   const secretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!password.trim()) return;
+    if (turnstileSiteKey && !turnstileToken) {
+      setError('Vui lòng bấm ô xác minh bảo mật trước khi đăng nhập.');
+      return;
+    }
     setLoading(true);
     setError('');
     try {
-      await api.login(password);
+      await api.login(password, turnstileToken || undefined);
       notify('Đăng nhập thành công');
       onSuccess();
     } catch (err) {
+      if (widgetIdRef.current && window.turnstile) {
+        window.turnstile.reset(widgetIdRef.current);
+        setTurnstileToken('');
+      }
       setError(
         err instanceof Error
           ? err.message
@@ -76,7 +157,7 @@ export function LoginView({
             </div>
 
             <p style={{ margin: '0 0 18px', fontSize: '13.5px', color: '#cbd5e1', lineHeight: 1.6 }}>
-              Tự động ghi sổ mọi khoản tiền vào và tiền ra từ điện thoại hoặc Email ngân hàng trên tài khoản Cloudflare riêng của bạn — an toàn, miễn phí và không qua trung gian.
+              Tự động ghi sổ mọi khoản tiền vào, tiền ra từ điện thoại hoặc Email ngân hàng — riêng tư, miễn phí và không qua trung gian.
             </p>
 
             <div className="login-feature-list">
@@ -103,17 +184,17 @@ export function LoginView({
                   <Bell size={15} />
                 </span>
                 <div>
-                  <strong>Báo tin Telegram &amp; xác nhận đơn Web tự động</strong>
-                  <span>Tương thích chuẩn SePay cho WordPress/WooCommerce, n8n, Discord.</span>
+                  <strong>Báo tin Telegram &amp; tự xác nhận đơn hàng</strong>
+                  <span>Gửi thông báo ngay sang Web bán hàng WordPress, Google Sheets hoặc nhóm chat.</span>
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="login-badge-strip" aria-label="Nền tảng vận hành">
+          <div className="login-badge-strip" aria-label="Ưu điểm nổi bật">
             <span className="rail-pill">Riêng tư 100%</span>
             <span className="rail-pill">40+ Ngân hàng VN</span>
-            <span className="rail-pill">Cloudflare D1</span>
+            <span className="rail-pill">Lưu trữ an toàn</span>
           </div>
         </section>
 
@@ -138,10 +219,10 @@ export function LoginView({
             <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
                 <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
-                <span>Chưa đặt mật khẩu quản trị (ADMIN_PASSWORD)</span>
+                <span>Chưa tạo mật khẩu đăng nhập lần đầu</span>
               </div>
               <span style={{ fontSize: '12.5px', lineHeight: 1.45 }}>
-                Chạy lệnh sau trong thư mục dự án để đặt mật khẩu lần đầu trên Cloudflare:
+                Nhờ người cài đặt chạy lệnh dưới đây một lần để đặt mật khẩu quản lý:
               </span>
               <div className="copy-row" style={{ width: '100%' }}>
                 <input readOnly className="input mono" value={secretCmd} aria-label="Lệnh cấu hình mật khẩu" />
@@ -196,6 +277,12 @@ export function LoginView({
                 </button>
               </div>
             </div>
+
+            {turnstileSiteKey && (
+              <div style={{ display: 'flex', justifyContent: 'center' }}>
+                <div ref={widgetContainerRef} />
+              </div>
+            )}
 
             {error && (
               <div role="alert" className="notice notice-danger" style={{ marginBottom: 0, padding: '10px 12px' }}>

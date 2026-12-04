@@ -2,8 +2,11 @@ import type {
   AppSettings,
   BankAccountRecord,
   DashboardSummary,
+  EdgeCapabilities,
   InboundEventRecord,
   ParsedTransactionResult,
+  PaymentLinkRecord,
+  PublicPaymentCheckout,
   TransactionRecord,
   WebhookDeliveryRecord,
   WebhookRule,
@@ -47,14 +50,19 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   authMe: () =>
-    requestJson<{ authenticated: boolean; app_title: string; password_configured: boolean }>(
-      '/api/auth/me',
-    ),
+    requestJson<{
+      authenticated: boolean;
+      access_email?: string | null;
+      app_title: string;
+      password_configured: boolean;
+      turnstile_site_key?: string | null;
+      edge_capabilities?: EdgeCapabilities;
+    }>('/api/auth/me'),
 
-  login: (password: string) =>
+  login: (password: string, turnstileToken?: string) =>
     requestJson<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, turnstile_token: turnstileToken || undefined }),
     }),
 
   logout: () =>
@@ -179,6 +187,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  setDefaultBankAccount: (id: number) =>
+    requestJson<{ data: BankAccountRecord[] }>(`/api/bank-accounts/${id}/default`, { method: 'POST' }),
   deleteBankAccount: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/bank-accounts/${id}`, { method: 'DELETE' }),
 
@@ -190,15 +200,100 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  rotateKeys: (target: 'api_key' | 'hmac' | 'both') =>
+  rotateKeys: (target: 'api_key' | 'hmac' | 'both' | 'staff_token' | 'mcp_key') =>
     requestJson<{ data: AppSettings }>('/api/settings/rotate-keys', {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
 
+  callMcpRpc: (rpcBody: Record<string, unknown>) =>
+    requestJson<Record<string, unknown>>('/api/mcp', {
+      method: 'POST',
+      body: JSON.stringify(rpcBody),
+    }),
+
+  autoBindEmailDomain: (payload: {
+    domain: string;
+    local_part?: string;
+    catch_all?: boolean;
+    worker_name?: string;
+    api_token?: string;
+    backup_forward_to?: string;
+  }) =>
+    requestJson<{
+      data: {
+        zone_id: string;
+        zone_name: string;
+        domain: string;
+        email_address: string;
+        worker_name: string;
+        mode: 'catch_all' | 'created' | 'updated';
+        dns_status: string;
+        rule_id: string;
+        settings: AppSettings;
+      };
+    }>('/api/email-routing/auto-bind', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listPaymentLinks: (status?: string) =>
+    requestJson<{ data: PaymentLinkRecord[] }>(
+      `/api/payment-links${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    ),
+
+  createPaymentLink: (payload: {
+    title: string;
+    order_code?: string;
+    customer_name?: string;
+    expected_amount: number;
+    bank_code: string;
+    account_number: string;
+    account_holder: string;
+    expires_in_minutes?: number | null;
+  }) =>
+    requestJson<{ data: PaymentLinkRecord }>('/api/payment-links', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cancelPaymentLink: (id: number) =>
+    requestJson<{ data: PaymentLinkRecord }>(`/api/payment-links/${id}/cancel`, { method: 'POST' }),
+
+  deletePaymentLink: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/payment-links/${id}`, { method: 'DELETE' }),
+
+  getPublicPayLink: (slug: string) =>
+    requestJson<{ data: PublicPaymentCheckout }>(`/api/public/pay/${encodeURIComponent(slug)}`),
+
+  getStaffFeed: (staffToken: string) =>
+    requestJson<{
+      data: {
+        app_title: string;
+        allowed_banks: string[];
+        bank_accounts: BankAccountRecord[];
+        transactions: TransactionRecord[];
+      };
+    }>(`/api/staff/feed?staff_token=${encodeURIComponent(staffToken)}`),
+
   testTelegram: () =>
     requestJson<{ data: { ok: boolean; description?: string } }>('/api/settings/test-telegram', {
       method: 'POST',
+    }),
+
+  testAi: (payload?: { text?: string; sender?: string; subject?: string }) =>
+    requestJson<{
+      data: {
+        ok: boolean;
+        ai_bound: boolean;
+        model: string;
+        used_ai: boolean;
+        ai_reason?: string;
+        parsed: ParsedTransactionResult;
+      };
+    }>('/api/settings/test-ai', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
     }),
 
   simulateJson: (payload: {

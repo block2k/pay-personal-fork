@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
-import { Plus, Trash2, Sparkles, Download, ShieldCheck, QrCode, Copy, Share2, Check } from 'lucide-react';
+import { Sparkles, Download, ShieldCheck, QrCode, Copy, Share2, Check, Monitor, Settings } from 'lucide-react';
 import type { BankAccountRecord } from '../../shared/types';
 import { findBank, VIETQR_BANKS } from '../../shared/banks';
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../../shared/vietqr';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
+import type { SettingsSection } from './SettingsView';
 
 const QUICK_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
   { label: 'Khách tự nhập (0đ)', value: 0 },
@@ -22,9 +23,13 @@ const POPULAR_BANK_CODES = ['TPB', 'VBA', 'VCB', 'MB', 'ACB', 'TCB', 'BIDV', 'VP
 export function VietQrView({
   appTitle = 'Pay Personal',
   refreshTrigger = 0,
+  onNavigate,
+  onOpenSettings,
 }: {
   appTitle?: string;
   refreshTrigger?: number;
+  onNavigate?: (tab: string) => void;
+  onOpenSettings?: (section?: SettingsSection) => void;
 }) {
   const [accounts, setAccounts] = useState<BankAccountRecord[]>([]);
   const [selectedBankCode, setSelectedBankCode] = useState('TPB');
@@ -37,14 +42,6 @@ export function VietQrView({
   const [busyAction, setBusyAction] = useState<'download' | 'copy' | 'share' | null>(null);
   const [copiedImg, setCopiedImg] = useState(false);
 
-  // Add account form
-  const [newBankCode, setNewBankCode] = useState('TPB');
-  const [newAccNum, setNewAccNum] = useState('');
-  const [newHolder, setNewHolder] = useState('');
-  const [newPrefix, setNewPrefix] = useState('DH');
-  const [savingAcc, setSavingAcc] = useState(false);
-  const [confirmDelId, setConfirmDelId] = useState<number | null>(null);
-
   const { notify } = useToast();
 
   const canWebShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -54,7 +51,7 @@ export function VietQrView({
       const res = await api.listBankAccounts();
       const list = Array.isArray(res?.data) ? res.data : [];
       setAccounts(list);
-      if (list.length > 0 && !accountNumber) {
+      if (list.length > 0 && (!accountNumber || !list.some((a) => a.account_number === accountNumber))) {
         const def = list.find((a) => a.is_default) || list[0];
         setSelectedBankCode(def.bank_code);
         setAccountNumber(def.account_number);
@@ -171,7 +168,7 @@ export function VietQrView({
     ctx.textAlign = 'center';
     ctx.fillStyle = '#0f172a';
     ctx.font = '700 26px "Be Vietnam Pro", sans-serif';
-    ctx.fillText(`${activeBank.shortName} (BIN ${activeBank.bin})`, width / 2, 168);
+    ctx.fillText(activeBank.shortName, width / 2, 168);
 
     const qrSize = 420;
     const qrX = (width - qrSize) / 2;
@@ -233,9 +230,9 @@ export function VietQrView({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(pngUrl);
-      notify('Đã tải ảnh thẻ VietQR về máy');
+      notify('Đã tải ảnh mã QR về máy');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Không thể tải ảnh PNG', 'error');
+      notify(err instanceof Error ? err.message : 'Không thể tải ảnh mã QR', 'error');
     } finally {
       setBusyAction(null);
     }
@@ -255,7 +252,7 @@ export function VietQrView({
         await handleDownloadPng();
       }
     } catch {
-      notify('Trình duyệt này chưa hỗ trợ chép ảnh trực tiếp, hãy bấm Tải ảnh PNG', 'info');
+      notify('Trình duyệt này chưa hỗ trợ chép ảnh trực tiếp, hãy bấm Tải ảnh mã QR', 'info');
     } finally {
       setBusyAction(null);
     }
@@ -279,46 +276,6 @@ export function VietQrView({
     }
   };
 
-  const handleSaveAccount = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newAccNum.trim() || !newHolder.trim()) return;
-    setSavingAcc(true);
-    try {
-      const cleanPrefix = newPrefix.trim().toUpperCase() || 'DH';
-      const res = await api.createBankAccount({
-        bank_code: newBankCode,
-        account_number: newAccNum.trim(),
-        account_holder: newHolder.trim().toUpperCase(),
-        default_prefix: cleanPrefix,
-        is_default: accounts.length === 0,
-      });
-      setAccounts(res.data);
-      setSelectedBankCode(newBankCode);
-      setAccountNumber(newAccNum.trim());
-      setAccountHolder(newHolder.trim().toUpperCase());
-      setActivePrefix(cleanPrefix);
-      setOrderCode(`${cleanPrefix}${Math.floor(1000 + Math.random() * 9000)}`);
-      setNewAccNum('');
-      setNewHolder('');
-      notify('Đã lưu vào danh bạ tài khoản nhận tiền');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Không thể lưu tài khoản', 'error');
-    } finally {
-      setSavingAcc(false);
-    }
-  };
-
-  const handleDeleteAcc = async (id: number) => {
-    try {
-      await api.deleteBankAccount(id);
-      setConfirmDelId(null);
-      notify('Đã xoá tài khoản khỏi danh bạ');
-      void loadAccounts();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Xoá tài khoản thất bại', 'error');
-    }
-  };
-
   return (
     <div>
       <header className="page-header">
@@ -328,6 +285,14 @@ export function VietQrView({
             Tạo thẻ VietQR điền sẵn số tiền và mã đơn hàng để sao chép hoặc chia sẻ ngay cho người chuyển.
           </p>
         </div>
+        {onNavigate && (
+          <div className="header-actions">
+            <button type="button" className="btn" onClick={() => onNavigate('qrdisplay')}>
+              <Monitor size={15} aria-hidden="true" />
+              <span>Mở Màn hình QR tại quầy</span>
+            </button>
+          </div>
+        )}
       </header>
 
       <div className="vietqr-layout">
@@ -341,9 +306,21 @@ export function VietQrView({
               </div>
             </div>
             <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 15 }}>
-              {accounts.length > 0 && (
+              {accounts.length > 0 ? (
                 <div className="field">
-                  <span className="field-label">Chọn nhanh tài khoản đã lưu của bạn</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="field-label">Chọn tài khoản nhận tiền đã lưu</span>
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => onOpenSettings('accounts')}
+                      >
+                        <Settings size={12} aria-hidden="true" />
+                        <span>Quản lý tài khoản tại Cài đặt →</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="chip-group">
                     {accounts.map((acc) => {
                       const isCurrent =
@@ -364,99 +341,50 @@ export function VietQrView({
                         >
                           <span>
                             {acc.bank_name} · <span className="mono">{acc.account_number}</span>
+                            {acc.is_default ? ' ★' : ''}
                           </span>
                         </button>
                       );
                     })}
                   </div>
                 </div>
+              ) : (
+                <div className="flat-well" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
+                    Chưa có tài khoản nhận cố định trong Cài đặt.
+                  </span>
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => onOpenSettings('accounts')}
+                    >
+                      <Settings size={13} aria-hidden="true" />
+                      <span>Cấu hình tài khoản ngay →</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               <div className="field">
-                <span className="field-label">Ngân hàng phổ biến (1 chạm)</span>
-                <div className="bank-quick-grid" role="group" aria-label="Chọn nhanh ngân hàng phổ biến">
-                  {popularBanks.map((b) => {
-                    const active = selectedBankCode === b.code;
-                    return (
-                      <button
-                        key={b.code}
-                        type="button"
-                        className={`bank-quick-btn${active ? ' is-active' : ''}`}
-                        onClick={() => setSelectedBankCode(b.code)}
-                      >
-                        <img
-                          src={b.logo}
-                          alt=""
-                          aria-hidden="true"
-                          onError={(e) => {
-                            e.currentTarget.style.display = 'none';
-                          }}
-                        />
-                        <span>{b.shortName}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="form-grid">
-                <label className="field">
-                  <span className="field-label">Hoặc chọn trong 40+ ngân hàng VN</span>
-                  <select
-                    className="select"
-                    value={selectedBankCode}
-                    onChange={(e) => setSelectedBankCode(e.target.value)}
-                  >
-                    {VIETQR_BANKS.map((b) => (
-                      <option key={b.code} value={b.code}>
-                        {b.shortName} ({b.code})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="field">
-                  <span className="field-label">Số tài khoản nhận tiền</span>
+                <span className="field-label">Nội dung chuyển khoản / Mã đơn</span>
+                <div className="copy-row">
                   <input
                     className="input mono"
-                    placeholder="VD: 1234567890"
-                    value={accountNumber}
-                    onChange={(e) => setAccountNumber(e.target.value)}
+                    value={orderCode}
+                    onChange={(e) => setOrderCode(e.target.value)}
                   />
-                </label>
-              </div>
-
-              <div className="form-grid">
-                <label className="field">
-                  <span className="field-label">Tên chủ tài khoản (không dấu)</span>
-                  <input
-                    className="input"
-                    placeholder="VD: NGUYEN VAN A"
-                    value={accountHolder}
-                    onChange={(e) => setAccountHolder(e.target.value.toUpperCase())}
-                  />
-                </label>
-
-                <div className="field">
-                  <span className="field-label">Nội dung chuyển khoản / Mã đơn</span>
-                  <div className="copy-row">
-                    <input
-                      className="input mono"
-                      value={orderCode}
-                      onChange={(e) => setOrderCode(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn"
-                      title="Đổi mã đơn ngẫu nhiên mới"
-                      onClick={() =>
-                        setOrderCode(`${activePrefix}${Math.floor(10000 + Math.random() * 90000)}`)
-                      }
-                    >
-                      <Sparkles size={14} aria-hidden="true" />
-                      <span>Mã mới</span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    title="Đổi mã đơn ngẫu nhiên mới"
+                    onClick={() =>
+                      setOrderCode(`${activePrefix}${Math.floor(10000 + Math.random() * 90000)}`)
+                    }
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Mã mới</span>
+                  </button>
                 </div>
               </div>
 
@@ -488,133 +416,74 @@ export function VietQrView({
                   ))}
                 </div>
               </div>
-            </div>
-          </section>
 
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Danh bạ tài khoản thường dùng</h2>
-                <p className="panel-sub">Lưu sẵn tài khoản để lần sau tạo QR chỉ mất 1 giây.</p>
-              </div>
-            </div>
-            <div className="panel-body">
-              <form onSubmit={handleSaveAccount} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="form-grid">
-                  <label className="field">
-                    <span className="field-label">Ngân hàng</span>
-                    <select
-                      className="select"
-                      value={newBankCode}
-                      onChange={(e) => setNewBankCode(e.target.value)}
-                    >
-                      {VIETQR_BANKS.map((b) => (
-                        <option key={b.code} value={b.code}>
-                          {b.shortName} ({b.code})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span className="field-label">Số tài khoản</span>
-                    <input
-                      className="input mono"
-                      placeholder="Nhập số tài khoản..."
-                      value={newAccNum}
-                      onChange={(e) => setNewAccNum(e.target.value)}
-                      required
-                    />
-                  </label>
-                </div>
+              <details className="flat-well" open={accounts.length === 0}>
+                <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                  {accounts.length > 0 ? 'Hoặc nhập nhanh số tài khoản khác (tạm thời)' : 'Hoặc nhập nhanh số tài khoản tạm thời'}
+                </summary>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
+                  <div className="bank-quick-grid" role="group" aria-label="Chọn nhanh ngân hàng phổ biến">
+                    {popularBanks.map((b) => {
+                      const active = selectedBankCode === b.code;
+                      return (
+                        <button
+                          key={b.code}
+                          type="button"
+                          className={`bank-quick-btn${active ? ' is-active' : ''}`}
+                          onClick={() => setSelectedBankCode(b.code)}
+                        >
+                          <img
+                            src={b.logo}
+                            alt=""
+                            aria-hidden="true"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                          />
+                          <span>{b.shortName}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                <div className="form-grid">
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="field-label">Hoặc chọn trong 40+ ngân hàng VN</span>
+                      <select
+                        className="select"
+                        value={selectedBankCode}
+                        onChange={(e) => setSelectedBankCode(e.target.value)}
+                      >
+                        {VIETQR_BANKS.map((b) => (
+                          <option key={b.code} value={b.code}>
+                            {b.shortName} ({b.code})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="field">
+                      <span className="field-label">Số tài khoản nhận tiền</span>
+                      <input
+                        className="input mono"
+                        placeholder="VD: 1234567890"
+                        value={accountNumber}
+                        onChange={(e) => setAccountNumber(e.target.value)}
+                      />
+                    </label>
+                  </div>
+
                   <label className="field">
-                    <span className="field-label">Chủ tài khoản (viết hoa không dấu)</span>
+                    <span className="field-label">Tên chủ tài khoản (không dấu)</span>
                     <input
                       className="input"
-                      placeholder="NGUYEN VAN A"
-                      value={newHolder}
-                      onChange={(e) => setNewHolder(e.target.value.toUpperCase())}
-                      required
-                    />
-                  </label>
-                  <label className="field">
-                    <span className="field-label">Tiền tố mã đơn mặc định</span>
-                    <input
-                      className="input mono"
-                      placeholder="DH"
-                      value={newPrefix}
-                      onChange={(e) => setNewPrefix(e.target.value.toUpperCase())}
+                      placeholder="VD: NGUYEN VAN A"
+                      value={accountHolder}
+                      onChange={(e) => setAccountHolder(e.target.value.toUpperCase())}
                     />
                   </label>
                 </div>
-
-                <button type="submit" className="btn" disabled={savingAcc} style={{ alignSelf: 'flex-start' }}>
-                  <Plus size={14} aria-hidden="true" />
-                  <span>{savingAcc ? 'Đang lưu...' : 'Lưu tài khoản này'}</span>
-                </button>
-              </form>
-
-              {accounts.length > 0 && (
-                <div style={{ marginTop: 16, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {accounts.map((a) => (
-                    <div
-                      key={a.id}
-                      className="flat-well"
-                      style={{
-                        padding: '10px 12px',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 10,
-                      }}
-                    >
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                          <strong>{a.bank_name}</strong>
-                          <span className="mono" style={{ fontSize: '13px' }}>
-                            {a.account_number}
-                          </span>
-                          <span className="badge badge-brand mono">{a.default_prefix}*</span>
-                        </div>
-                        <div style={{ fontSize: '12px', color: 'var(--ink-muted)', marginTop: 2 }}>
-                          {a.account_holder}
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        {confirmDelId !== a.id ? (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => setConfirmDelId(a.id)}
-                            aria-label={`Xoá tài khoản ${a.account_number}`}
-                          >
-                            <Trash2 size={14} aria-hidden="true" />
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              onClick={() => void handleDeleteAcc(a.id)}
-                            >
-                              Xoá?
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              onClick={() => setConfirmDelId(null)}
-                            >
-                              Huỷ
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+              </details>
             </div>
           </section>
         </div>
@@ -662,7 +531,7 @@ export function VietQrView({
                     onClick={() => void handleDownloadPng()}
                   >
                     <Download size={15} aria-hidden="true" />
-                    <span>{busyAction === 'download' ? 'Đang tạo...' : 'Tải ảnh PNG'}</span>
+                    <span>{busyAction === 'download' ? 'Đang tạo...' : 'Tải ảnh mã QR'}</span>
                   </button>
 
                   {canWebShare && (

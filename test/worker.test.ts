@@ -933,4 +933,75 @@ describe('Pay Personal Cloudflare Worker Integration Suite', () => {
     );
     expect(lockedEdgeRes.status).toBe(429);
   });
+
+  it('skips MoMo bill-due reminder notifications without creating transactions or firing webhooks/Telegram', async () => {
+    const dispatchedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://hooks.example.com') || url.startsWith('https://api.telegram.org')) {
+        dispatchedUrls.push(url);
+        return new Response(JSON.stringify({ ok: true, success: true }), { status: 200 });
+      }
+      return origFetch(input, init);
+    });
+
+    await worker.fetch(
+      new Request('http://localhost/api/webhooks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'Catch All Hook',
+          url: 'https://hooks.example.com/all',
+          payload_format: 'standard',
+          auth_type: 'none',
+          filter_type: 'both',
+        }),
+      }),
+      env,
+    );
+
+    await worker.fetch(
+      new Request('http://localhost/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          telegram_enabled: true,
+          telegram_bot_token: '123456:ABCdefGHIjklMNOpqrSTUvwxYZ123456',
+          telegram_chat_id: '99999999',
+        }),
+      }),
+      env,
+    );
+
+    const res = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify({
+          sender: 'Iphone',
+          message:
+            'Hóa đơn đã đến kỳ thanh toán Hóa đơn CTĐL Lâm Đồng (mã hóa đơn PC13EE0307424) tháng này của bạn là 284.416đ, giảm 20% so với tháng trước. Nếu chưa thanh toán, chạm để thanh toán ngay nhé!',
+        }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { status: string; processed_count: number };
+    expect(body.status).toBe('skipped');
+    expect(body.processed_count).toBe(0);
+
+    const dashRes = await worker.fetch(
+      new Request('http://localhost/api/dashboard', {
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+    );
+    const dashJson = (await dashRes.json()) as { data: { total_count: number } };
+    expect(dashJson.data.total_count).toBe(0);
+    expect(dispatchedUrls).toEqual([]);
+  });
 });

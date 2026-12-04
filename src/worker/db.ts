@@ -1,13 +1,17 @@
 import type {
+  AccountBalanceSummary,
   AppSettings,
   BankAccountRecord,
   DashboardSummary,
   InboundEventRecord,
+  PaymentLinkRecord,
+  PaymentLinkStatus,
+  PublicPaymentCheckout,
   TransactionRecord,
   WebhookDeliveryRecord,
   WebhookRule,
 } from '../shared/types';
-import { DEFAULT_AUTHORIZED_EMAIL_SENDERS } from '../shared/banks';
+import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
 import { generateRandomSecret } from './crypto';
 import type { Env } from './env';
 
@@ -110,6 +114,28 @@ const BOOTSTRAP_STATEMENTS = [
     fail_count INTEGER NOT NULL DEFAULT 0,
     window_start INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS payment_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    order_code TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    customer_name TEXT,
+    expected_amount INTEGER NOT NULL DEFAULT 0,
+    paid_amount INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    bank_code TEXT NOT NULL,
+    bank_bin TEXT NOT NULL,
+    bank_name TEXT NOT NULL,
+    account_number TEXT NOT NULL,
+    account_holder TEXT NOT NULL,
+    matched_tx_id INTEGER,
+    expires_at TEXT,
+    paid_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_links_order_code ON payment_links(order_code)`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_links_status ON payment_links(status)`,
 ];
 
 const LOGIN_WINDOW_SEC = 15 * 60;
@@ -252,6 +278,27 @@ function mapDeliveryRow(row: Record<string, unknown>): WebhookDeliveryRecord {
   };
 }
 
+export async function getOrCreateInternalSessionSecret(db: D1Database): Promise<string> {
+  await ensureSchema(db);
+  const existing = await db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .bind('internal_session_secret')
+    .first<string>('value');
+  if (existing && existing.trim()) return existing.trim();
+
+  const generated = generateRandomSecret('sess_', 32);
+  const now = new Date().toISOString();
+  await db
+    .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+    .bind('internal_session_secret', generated, now)
+    .run();
+  const stored = await db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .bind('internal_session_secret')
+    .first<string>('value');
+  return stored?.trim() || generated;
+}
+
 export async function getSettings(db: D1Database, env: Env): Promise<AppSettings> {
   await ensureSchema(db);
   const { results } = await db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>();
@@ -290,6 +337,38 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     ? parseJsonArray(map.get('allowed_email_senders'))
     : [...DEFAULT_AUTHORIZED_EMAIL_SENDERS];
 
+  let staffToken = map.get('staff_viewer_token');
+  if (!staffToken) {
+    staffToken = generateRandomSecret('stf_', 16);
+    await db
+      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .bind('staff_viewer_token', staffToken, now)
+      .run();
+    const storedStaff = await db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .bind('staff_viewer_token')
+      .first<string>('value');
+    if (storedStaff) staffToken = storedStaff;
+  }
+
+  const staffAllowedBanks = map.has('staff_allowed_banks')
+    ? parseJsonArray(map.get('staff_allowed_banks')).map((s) => s.toUpperCase())
+    : [];
+
+  let mcpApiKey = map.get('mcp_api_key');
+  if (!mcpApiKey) {
+    mcpApiKey = generateRandomSecret('mcp_live_', 16);
+    await db
+      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .bind('mcp_api_key', mcpApiKey, now)
+      .run();
+    const storedMcp = await db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .bind('mcp_api_key')
+      .first<string>('value');
+    if (storedMcp) mcpApiKey = storedMcp;
+  }
+
   return {
     ingest_api_key: apiKey,
     ingest_hmac_secret: hmacSecret,
@@ -301,6 +380,26 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     telegram_bot_token: map.get('telegram_bot_token') || '',
     telegram_chat_id: map.get('telegram_chat_id') || '',
     telegram_enabled: map.get('telegram_enabled') === 'true',
+    ai_fallback_enabled: map.has('ai_fallback_enabled')
+      ? map.get('ai_fallback_enabled') === 'true'
+      : true,
+    ai_model: map.get('ai_model')?.trim() || '@cf/meta/llama-3.1-8b-instruct-fp8',
+    staff_viewer_enabled: map.get('staff_viewer_enabled') === 'true',
+    staff_viewer_token: staffToken,
+    staff_allowed_banks: staffAllowedBanks,
+    shop_name: map.get('shop_name') ?? '',
+    shop_phone: map.get('shop_phone') ?? '',
+    shop_address: map.get('shop_address') ?? '',
+    receipt_footer: map.get('receipt_footer') ?? 'Cảm ơn Quý khách và hẹn gặp lại!',
+    qr_subtitle: map.get('qr_subtitle') ?? 'Quét mã VietQR để thanh toán',
+    qr_preset_tags: map.has('qr_preset_tags')
+      ? parseJsonArray(map.get('qr_preset_tags'))
+      : ['THANH TOAN', 'BAN 01', 'BAN 02', 'MANG VE'],
+    mcp_enabled: map.has('mcp_enabled') ? map.get('mcp_enabled') === 'true' : true,
+    mcp_allow_write: map.has('mcp_allow_write') ? map.get('mcp_allow_write') === 'true' : true,
+    mcp_api_key: mcpApiKey,
+    inbound_email_address: map.get('inbound_email_address') ?? '',
+    email_backup_forward_to: map.get('email_backup_forward_to') ?? '',
   };
 }
 
@@ -368,6 +467,110 @@ export async function updateSettings(
   }
   if (patch.telegram_enabled !== undefined) {
     entries.push(['telegram_enabled', patch.telegram_enabled ? 'true' : 'false']);
+  }
+  if (patch.ai_fallback_enabled !== undefined) {
+    entries.push(['ai_fallback_enabled', patch.ai_fallback_enabled ? 'true' : 'false']);
+  }
+  if (patch.ai_model !== undefined) {
+    if (typeof patch.ai_model !== 'string') {
+      throw new Error('Tên model Workers AI không hợp lệ');
+    }
+    const cleanModel = patch.ai_model.trim();
+    if (!cleanModel || cleanModel.length > 120 || !/^@(?:cf|hf)\/[a-zA-Z0-9._/-]+$/.test(cleanModel)) {
+      throw new Error('Model Workers AI phải bắt đầu bằng @cf/ hoặc @hf/');
+    }
+    entries.push(['ai_model', cleanModel]);
+  }
+  if (patch.staff_viewer_enabled !== undefined) {
+    entries.push(['staff_viewer_enabled', patch.staff_viewer_enabled ? 'true' : 'false']);
+  }
+  if (patch.staff_viewer_token !== undefined) {
+    if (typeof patch.staff_viewer_token !== 'string' || patch.staff_viewer_token.trim().length < 16) {
+      throw new Error('Mã chia sẻ thu ngân phải có ít nhất 16 ký tự');
+    }
+    entries.push(['staff_viewer_token', patch.staff_viewer_token.trim()]);
+  }
+  if (patch.staff_allowed_banks !== undefined) {
+    if (!Array.isArray(patch.staff_allowed_banks)) {
+      throw new Error('Danh sách ngân hàng thu ngân phải là một mảng');
+    }
+    const cleanBanks = patch.staff_allowed_banks.map((b) => String(b).trim().toUpperCase()).filter(Boolean);
+    entries.push(['staff_allowed_banks', JSON.stringify(cleanBanks)]);
+  }
+  if (patch.shop_name !== undefined) {
+    entries.push(['shop_name', String(patch.shop_name).trim().slice(0, 80)]);
+  }
+  if (patch.shop_phone !== undefined) {
+    entries.push(['shop_phone', String(patch.shop_phone).trim().slice(0, 40)]);
+  }
+  if (patch.shop_address !== undefined) {
+    entries.push(['shop_address', String(patch.shop_address).trim().slice(0, 160)]);
+  }
+  if (patch.receipt_footer !== undefined) {
+    entries.push(['receipt_footer', String(patch.receipt_footer).trim().slice(0, 160)]);
+  }
+  if (patch.qr_subtitle !== undefined) {
+    entries.push(['qr_subtitle', String(patch.qr_subtitle).trim().slice(0, 120)]);
+  }
+  if (patch.qr_preset_tags !== undefined) {
+    if (!Array.isArray(patch.qr_preset_tags)) {
+      throw new Error('Danh sách mẫu nội dung QR phải là một mảng');
+    }
+    const cleanTags = Array.from(
+      new Set(
+        patch.qr_preset_tags
+          .map((t) => String(t).trim().toUpperCase().slice(0, 32))
+          .filter(Boolean),
+      ),
+    ).slice(0, 20);
+    entries.push(['qr_preset_tags', JSON.stringify(cleanTags)]);
+  }
+  if (patch.mcp_enabled !== undefined) {
+    entries.push(['mcp_enabled', patch.mcp_enabled ? 'true' : 'false']);
+  }
+  if (patch.mcp_allow_write !== undefined) {
+    entries.push(['mcp_allow_write', patch.mcp_allow_write ? 'true' : 'false']);
+  }
+  if (patch.mcp_api_key !== undefined) {
+    if (typeof patch.mcp_api_key !== 'string' || patch.mcp_api_key.trim().length < 16) {
+      throw new Error('Khoá MCP API Key phải có ít nhất 16 ký tự');
+    }
+    entries.push(['mcp_api_key', patch.mcp_api_key.trim()]);
+  }
+  let nextInboundEmail: string | undefined;
+  let nextBackupForward: string | undefined;
+  if (patch.inbound_email_address !== undefined) {
+    const cleanAddr = String(patch.inbound_email_address).trim().toLowerCase().slice(0, 120);
+    if (cleanAddr && !/^(?:\*|[^\s@]+)@[^\s@]+\.[a-z0-9-]{2,}$/i.test(cleanAddr)) {
+      throw new Error('Địa chỉ email nhận biến động cố định không hợp lệ');
+    }
+    nextInboundEmail = cleanAddr;
+    entries.push(['inbound_email_address', cleanAddr]);
+  }
+  if (patch.email_backup_forward_to !== undefined) {
+    const cleanFwd = String(patch.email_backup_forward_to).trim().toLowerCase().slice(0, 120);
+    if (cleanFwd && !/^[^\s@]+@[^\s@]+\.[a-z0-9-]{2,}$/i.test(cleanFwd)) {
+      throw new Error('Địa chỉ email nhận bản sao dự phòng không hợp lệ');
+    }
+    nextBackupForward = cleanFwd;
+    entries.push(['email_backup_forward_to', cleanFwd]);
+  }
+
+  if (nextInboundEmail !== undefined || nextBackupForward !== undefined) {
+    const currentSettings = await getSettings(db, env);
+    const effectiveInbound = (nextInboundEmail ?? currentSettings.inbound_email_address).trim().toLowerCase();
+    const effectiveBackup = (nextBackupForward ?? currentSettings.email_backup_forward_to).trim().toLowerCase();
+    if (effectiveInbound && effectiveBackup) {
+      if (effectiveInbound === effectiveBackup) {
+        throw new Error('Email dự phòng không được trùng với địa chỉ nhận biến động cố định (tránh lặp mail)');
+      }
+      if (effectiveInbound.startsWith('*@')) {
+        const catchAllDomain = effectiveInbound.slice(2);
+        if (catchAllDomain && effectiveBackup.endsWith(`@${catchAllDomain}`)) {
+          throw new Error('Email dự phòng không được thuộc tên miền đang bật Catch-all (tránh lặp mail)');
+        }
+      }
+    }
   }
 
   if (entries.length > 0) {
@@ -504,8 +707,8 @@ export async function exportTransactionsCsv(db: D1Database, filters: Transaction
     if (val === null || val === undefined) return '';
     if (typeof val === 'number' && Number.isFinite(val)) return String(val);
     let str = String(val);
-    // Neutralize spreadsheet formula execution (=, +, -, @, leading tab/CR) when opened in Excel / Calc
-    if (/^[\t\r ]*[=+\-@]/.test(str) || /^[\t\r]/.test(str)) {
+    // Neutralize spreadsheet formula execution (=, +, -, @, leading whitespace/tab/CR/LF) when opened in Excel / Calc
+    if (/^[\t\r\n ]*[=+\-@]/.test(str) || /^[\t\r\n]/.test(str)) {
       str = `'${str}`;
     }
     if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
@@ -565,7 +768,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
   const sevenDaysYmd = getVietnamDateString(sevenDaysAgo);
   const sevenDaysStartIso = vnDateStartUtcIso(sevenDaysYmd) || `${sevenDaysYmd}T00:00:00.000Z`;
 
-  const [totalRow, activeWhRow, recentRows, weekRows, confirmationRows] = await Promise.all([
+  const [totalRow, activeWhRow, recentRows, weekRows, confirmationRows, savedAccounts, txAccRows] = await Promise.all([
     db
       .prepare(
         `SELECT
@@ -584,6 +787,20 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     db
       .prepare("SELECT * FROM inbound_events WHERE status = 'forward_confirmation' ORDER BY id DESC LIMIT 5")
       .all<InboundEventRecord>(),
+    listBankAccounts(db),
+    db
+      .prepare(
+        'SELECT bank_code, bank_name, account_number, balance_after, transaction_date, transaction_type, amount FROM transactions ORDER BY transaction_date DESC, id DESC LIMIT 400',
+      )
+      .all<{
+        bank_code: string;
+        bank_name: string;
+        account_number: string | null;
+        balance_after: number | null;
+        transaction_date: string;
+        transaction_type: string;
+        amount: number;
+      }>(),
   ]);
 
   const seriesMap = new Map<string, { date: string; credit: number; debit: number; count: number }>();
@@ -615,6 +832,79 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     }
   }
 
+  const accSummaryMap = new Map<string, AccountBalanceSummary>();
+  for (const acc of savedAccounts) {
+    const key = `${acc.bank_code.toUpperCase()}::${acc.account_number.trim()}`;
+    accSummaryMap.set(key, {
+      bank_code: acc.bank_code,
+      bank_name: acc.bank_name,
+      account_number: acc.account_number,
+      account_holder: acc.account_holder,
+      latest_balance: null,
+      today_credit: 0,
+      today_debit: 0,
+      today_count: 0,
+      last_tx_at: null,
+    });
+  }
+
+  for (const r of txAccRows.results) {
+    const code = String(r.bank_code || 'OTHER').toUpperCase();
+    const rawAcc = (r.account_number || '').trim();
+    const maskedSuffix = rawAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
+
+    let targetKey: string | undefined;
+    if (rawAcc) {
+      const exactKey = `${code}::${rawAcc}`;
+      if (accSummaryMap.has(exactKey)) {
+        targetKey = exactKey;
+      } else if (maskedSuffix) {
+        for (const [k, item] of accSummaryMap.entries()) {
+          if (item.bank_code.toUpperCase() === code && item.account_number.endsWith(maskedSuffix)) {
+            targetKey = k;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!targetKey) {
+      targetKey = `${code}::${rawAcc || 'DEFAULT'}`;
+      if (!accSummaryMap.has(targetKey)) {
+        accSummaryMap.set(targetKey, {
+          bank_code: code,
+          bank_name: r.bank_name || code,
+          account_number: rawAcc || 'Chưa rõ STK',
+          account_holder: null,
+          latest_balance: null,
+          today_credit: 0,
+          today_debit: 0,
+          today_count: 0,
+          last_tx_at: null,
+        });
+      }
+    }
+
+    const entry = accSummaryMap.get(targetKey)!;
+    if (entry.last_tx_at === null) {
+      entry.last_tx_at = r.transaction_date;
+    }
+    if (entry.latest_balance === null && r.balance_after !== null && r.balance_after !== undefined) {
+      entry.latest_balance = Number(r.balance_after);
+    }
+
+    const parsedDate = new Date(r.transaction_date);
+    const dayStr = Number.isNaN(parsedDate.getTime())
+      ? String(r.transaction_date).slice(0, 10)
+      : getVietnamDateString(parsedDate);
+    if (dayStr === todayVn) {
+      const amt = Number(r.amount || 0);
+      if (r.transaction_type === 'debit') entry.today_debit += amt;
+      else entry.today_credit += amt;
+      entry.today_count += 1;
+    }
+  }
+
   const whOk = Number(totalRow?.wh_ok || 0);
   const whFail = Number(totalRow?.wh_fail || 0);
   const whDenom = whOk + whFail;
@@ -632,6 +922,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     daily_series: Array.from(seriesMap.values()),
     pending_confirmations: confirmationRows.results,
     recent_transactions: recentRows.results.map(mapTransactionRow),
+    account_summaries: Array.from(accSummaryMap.values()),
   };
 }
 
@@ -822,6 +1113,331 @@ export async function listBankAccounts(db: D1Database): Promise<BankAccountRecor
     default_prefix: String(r.default_prefix || 'DH'),
     is_default: Boolean(Number(r.is_default)),
     created_at: String(r.created_at || ''),
+  }));
+}
+
+export function mapPaymentLinkRow(row: Record<string, unknown>): PaymentLinkRecord {
+  return {
+    id: Number(row.id),
+    slug: String(row.slug || ''),
+    order_code: String(row.order_code || ''),
+    title: String(row.title || ''),
+    customer_name: row.customer_name ? String(row.customer_name) : null,
+    expected_amount: Number(row.expected_amount || 0),
+    paid_amount: Number(row.paid_amount || 0),
+    status: (row.status as PaymentLinkStatus) || 'pending',
+    bank_code: String(row.bank_code || ''),
+    bank_bin: String(row.bank_bin || ''),
+    bank_name: String(row.bank_name || ''),
+    account_number: String(row.account_number || ''),
+    account_holder: String(row.account_holder || ''),
+    matched_tx_id: row.matched_tx_id !== null && row.matched_tx_id !== undefined ? Number(row.matched_tx_id) : null,
+    expires_at: row.expires_at ? String(row.expires_at) : null,
+    paid_at: row.paid_at ? String(row.paid_at) : null,
+    created_at: String(row.created_at || ''),
+    updated_at: String(row.updated_at || ''),
+  };
+}
+
+async function expireOverduePaymentLinks(db: D1Database): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      "UPDATE payment_links SET status = 'expired', updated_at = ? WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ?",
+    )
+    .bind(nowIso, nowIso)
+    .run();
+}
+
+export async function createPaymentLink(
+  db: D1Database,
+  input: {
+    title: string;
+    order_code?: string;
+    customer_name?: string | null;
+    expected_amount?: number;
+    bank_code: string;
+    account_number: string;
+    account_holder: string;
+    expires_in_minutes?: number | null;
+  },
+): Promise<PaymentLinkRecord> {
+  await ensureSchema(db);
+  const bank = findBank(input.bank_code);
+  if (!bank) throw new Error('Ngân hàng không hợp lệ');
+  const accNum = input.account_number.trim();
+  const accHolder = input.account_holder.trim().toUpperCase();
+  if (!accNum || !accHolder) {
+    throw new Error('Vui lòng nhập đầy đủ số tài khoản và tên chủ tài khoản');
+  }
+
+  const rawCode = (input.order_code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  const orderCode = rawCode || `PAY${Math.floor(100000 + Math.random() * 900000)}`;
+  const slug = generateRandomSecret('', 7)
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 12)
+    .toLowerCase();
+  const expectedAmount = Math.max(0, Math.round(Number(input.expected_amount || 0)));
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresMinutes = Number(input.expires_in_minutes || 0);
+  const expiresAt =
+    Number.isFinite(expiresMinutes) && expiresMinutes > 0
+      ? new Date(now.getTime() + expiresMinutes * 60 * 1000).toISOString()
+      : null;
+
+  try {
+    const res = await db
+      .prepare(
+        `INSERT INTO payment_links (
+          slug, order_code, title, customer_name, expected_amount, paid_amount, status,
+          bank_code, bank_bin, bank_name, account_number, account_holder,
+          expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        slug,
+        orderCode,
+        input.title.trim() || `Thanh toán ${orderCode}`,
+        input.customer_name?.trim() || null,
+        expectedAmount,
+        bank.code,
+        bank.bin,
+        bank.shortName,
+        accNum,
+        accHolder,
+        expiresAt,
+        nowIso,
+        nowIso,
+      )
+      .run();
+    const row = await db
+      .prepare('SELECT * FROM payment_links WHERE id = ?')
+      .bind(Number(res.meta.last_row_id))
+      .first<Record<string, unknown>>();
+    if (!row) throw new Error('Không thể tạo link thanh toán');
+    return mapPaymentLinkRow(row);
+  } catch (err) {
+    if (err instanceof Error && /unique/i.test(err.message)) {
+      throw new Error(`Mã đơn ${orderCode} đã tồn tại. Vui lòng chọn mã khác.`);
+    }
+    throw err;
+  }
+}
+
+export async function listPaymentLinks(
+  db: D1Database,
+  filters: { status?: string; limit?: number } = {},
+): Promise<PaymentLinkRecord[]> {
+  await ensureSchema(db);
+  await expireOverduePaymentLinks(db);
+  const limit = Math.min(200, Math.max(1, Number(filters.limit || 60)));
+  if (filters.status) {
+    const { results } = await db
+      .prepare('SELECT * FROM payment_links WHERE status = ? ORDER BY id DESC LIMIT ?')
+      .bind(filters.status, limit)
+      .all<Record<string, unknown>>();
+    return results.map(mapPaymentLinkRow);
+  }
+  const { results } = await db
+    .prepare('SELECT * FROM payment_links ORDER BY id DESC LIMIT ?')
+    .bind(limit)
+    .all<Record<string, unknown>>();
+  return results.map(mapPaymentLinkRow);
+}
+
+export async function getPublicPaymentLinkBySlug(
+  db: D1Database,
+  slug: string,
+  appTitle: string,
+): Promise<PublicPaymentCheckout | null> {
+  await ensureSchema(db);
+  await expireOverduePaymentLinks(db);
+  const row = await db
+    .prepare('SELECT * FROM payment_links WHERE slug = ?')
+    .bind(slug.trim().toLowerCase())
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+  const link = mapPaymentLinkRow(row);
+  const remaining =
+    link.expected_amount > 0 ? Math.max(0, link.expected_amount - link.paid_amount) : 0;
+  return {
+    slug: link.slug,
+    order_code: link.order_code,
+    title: link.title,
+    customer_name: link.customer_name,
+    expected_amount: link.expected_amount,
+    paid_amount: link.paid_amount,
+    remaining_amount: remaining,
+    status: link.status,
+    bank_code: link.bank_code,
+    bank_bin: link.bank_bin,
+    bank_name: link.bank_name,
+    account_number: link.account_number,
+    account_holder: link.account_holder,
+    expires_at: link.expires_at,
+    paid_at: link.paid_at,
+    app_title: appTitle,
+  };
+}
+
+export async function cancelPaymentLink(db: D1Database, id: number): Promise<PaymentLinkRecord | null> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare("UPDATE payment_links SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('pending', 'underpaid', 'expired')")
+    .bind(nowIso, id)
+    .run();
+  const row = await db.prepare('SELECT * FROM payment_links WHERE id = ?').bind(id).first<Record<string, unknown>>();
+  return row ? mapPaymentLinkRow(row) : null;
+}
+
+export async function reconcilePaymentLinkForTransaction(
+  db: D1Database,
+  tx: TransactionRecord,
+): Promise<PaymentLinkRecord | null> {
+  if (tx.transaction_type !== 'credit' || tx.amount <= 0) return null;
+  await ensureSchema(db);
+
+  let matchedRow: Record<string, unknown> | null = null;
+  if (tx.order_id?.trim()) {
+    matchedRow = await db
+      .prepare(
+        "SELECT * FROM payment_links WHERE UPPER(order_code) = UPPER(?) AND status IN ('pending', 'underpaid', 'expired') LIMIT 1",
+      )
+      .bind(tx.order_id.trim())
+      .first<Record<string, unknown>>();
+  }
+
+  if (!matchedRow && tx.description?.trim()) {
+    const { results } = await db
+      .prepare("SELECT * FROM payment_links WHERE status IN ('pending', 'underpaid', 'expired') ORDER BY id DESC LIMIT 100")
+      .all<Record<string, unknown>>();
+    for (const candidate of results) {
+      const code = String(candidate.order_code || '').trim();
+      if (!code) continue;
+      const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escaped}\\b`, 'i').test(tx.description)) {
+        matchedRow = candidate;
+        break;
+      }
+    }
+  }
+
+  if (!matchedRow) return null;
+  const link = mapPaymentLinkRow(matchedRow);
+  const newPaid = link.paid_amount + Math.round(tx.amount);
+  let nextStatus: PaymentLinkStatus = 'paid';
+  if (link.expected_amount > 0) {
+    if (newPaid < link.expected_amount) nextStatus = 'underpaid';
+    else if (newPaid > link.expected_amount) nextStatus = 'overpaid';
+    else nextStatus = 'paid';
+  }
+  const nowIso = new Date().toISOString();
+  const paidAt = nextStatus === 'paid' || nextStatus === 'overpaid' ? link.paid_at || nowIso : link.paid_at;
+
+  await db
+    .prepare(
+      'UPDATE payment_links SET paid_amount = ?, status = ?, matched_tx_id = ?, paid_at = ?, updated_at = ? WHERE id = ?',
+    )
+    .bind(newPaid, nextStatus, tx.id, paidAt, nowIso, link.id)
+    .run();
+
+  const updated = await db
+    .prepare('SELECT * FROM payment_links WHERE id = ?')
+    .bind(link.id)
+    .first<Record<string, unknown>>();
+  return updated ? mapPaymentLinkRow(updated) : null;
+}
+
+export async function listSepayApiTransactions(
+  db: D1Database,
+  params: {
+    account_number?: string;
+    transaction_date_min?: string;
+    transaction_date_max?: string;
+    since_id?: number;
+    limit?: number;
+    reference_number?: string;
+    amount_in?: number;
+    amount_out?: number;
+  },
+): Promise<TransactionRecord[]> {
+  await ensureSchema(db);
+  const clauses: string[] = [];
+  const bindings: unknown[] = [];
+
+  if (params.account_number?.trim()) {
+    const acc = params.account_number.trim();
+    clauses.push('(account_number = ? OR account_number LIKE ?)');
+    bindings.push(acc, `%${acc.slice(-6)}`);
+  }
+  if (params.since_id && Number.isFinite(params.since_id)) {
+    clauses.push('id > ?');
+    bindings.push(Math.floor(params.since_id));
+  }
+  if (params.reference_number?.trim()) {
+    clauses.push('reference_code = ?');
+    bindings.push(params.reference_number.trim());
+  }
+  if (params.amount_in !== undefined && Number.isFinite(params.amount_in) && params.amount_in > 0) {
+    clauses.push("transaction_type = 'credit' AND amount = ?");
+    bindings.push(Math.round(params.amount_in));
+  }
+  if (params.amount_out !== undefined && Number.isFinite(params.amount_out) && params.amount_out > 0) {
+    clauses.push("transaction_type = 'debit' AND amount = ?");
+    bindings.push(Math.round(params.amount_out));
+  }
+  if (params.transaction_date_min?.trim()) {
+    const dMin = new Date(params.transaction_date_min.trim().replace(' ', 'T') + (params.transaction_date_min.includes('T') || params.transaction_date_min.includes('+') ? '' : '+07:00'));
+    if (!Number.isNaN(dMin.getTime())) {
+      clauses.push('transaction_date >= ?');
+      bindings.push(dMin.toISOString());
+    }
+  }
+  if (params.transaction_date_max?.trim()) {
+    const dMax = new Date(params.transaction_date_max.trim().replace(' ', 'T') + (params.transaction_date_max.includes('T') || params.transaction_date_max.includes('+') ? '' : '+07:00'));
+    if (!Number.isNaN(dMax.getTime())) {
+      clauses.push('transaction_date <= ?');
+      bindings.push(dMax.toISOString());
+    }
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.min(200, Math.max(1, Number(params.limit || 50)));
+  const { results } = await db
+    .prepare(`SELECT * FROM transactions ${whereSql} ORDER BY id DESC LIMIT ?`)
+    .bind(...bindings, limit)
+    .all<Record<string, unknown>>();
+  return results.map(mapTransactionRow);
+}
+
+export async function listStaffCreditTransactions(
+  db: D1Database,
+  allowedBanks: string[],
+  limit = 40,
+): Promise<TransactionRecord[]> {
+  await ensureSchema(db);
+  const capped = Math.min(100, Math.max(1, limit));
+  const normalizedBanks = allowedBanks.map((b) => b.trim().toUpperCase()).filter(Boolean);
+  let sql = "SELECT * FROM transactions WHERE transaction_type = 'credit'";
+  const bindings: unknown[] = [];
+
+  if (normalizedBanks.length > 0) {
+    sql += ` AND UPPER(bank_code) IN (${normalizedBanks.map(() => '?').join(', ')})`;
+    bindings.push(...normalizedBanks);
+  }
+  sql += ' ORDER BY transaction_date DESC, id DESC LIMIT ?';
+  bindings.push(capped);
+
+  const { results } = await db
+    .prepare(sql)
+    .bind(...bindings)
+    .all<Record<string, unknown>>();
+  return results.map((r) => ({
+    ...mapTransactionRow(r),
+    balance_after: null,
+    raw_data: null,
   }));
 }
 

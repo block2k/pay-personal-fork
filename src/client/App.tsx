@@ -14,36 +14,85 @@ import {
   Database,
   Sun,
   Moon,
+  Monitor,
+  Volume2,
+  VolumeX,
+  Printer,
+  Radio,
+  Link2,
+  Bot,
 } from 'lucide-react';
+import type { EdgeCapabilities, TransactionRecord } from '../shared/types';
+import { formatVND } from '../shared/vietqr';
+import { buildTransactionTtsPrompt } from '../shared/vn-speech';
 import { api, setOnUnauthorized } from './api';
+import { playTingTingSound, speakVietnamese, unlockAudioEngine } from './audio';
 import { ToastProvider, useToast } from './components/Toast';
 import { TransactionDetailDrawer } from './components/TransactionDetailDrawer';
+import {
+  loadVoicePrefs,
+  saveVoicePrefs,
+  useRealtimeTransactions,
+  VOICE_PREFS_EVENT,
+  type VoicePrefs,
+} from './realtime';
 import { LoginView } from './views/LoginView';
 import { DashboardView } from './views/DashboardView';
 import { TransactionsView } from './views/TransactionsView';
 import { InboundView } from './views/InboundView';
 import { WebhooksView } from './views/WebhooksView';
 import { VietQrView } from './views/VietQrView';
-import { SettingsView } from './views/SettingsView';
+import { QrDisplayView } from './views/QrDisplayView';
+import { VoiceAnnouncerView } from './views/VoiceAnnouncerView';
+import { ReceiptPrinterView } from './views/ReceiptPrinterView';
+import { PaymentLinksView } from './views/PaymentLinksView';
+import { PublicCheckoutView } from './views/PublicCheckoutView';
+import { StaffPortalView } from './views/StaffPortalView';
+import { McpControlView } from './views/McpControlView';
+import { SettingsView, type SettingsSection } from './views/SettingsView';
 
-export type ActiveTab = 'dashboard' | 'transactions' | 'vietqr' | 'inbound' | 'webhooks' | 'settings';
+export type ActiveTab =
+  | 'dashboard'
+  | 'transactions'
+  | 'orders'
+  | 'vietqr'
+  | 'qrdisplay'
+  | 'voice'
+  | 'billing'
+  | 'inbound'
+  | 'webhooks'
+  | 'mcp'
+  | 'settings';
 
 const VALID_TABS: readonly ActiveTab[] = [
   'dashboard',
   'transactions',
+  'orders',
   'vietqr',
+  'qrdisplay',
+  'voice',
+  'billing',
   'inbound',
   'webhooks',
+  'mcp',
   'settings',
 ];
 
 const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
-  dashboard: { label: 'Tổng quan', shortDesc: 'Dòng tiền hôm nay & trạng thái hoạt động' },
-  transactions: { label: 'Lịch sử giao dịch', shortDesc: 'Tra cứu tiền vào, tiền ra & xuất bảng kê CSV' },
-  vietqr: { label: 'Tạo mã QR nhận tiền', shortDesc: 'Tạo ảnh VietQR nhanh kèm nội dung đơn hàng' },
-  inbound: { label: 'Nguồn nhận thông báo', shortDesc: 'Kết nối iPhone, Gmail, Android & kiểm tra tin nhắn' },
-  webhooks: { label: 'Bắn đơn tự động', shortDesc: 'Báo giao dịch sang Web bán hàng, n8n, Discord' },
-  settings: { label: 'Cài đặt & Telegram', shortDesc: 'Nhận tin báo Telegram, mã đơn & bảo mật' },
+  dashboard: { label: 'Tổng quan', shortDesc: 'Thu chi hôm nay & tình hình cửa hàng' },
+  transactions: { label: 'Lịch sử giao dịch', shortDesc: 'Tra cứu tiền vào, tiền ra & tải bảng kê Excel' },
+  orders: { label: 'Link thu tiền', shortDesc: 'Gửi link cho khách & tự kiểm tra đủ, thiếu, dư tiền' },
+  vietqr: { label: 'Tạo mã QR nhận tiền', shortDesc: 'Tạo ảnh mã QR kèm số tiền và mã đơn hàng' },
+  qrdisplay: { label: 'Màn hình QR tại quầy', shortDesc: 'Hiện mã QR cỡ lớn cho khách quét & báo tiền về ngay' },
+  voice: { label: 'Loa đọc tiền về', shortDesc: 'Chuông báo & giọng đọc số tiền tiếng Việt tức thì' },
+  billing: { label: 'In hoá đơn', shortDesc: 'In phiếu thu K58, K80, A5 & hoá đơn kèm mã QR' },
+  inbound: { label: 'Kết nối nhận tin', shortDesc: 'Nhận tin báo tiền từ iPhone, Android hoặc Email ngân hàng' },
+  webhooks: { label: 'Báo đơn tự động', shortDesc: 'Tự báo đơn mới sang Web bán hàng hoặc nhóm chat' },
+  mcp: { label: 'Trợ lý AI quản lý', shortDesc: 'Cho phép trợ lý AI xem sổ thu chi, kiểm tra đơn & tạo mã QR' },
+  settings: {
+    label: 'Cài đặt cửa hàng',
+    shortDesc: 'Tài khoản ngân hàng, thông tin quán, loa đọc tiền & bảo mật',
+  },
 };
 
 function readTabFromHash(): ActiveTab {
@@ -76,14 +125,21 @@ function formatClock(date: Date): string {
 function WorkspaceShell() {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
+  const [accessEmail, setAccessEmail] = useState<string | null>(null);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const [edgeCapabilities, setEdgeCapabilities] = useState<EdgeCapabilities | undefined>(undefined);
   const [appTitle, setAppTitle] = useState('Pay Personal');
   const [passwordConfigured, setPasswordConfigured] = useState(true);
   const [runtimeOnline, setRuntimeOnline] = useState(true);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readInitialTheme());
 
   const [tab, setTab] = useState<ActiveTab>(() => readTabFromHash());
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inspectTxId, setInspectTxId] = useState<number | null>(null);
+  const [printTx, setPrintTx] = useState<TransactionRecord | null>(null);
+  const [lastRealtimeTx, setLastRealtimeTx] = useState<TransactionRecord | null>(null);
+  const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
   const [refreshTick, setRefreshTick] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncClock, setLastSyncClock] = useState<string>(() => formatClock(new Date()));
@@ -103,8 +159,33 @@ function WorkspaceShell() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    const onPrefs = (e: Event) => {
+      const custom = e as CustomEvent<VoicePrefs>;
+      if (custom.detail) setVoicePrefs(custom.detail);
+    };
+    window.addEventListener(VOICE_PREFS_EVENT, onPrefs);
+    return () => window.removeEventListener(VOICE_PREFS_EVENT, onPrefs);
+  }, []);
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  };
+
+  const toggleQuickSound = async () => {
+    await unlockAudioEngine();
+    const currentlyActive = voicePrefs.chimeEnabled || voicePrefs.voiceEnabled;
+    const next: VoicePrefs = currentlyActive
+      ? { ...voicePrefs, chimeEnabled: false, voiceEnabled: false }
+      : { ...voicePrefs, chimeEnabled: true, voiceEnabled: true };
+    setVoicePrefs(next);
+    saveVoicePrefs(next);
+    if (!currentlyActive) {
+      playTingTingSound(next.volume);
+      notify('Đã bật chuông & loa đọc tiền về');
+    } else {
+      notify('Đã tắt âm báo tiền về trên trình duyệt', 'info');
+    }
   };
 
   const checkSession = useCallback(async () => {
@@ -112,6 +193,9 @@ function WorkspaceShell() {
     try {
       const res = await api.authMe();
       setAuthenticated(res.authenticated);
+      setAccessEmail(res.access_email || null);
+      setTurnstileSiteKey(res.turnstile_site_key || null);
+      setEdgeCapabilities(res.edge_capabilities);
       setAppTitle(normalizeDisplayTitle(res.app_title));
       setPasswordConfigured(res.password_configured);
       setRuntimeOnline(true);
@@ -130,6 +214,42 @@ function WorkspaceShell() {
     return () => setOnUnauthorized(null);
   }, [checkSession]);
 
+  const handleRealtimeTx = useCallback(
+    (tx: TransactionRecord) => {
+      setLastRealtimeTx(tx);
+      setRefreshTick((n) => n + 1);
+      setLastSyncClock(formatClock(new Date()));
+
+      const sign = tx.transaction_type === 'debit' ? '-' : '+';
+      notify(`${tx.bank_name}: ${sign}${formatVND(tx.amount)}${tx.order_id ? ` (${tx.order_id})` : ''}`, 'ok');
+
+      const prefs = loadVoicePrefs();
+      const shouldAnnounce = !prefs.creditOnly || tx.transaction_type === 'credit';
+      if (!shouldAnnounce) return;
+
+      if (prefs.voiceEnabled) {
+        const ttsPrompt = buildTransactionTtsPrompt(tx, {
+          includeBank: prefs.includeBank,
+          includeOrder: prefs.includeOrder,
+        });
+        speakVietnamese(ttsPrompt, {
+          rate: prefs.rate,
+          pitch: prefs.pitch,
+          volume: prefs.volume,
+          voicePreset: prefs.voicePreset,
+          engineMode: prefs.engineMode,
+          nativeVoiceURI: prefs.nativeVoiceURI,
+          playChimeFirst: prefs.chimeEnabled,
+        });
+      } else if (prefs.chimeEnabled) {
+        playTingTingSound(prefs.volume);
+      }
+    },
+    [notify],
+  );
+
+  const { status: realtimeStatus } = useRealtimeTransactions(authenticated, handleRealtimeTx);
+
   useEffect(() => {
     const onHash = () => setTab(readTabFromHash());
     window.addEventListener('hashchange', onHash);
@@ -147,12 +267,27 @@ function WorkspaceShell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [sidebarOpen]);
 
+  useEffect(() => {
+    const meta = TAB_META[tab];
+    document.title = authenticated ? `${meta.label} — ${appTitle}` : `Đăng nhập — ${appTitle}`;
+  }, [tab, appTitle, authenticated]);
+
   const navigate = (next: string) => {
     const safe = VALID_TABS.includes(next as ActiveTab) ? (next as ActiveTab) : 'dashboard';
     window.location.hash = safe;
     setTab(safe);
     setSidebarOpen(false);
     window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const openSettings = (section: SettingsSection = 'accounts') => {
+    setSettingsSection(section);
+    navigate('settings');
+  };
+
+  const openPrintForTransaction = (tx: TransactionRecord) => {
+    setPrintTx(tx);
+    navigate('billing');
   };
 
   const triggerManualRefresh = async () => {
@@ -169,7 +304,7 @@ function WorkspaceShell() {
       notify('Đã cập nhật dữ liệu mới nhất', 'info');
     } catch {
       setRuntimeOnline(false);
-      notify('Không thể kết nối tới máy chủ Cloudflare Worker', 'error');
+      notify('Chưa kết nối được máy chủ. Vui lòng kiểm tra mạng và thử lại.', 'error');
     } finally {
       setSyncing(false);
     }
@@ -198,6 +333,7 @@ function WorkspaceShell() {
       <LoginView
         appTitle={appTitle}
         passwordConfigured={passwordConfigured}
+        turnstileSiteKey={turnstileSiteKey}
         theme={theme}
         onToggleTheme={toggleTheme}
         onSuccess={() => void checkSession()}
@@ -208,13 +344,19 @@ function WorkspaceShell() {
   const navItems: Array<{ key: ActiveTab; label: string; icon: React.ReactNode }> = [
     { key: 'dashboard', label: 'Tổng quan', icon: <LayoutDashboard size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'orders', label: 'Link thu tiền', icon: <Link2 size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'vietqr', label: 'Tạo mã QR nhận tiền', icon: <QrCode size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'inbound', label: 'Nguồn nhận thông báo', icon: <Inbox size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'webhooks', label: 'Bắn đơn tự động', icon: <Webhook size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'settings', label: 'Cài đặt & Telegram', icon: <Settings size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'qrdisplay', label: 'Màn hình QR tại quầy', icon: <Monitor size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'voice', label: 'Loa đọc tiền về', icon: <Volume2 size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'billing', label: 'In hoá đơn', icon: <Printer size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'mcp', label: 'Trợ lý AI quản lý', icon: <Bot size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'settings', label: 'Cài đặt cửa hàng', icon: <Settings size={17} strokeWidth={1.85} aria-hidden="true" /> },
   ];
 
   const activeMeta = TAB_META[tab];
+  const soundActive = voicePrefs.chimeEnabled || voicePrefs.voiceEnabled;
 
   return (
     <div className="app-shell">
@@ -230,7 +372,7 @@ function WorkspaceShell() {
 
       <aside
         id="primary-sidebar"
-        className={`sidebar${sidebarOpen ? ' is-open' : ''}`}
+        className={`sidebar no-print${sidebarOpen ? ' is-open' : ''}`}
         aria-label="Điều hướng chính"
       >
         <div className="sidebar-brand">
@@ -273,9 +415,11 @@ function WorkspaceShell() {
           <div className="rail-runtime-box">
             <div className="rail-runtime-row">
               <Database size={14} aria-hidden="true" />
-              <span>Cloudflare cá nhân</span>
+              <span>Sổ thu chi riêng tư</span>
             </div>
-            <div className="rail-runtime-meta">Dữ liệu riêng tư trên D1 của bạn</div>
+            <div className="rail-runtime-meta">
+              {accessEmail ? `Tài khoản: ${accessEmail}` : 'Dữ liệu lưu riêng trên tài khoản của bạn'}
+            </div>
           </div>
           <button type="button" className="nav-btn nav-btn-logout" onClick={() => void handleLogout()}>
             <LogOut size={16} strokeWidth={1.85} aria-hidden="true" />
@@ -285,7 +429,7 @@ function WorkspaceShell() {
       </aside>
 
       <div className="main-area">
-        <header className="workspace-topbar">
+        <header className="workspace-topbar no-print">
           <div className="topbar-left">
             <button
               type="button"
@@ -308,12 +452,29 @@ function WorkspaceShell() {
           <div className="topbar-right">
             <div
               className={`runtime-pill${runtimeOnline ? ' is-online' : ' is-offline'}`}
-              title="Trạng thái kết nối máy chủ Cloudflare"
+              title={
+                realtimeStatus === 'live'
+                  ? 'Đang nhận thông báo tiền về trực tiếp'
+                  : 'Trạng thái kết nối máy chủ'
+              }
             >
               <span className="status-dot" aria-hidden="true" />
-              <span>{runtimeOnline ? 'Đang hoạt động' : 'Mất kết nối'}</span>
+              <span>
+                {!runtimeOnline ? 'Mất kết nối' : realtimeStatus === 'live' ? 'Trực tiếp' : 'Đang hoạt động'}
+              </span>
+              {realtimeStatus === 'live' && <Radio size={12} aria-hidden="true" />}
               <span className="runtime-clock mono">{lastSyncClock}</span>
             </div>
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void toggleQuickSound()}
+              aria-label={soundActive ? 'Tắt loa báo tiền về' : 'Bật loa báo tiền về'}
+              title={soundActive ? 'Đang bật chuông/loa tiền về (bấm để tắt)' : 'Bấm để bật loa đọc tiền về'}
+            >
+              {soundActive ? <Volume2 size={14} aria-hidden="true" /> : <VolumeX size={14} aria-hidden="true" />}
+            </button>
 
             <button
               type="button"
@@ -353,6 +514,50 @@ function WorkspaceShell() {
               onInspectTransaction={(id) => setInspectTxId(id)}
             />
           )}
+          {tab === 'orders' && (
+            <PaymentLinksView
+              refreshTrigger={refreshTick}
+              onNavigate={navigate}
+              onOpenSettings={openSettings}
+            />
+          )}
+          {tab === 'vietqr' && (
+            <VietQrView
+              appTitle={appTitle}
+              refreshTrigger={refreshTick}
+              onNavigate={navigate}
+              onOpenSettings={openSettings}
+            />
+          )}
+          {tab === 'qrdisplay' && (
+            <QrDisplayView
+              appTitle={appTitle}
+              refreshTrigger={refreshTick}
+              realtimeStatus={realtimeStatus}
+              lastRealtimeTx={lastRealtimeTx}
+              onPrintTransaction={openPrintForTransaction}
+              onOpenSettings={openSettings}
+            />
+          )}
+          {tab === 'voice' && (
+            <VoiceAnnouncerView
+              refreshTrigger={refreshTick}
+              realtimeStatus={realtimeStatus}
+              lastRealtimeTx={lastRealtimeTx}
+              googleTtsConfigured={edgeCapabilities?.google_tts_configured}
+              onPrintTransaction={openPrintForTransaction}
+              onOpenSettings={openSettings}
+            />
+          )}
+          {tab === 'billing' && (
+            <ReceiptPrinterView
+              appTitle={appTitle}
+              refreshTrigger={refreshTick}
+              initialTransaction={printTx}
+              onClearInitialTransaction={() => setPrintTx(null)}
+              onOpenSettings={openSettings}
+            />
+          )}
           {tab === 'inbound' && (
             <InboundView
               refreshTrigger={refreshTick}
@@ -364,13 +569,27 @@ function WorkspaceShell() {
             />
           )}
           {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
-          {tab === 'vietqr' && <VietQrView appTitle={appTitle} refreshTrigger={refreshTick} />}
-          {tab === 'settings' && <SettingsView refreshTrigger={refreshTick} />}
+          {tab === 'mcp' && (
+            <McpControlView
+              refreshTrigger={refreshTick}
+              onMutated={() => setRefreshTick((n) => n + 1)}
+            />
+          )}
+          {tab === 'settings' && (
+            <SettingsView
+              refreshTrigger={refreshTick}
+              edgeCapabilities={edgeCapabilities}
+              accessEmail={accessEmail}
+              initialSection={settingsSection}
+              onSettingsSaved={() => setRefreshTick((n) => n + 1)}
+              onNavigate={navigate}
+            />
+          )}
         </main>
       </div>
 
       {/* Thumb-friendly Bottom Tab Bar on Mobile / iPhone */}
-      <nav className="mobile-bottom-nav" aria-label="Điều hướng nhanh trên điện thoại">
+      <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng nhanh trên điện thoại">
         <button
           type="button"
           className={`mobile-tab-btn${tab === 'dashboard' ? ' is-active' : ''}`}
@@ -391,25 +610,35 @@ function WorkspaceShell() {
         </button>
         <button
           type="button"
-          className={`mobile-tab-btn${tab === 'vietqr' ? ' is-active' : ''}`}
-          aria-current={tab === 'vietqr' ? 'page' : undefined}
-          onClick={() => navigate('vietqr')}
+          className={`mobile-tab-btn${tab === 'qrdisplay' ? ' is-active' : ''}`}
+          aria-current={tab === 'qrdisplay' ? 'page' : undefined}
+          onClick={() => navigate('qrdisplay')}
         >
-          <QrCode size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Tạo QR</span>
+          <Monitor size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>QR Quầy</span>
         </button>
         <button
           type="button"
-          className={`mobile-tab-btn${tab === 'inbound' ? ' is-active' : ''}`}
-          aria-current={tab === 'inbound' ? 'page' : undefined}
-          onClick={() => navigate('inbound')}
+          className={`mobile-tab-btn${tab === 'voice' ? ' is-active' : ''}`}
+          aria-current={tab === 'voice' ? 'page' : undefined}
+          onClick={() => navigate('voice')}
         >
-          <Inbox size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Nguồn nhận</span>
+          <Volume2 size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>Đọc tiền</span>
         </button>
         <button
           type="button"
-          className={`mobile-tab-btn${tab === 'webhooks' || tab === 'settings' ? ' is-active' : ''}`}
+          className={`mobile-tab-btn${
+            tab === 'vietqr' ||
+            tab === 'billing' ||
+            tab === 'inbound' ||
+            tab === 'webhooks' ||
+            tab === 'orders' ||
+            tab === 'mcp' ||
+            tab === 'settings'
+              ? ' is-active'
+              : ''
+          }`}
           aria-expanded={sidebarOpen}
           onClick={() => setSidebarOpen(true)}
         >
@@ -422,6 +651,7 @@ function WorkspaceShell() {
         transactionId={inspectTxId}
         onClose={() => setInspectTxId(null)}
         onNavigate={navigate}
+        onPrintTransaction={openPrintForTransaction}
         onChanged={() => {
           setRefreshTick((n) => n + 1);
           setLastSyncClock(formatClock(new Date()));
@@ -432,6 +662,32 @@ function WorkspaceShell() {
 }
 
 export default function App() {
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const publicPayMatch = pathname.match(/^\/pay\/([a-zA-Z0-9_-]{4,32})\/?$/);
+  const staffMatch = pathname.match(/^\/staff\/([a-zA-Z0-9_-]{8,128})\/?$/);
+
+  useEffect(() => {
+    if (publicPayMatch || staffMatch) {
+      document.documentElement.dataset.theme = readInitialTheme();
+    }
+  }, [publicPayMatch, staffMatch]);
+
+  if (publicPayMatch) {
+    return (
+      <ToastProvider>
+        <PublicCheckoutView slug={publicPayMatch[1]} />
+      </ToastProvider>
+    );
+  }
+
+  if (staffMatch) {
+    return (
+      <ToastProvider>
+        <StaffPortalView staffToken={staffMatch[1]} />
+      </ToastProvider>
+    );
+  }
+
   return (
     <ToastProvider>
       <WorkspaceShell />

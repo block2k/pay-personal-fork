@@ -26,8 +26,15 @@
   - Bộ lọc linh hoạt theo chiều tiền (`credit`/`debit`/`both`), ngân hàng, số tài khoản (hỗ trợ cả STK che dạng `xxxx4567890`), số tiền tối thiểu và tiền tố mã đơn (`DH`, `ORD`, `PAY`, `TT`...).
   - Tự động thử lại tối đa 8 lần theo dãy Fibonacci qua Cron Trigger `*/2 * * * *`.
   - Tích hợp gửi thông báo biến động tức thì qua **Telegram Bot**.
-- **Giao diện quản trị React Admin UI (Light/Dark + Mobile-first)**
+- **Nhận diện thông minh bằng Cloudflare Workers AI (Fallback)**
+  - Tự động dùng model trên Cloudflare Workers AI (có bật/tắt & chọn model trong **Cài đặt**) để lọc bỏ tin nhắc hoá đơn, quảng cáo hoặc giải mã thông báo từ app mới mà bộ lọc Regex không chắc chắn.
+- **Realtime WebSocket (Durable Objects) & Loa đọc tiền về**
+  - Sử dụng Cloudflare **Durable Object (`RealtimeHub`)** phát sự kiện giao dịch tức thì xuống trình duyệt, kêu chuông **Ting Ting** và đọc to số tiền bằng tiếng Việt.
+- **Màn hình QR Quầy & In Bill / Hoá đơn (K58/K80/A5)**
+  - Hiển thị mã VietQR cỡ lớn tuỳ chỉnh nội dung chuyển khoản cho khách quét (hỗ trợ toàn màn hình, tự báo xanh khi tiền về) và in phiếu xác nhận / hoá đơn bán hàng kèm QR.
   - Tổng quan dòng tiền & biểu đồ 7 ngày, Lịch sử giao dịch + Xuất CSV chống Formula Injection, Dán thử & nạp file `.eml` trực tiếp, Live Test Webhook, Trình tạo thẻ **VietQR EMVCo NAPAS 247** cục bộ (chép ảnh/tải PNG), và trang Cài đặt bảo mật.
+- **Tối ưu & Bảo vệ biên Cloudflare**
+  - Bật sẵn **Smart Placement** cho Workers + D1, hỗ trợ **Cloudflare Access** (Zero Trust JWT `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`) và **Cloudflare Turnstile** (`TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY`).
 
 ---
 

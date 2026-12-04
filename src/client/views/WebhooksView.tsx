@@ -43,31 +43,60 @@ const DISCORD_TEMPLATE = JSON.stringify(
   2,
 );
 
+const LARK_TEMPLATE = JSON.stringify(
+  {
+    msg_type: 'text',
+    content: {
+      text: '💰 [{{bank_name}}] {{transfer_type}} {{amount}} VND | Mã đơn: {{order_id}} | ND: {{description}}',
+    },
+  },
+  null,
+  2,
+);
+
+const GOOGLE_SHEETS_SCRIPT = `function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  var data = JSON.parse(e.postData.contents);
+  sheet.appendRow([
+    new Date(),
+    data.id,
+    data.gateway || data.bank_name,
+    data.accountNumber || data.account_number,
+    data.transferType || data.transaction_type,
+    data.transferAmount || data.amount,
+    data.code || data.order_id || '',
+    data.content || data.description || '',
+    data.referenceCode || data.reference_code || ''
+  ]);
+  return ContentService.createTextOutput(JSON.stringify({ success: true }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
 function FormatPill({ format, requireAck }: { format: WebhookRule['payload_format']; requireAck?: boolean }) {
   if (format === 'sepay') {
     return (
       <>
-        <span className="badge badge-brand">Chuẩn SePay</span>
+        <span className="badge badge-brand">Web bán hàng (SePay)</span>
         {requireAck && <span className="badge badge-success">Đợi xác nhận</span>}
       </>
     );
   }
   if (format === 'custom') {
-    return <span className="badge badge-warning">Mẫu tự chọn</span>;
+    return <span className="badge badge-warning">Mẫu tin nhắn riêng</span>;
   }
-  return <span className="badge badge-neutral">JSON gọn nhẹ</span>;
+  return <span className="badge badge-neutral">Dữ liệu gọn</span>;
 }
 
 function AuthPill({ auth }: { auth: WebhookRule['auth_type'] }) {
   switch (auth) {
     case 'hmac':
-      return <span className="badge badge-neutral mono">Chữ ký HMAC</span>;
+      return <span className="badge badge-neutral">Chữ ký bảo mật</span>;
     case 'api_key':
-      return <span className="badge badge-neutral mono">Apikey</span>;
+      return <span className="badge badge-neutral">Mã khoá API</span>;
     case 'bearer':
-      return <span className="badge badge-neutral mono">Bearer</span>;
+      return <span className="badge badge-neutral">Mã truy cập</span>;
     default:
-      return <span className="badge badge-neutral">Không khóa</span>;
+      return <span className="badge badge-neutral">Không cần khoá</span>;
   }
 }
 
@@ -84,7 +113,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
   const formDialogRef = useRef<HTMLDialogElement>(null);
   const [editing, setEditing] = useState<WebhookRule | null>(null);
   const [saving, setSaving] = useState(false);
-  const [quickPreset, setQuickPreset] = useState<'sepay' | 'standard' | 'discord'>('sepay');
+  const [quickPreset, setQuickPreset] = useState<'sepay' | 'standard' | 'discord' | 'sheets' | 'lark'>('sepay');
   const [showAdvancedRule, setShowAdvancedRule] = useState(false);
 
   const [name, setName] = useState('');
@@ -159,7 +188,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
     );
   };
 
-  const applyQuickPreset = (preset: 'sepay' | 'standard' | 'discord') => {
+  const applyQuickPreset = (preset: 'sepay' | 'standard' | 'discord' | 'sheets' | 'lark') => {
     setQuickPreset(preset);
     if (preset === 'sepay') {
       if (!name) setName('Web bán hàng WordPress / SePay');
@@ -171,6 +200,18 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
       setPayloadFormat('standard');
       setAuthType('bearer');
       setFilterType('both');
+    } else if (preset === 'sheets') {
+      setName('Đồng bộ sổ Google Sheets');
+      setPayloadFormat('sepay');
+      setAuthType('none');
+      setFilterType('both');
+      setRequireSepayAck(true);
+    } else if (preset === 'lark') {
+      setName('Nhóm thông báo Larksuite');
+      setPayloadFormat('custom');
+      setAuthType('none');
+      setFilterType('both');
+      setCustomTemplate(LARK_TEMPLATE);
     } else {
       if (!name || name === 'Web bán hàng WordPress / SePay' || name === 'n8n / Backend tự động') {
         setName('Kênh thông báo Discord / Slack');
@@ -317,7 +358,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
       setTestResult(res.data);
       notify(
         res.data.ok
-          ? `Gửi thử thành công — phản hồi HTTP ${res.data.status} (${res.data.response_time_ms}ms)`
+          ? `Gửi thử thành công — máy chủ trả về mã ${res.data.status} (${res.data.response_time_ms}ms)`
           : 'Máy chủ đích báo lỗi hoặc chưa kết nối được',
         res.data.ok ? 'ok' : 'error',
       );
@@ -345,9 +386,9 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
     <div>
       <header className="page-header">
         <div>
-          <h1>Bắn đơn tự động (Webhook đích)</h1>
+          <h1>Báo đơn tự động sang Web &amp; Nhóm chat</h1>
           <p>
-            Tự động báo giao dịch mới sang Website bán hàng (WordPress / WooCommerce), n8n, Make hoặc kênh chat Discord / Lark.
+            Tự động báo giao dịch mới sang Website bán hàng (WordPress / WooCommerce), Google Sheets hoặc kênh chat Discord / Lark.
           </p>
         </div>
         <div className="header-actions">
@@ -359,7 +400,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
               className={subTab === 'endpoints' ? 'is-active' : ''}
               onClick={() => setSubTab('endpoints')}
             >
-              Địa chỉ đích ({rules.length})
+              Nơi nhận báo đơn ({rules.length})
             </button>
             <button
               type="button"
@@ -784,18 +825,50 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                     className={`preset-option${quickPreset === 'standard' ? ' is-active' : ''}`}
                     onClick={() => applyQuickPreset('standard')}
                   >
-                    <strong>n8n / Make / Code riêng</strong>
-                    <span>Gói tin JSON gọn nhẹ, dễ xử lý tự động</span>
+                    <strong>n8n / Make / Hệ thống tự động</strong>
+                    <span>Gửi dữ liệu gọn nhẹ, dễ nối với các phần mềm khác</span>
                   </button>
                   <button
                     type="button"
                     className={`preset-option${quickPreset === 'discord' ? ' is-active' : ''}`}
                     onClick={() => applyQuickPreset('discord')}
                   >
-                    <strong>Discord / Slack / Lark</strong>
+                    <strong>Discord / Slack</strong>
                     <span>Bắn tin nhắn thông báo thẳng vào kênh chat</span>
                   </button>
+                  <button
+                    type="button"
+                    className={`preset-option${quickPreset === 'sheets' ? ' is-active' : ''}`}
+                    onClick={() => applyQuickPreset('sheets')}
+                  >
+                    <strong>Google Sheets</strong>
+                    <span>Tự ghi từng dòng giao dịch vào Google Trang tính</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`preset-option${quickPreset === 'lark' ? ' is-active' : ''}`}
+                    onClick={() => applyQuickPreset('lark')}
+                  >
+                    <strong>Larksuite Bot</strong>
+                    <span>Đẩy biến động số dư vào nhóm Lark Base / Bot</span>
+                  </button>
                 </div>
+                {quickPreset === 'sheets' && (
+                  <details className="raw-details" style={{ marginTop: 10 }} open>
+                    <summary>
+                      <span>Mã Google Apps Script dán vào Google Sheets (Extensions → Apps Script)</span>
+                    </summary>
+                    <div className="raw-details-body">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                        <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                          Deploy Web App (Who has access: Anyone) rồi dán URL `https://script.google.com/.../exec` vào ô bên dưới.
+                        </span>
+                        <CopyButton value={GOOGLE_SHEETS_SCRIPT} label="Google Apps Script" text="Chép Script" size="sm" />
+                      </div>
+                      <pre className="code-block" style={{ maxHeight: 190 }}>{GOOGLE_SHEETS_SCRIPT}</pre>
+                    </div>
+                  </details>
+                )}
               </div>
             )}
 
@@ -826,7 +899,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
             </div>
 
             <label className="field">
-              <span className="field-label">Đường dẫn Webhook URL nhận dữ liệu (HTTPS)</span>
+              <span className="field-label">Đường dẫn nhận báo đơn (bắt đầu bằng https://)</span>
               <input
                 type="url"
                 className="input mono"
@@ -839,36 +912,36 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
 
             <div className="form-grid">
               <label className="field">
-                <span className="field-label">Định dạng gói tin</span>
+                <span className="field-label">Kiểu tin nhắn gửi đi</span>
                 <select
                   className="select"
                   value={payloadFormat}
                   onChange={(e) => setPayloadFormat(e.target.value as 'sepay' | 'standard' | 'custom')}
                 >
-                  <option value="sepay">Chuẩn SePay 12 trường (WordPress)</option>
-                  <option value="standard">JSON gọn nhẹ (n8n / Server riêng)</option>
-                  <option value="custom">Mẫu văn bản tự viết (Discord / Slack)</option>
+                  <option value="sepay">Website bán hàng WordPress / SePay</option>
+                  <option value="standard">Dữ liệu gọn cho hệ thống tự động</option>
+                  <option value="custom">Mẫu tin nhắn tự viết (Discord / Slack)</option>
                 </select>
               </label>
 
               <label className="field">
-                <span className="field-label">Bảo mật đính kèm</span>
+                <span className="field-label">Khoá bảo mật đính kèm</span>
                 <select
                   className="select"
                   value={authType}
                   onChange={(e) => setAuthType(e.target.value as 'hmac' | 'api_key' | 'bearer' | 'none')}
                 >
-                  <option value="api_key">API Key (Authorization: Apikey ...)</option>
-                  <option value="hmac">Chữ ký HMAC (X-SePay-Signature)</option>
-                  <option value="bearer">Bearer Token</option>
-                  <option value="none">Không dùng khoá (Discord / Slack URL)</option>
+                  <option value="api_key">Mã khoá API (khuyên dùng cho SePay / WordPress)</option>
+                  <option value="hmac">Chữ ký bảo mật (tự kiểm tra toàn vẹn)</option>
+                  <option value="bearer">Mã khóa truy cập (Bearer)</option>
+                  <option value="none">Không cần khoá (kênh chat Discord / Slack)</option>
                 </select>
               </label>
             </div>
 
             {authType === 'hmac' && (
               <div className="field">
-                <span className="field-label">Mã bí mật HMAC (dán cùng mã này vào web nhận của bạn)</span>
+                <span className="field-label">Mã chữ ký bảo mật (dán cùng mã này vào website nhận của bạn)</span>
                 <div className="copy-row">
                   <input
                     className="input mono"
@@ -878,28 +951,28 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                   <button type="button" className="btn" onClick={() => setSecretKey(randomHex(16))}>
                     Đổi mã
                   </button>
-                  <CopyButton value={secretKey} label="HMAC Secret" text="Chép" />
+                  <CopyButton value={secretKey} label="mã bảo mật" text="Chép" />
                 </div>
               </div>
             )}
 
             {(authType === 'api_key' || authType === 'bearer') && (
               <div className="field">
-                <span className="field-label">Mã API Key / Token (dán cùng mã này vào plugin SePay / server nhận)</span>
+                <span className="field-label">Mã kết nối (dán cùng mã này vào plugin SePay hoặc website nhận)</span>
                 <div className="copy-row">
                   <input
                     className="input mono"
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
                   />
-                  <CopyButton value={apiKey} label="API Key" text="Chép" />
+                  <CopyButton value={apiKey} label="mã kết nối" text="Chép" />
                 </div>
               </div>
             )}
 
             {payloadFormat === 'custom' && (
               <label className="field">
-                <span className="field-label">Mẫu JSON gửi đi</span>
+                <span className="field-label">Mẫu tin nhắn gửi đi</span>
                 <textarea
                   className="textarea mono"
                   rows={4}
@@ -1046,7 +1119,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                 )}
 
                 <label className="field">
-                  <span className="field-label">Header phụ tuỳ chọn (JSON)</span>
+                  <span className="field-label">Thông tin gửi kèm nâng cao (tuỳ chọn)</span>
                   <input
                     className="input mono"
                     placeholder='{"X-Shop-Id": "cua-hang-1"}'
@@ -1073,7 +1146,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
       <dialog
         ref={testDialogRef}
         className="modal-box"
-        aria-label={testingRule ? `Gửi thử tới ${testingRule.name}` : 'Gửi thử Webhook'}
+        aria-label={testingRule ? `Gửi thử tới ${testingRule.name}` : 'Gửi thử báo đơn'}
         onClick={(e) => {
           if (e.target === testDialogRef.current) testDialogRef.current.close();
         }}
@@ -1150,7 +1223,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                       {testResult.ok ? 'Kết nối thành công' : 'Báo lỗi'}
                     </span>
                     <span className={`http-pill ${testResult.ok ? 'is-2xx' : 'is-err'}`}>
-                      {testResult.status !== null ? `HTTP ${testResult.status}` : 'LỖI MẠNG'}
+                      {testResult.status !== null ? `Mã ${testResult.status}` : 'Lỗi mạng'}
                     </span>
                     <span className="http-pill">{testResult.response_time_ms} ms</span>
                   </div>
@@ -1181,7 +1254,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                       className={inspectorTab === 'headers' ? 'is-active' : ''}
                       onClick={() => setInspectorTab('headers')}
                     >
-                      Headers
+                      Thông tin kèm theo
                     </button>
                   </div>
                 </div>
@@ -1198,8 +1271,8 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                       <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
                         <CopyButton
                           value={JSON.stringify(testResult.payload, null, 2)}
-                          label="JSON gửi thử"
-                          text="Chép JSON"
+                          label="dữ liệu gửi thử"
+                          text="Chép dữ liệu"
                           size="sm"
                         />
                       </div>

@@ -1,12 +1,20 @@
 import PostalMime from 'postal-mime';
 import type {
+  AppSettings,
   InboundChannel,
   ParsedTransactionResult,
   TransactionRecord,
 } from '../shared/types';
 import { findBank } from '../shared/banks';
+import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
 import { sha256Hex } from './crypto';
-import { ensureSchema, getSettings, getTransactionDetail, mapTransactionRow } from './db';
+import {
+  ensureSchema,
+  getSettings,
+  getTransactionDetail,
+  mapTransactionRow,
+  reconcilePaymentLinkForTransaction,
+} from './db';
 import { dispatchWebhooksForTransaction } from './dispatcher';
 import type { Env } from './env';
 import {
@@ -17,6 +25,30 @@ import {
   parseBankNotification,
   splitNotificationBatch,
 } from './parser';
+import { broadcastRealtimeTransaction } from './realtime';
+
+async function maybeRefineWithAi(params: {
+  env: Env;
+  settings: AppSettings;
+  sender: string;
+  subject: string;
+  text: string;
+  parsed: ParsedTransactionResult;
+}): Promise<ParsedTransactionResult> {
+  const { env, settings, sender, subject, text, parsed } = params;
+  if (!settings.ai_fallback_enabled || !env.AI) return parsed;
+  if (!shouldInvokeAiFallback(parsed, subject, text)) return parsed;
+  const { result } = await classifyWithWorkersAi({
+    ai: env.AI,
+    model: settings.ai_model,
+    sender,
+    subject,
+    text,
+    customPrefixes: settings.order_prefixes,
+    fallback: parsed,
+  });
+  return result;
+}
 
 const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
 
@@ -197,6 +229,9 @@ async function commitParsedTransaction(params: {
   const createdTx = createdRow ? mapTransactionRow(createdRow) : null;
 
   if (createdTx) {
+    await reconcilePaymentLinkForTransaction(db, createdTx).catch((err) => {
+      console.error('[pay-personal] Payment link reconcile error:', err);
+    });
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
     const dispatchPromise = dispatchWebhooksForTransaction(db, createdTx, settings, allowLocal);
     if (waitUntil) {
@@ -207,6 +242,14 @@ async function commitParsedTransaction(params: {
   }
 
   const refreshedTx = await getTransactionDetail(db, txId);
+  if (refreshedTx) {
+    const rtPromise = broadcastRealtimeTransaction(env, refreshedTx, settings.staff_allowed_banks);
+    if (waitUntil) {
+      waitUntil(rtPromise);
+    } else {
+      await rtPromise;
+    }
+  }
   return {
     status: 'processed',
     message: 'Đã ghi nhận giao dịch và kích hoạt webhook',
@@ -268,6 +311,7 @@ export async function ingestRawMimeEmail(params: {
   envelopeFrom?: string;
   envelopeTo?: string;
   trustedAuthResults?: string;
+  isExternalSmtp?: boolean;
   waitUntil?: (promise: Promise<unknown>) => void;
 }): Promise<IngestOutcome> {
   const { db, env, rawBuffer, envelopeFrom, envelopeTo, trustedAuthResults, waitUntil } = params;
@@ -290,10 +334,10 @@ export async function ingestRawMimeEmail(params: {
   const msgIdHeader = headers.find((h) => h.key.toLowerCase() === 'message-id')?.value || '';
   const mimeAuthHeader =
     headers.find((h) => h.key.toLowerCase() === 'authentication-results')?.value || '';
-  const isExternalSmtp = Boolean(envelopeFrom);
-  // For external SMTP deliveries via Cloudflare Email Routing, ONLY trust the outermost
-  // edge-supplied Authentication-Results header — never fall back to untrusted MIME headers.
-  const authHeader = isExternalSmtp
+  const externalSmtp = Boolean(params.isExternalSmtp || envelopeFrom !== undefined);
+  // For external SMTP deliveries via Cloudflare Email Routing (including MAIL FROM:<>),
+  // ONLY trust the outermost edge-supplied Authentication-Results header — never fall back to MIME headers.
+  const authHeader = externalSmtp
     ? extractOutermostAuthResults(trustedAuthResults)
     : typeof trustedAuthResults === 'string' && trustedAuthResults.trim()
       ? extractOutermostAuthResults(trustedAuthResults)
@@ -315,7 +359,7 @@ export async function ingestRawMimeEmail(params: {
   const mimeDomain = extractEmailDomain(fromAddr);
   const envDomain = extractEmailDomain(envFrom);
   const unalignedExternalSmtp =
-    isExternalSmtp &&
+    externalSmtp &&
     (!authHeader || !fromAddr || !isMimeSenderAligned(mimeDomain, envDomain, authHeader));
 
   if (explicitFail || unalignedExternalSmtp) {
@@ -393,13 +437,21 @@ export async function ingestRawMimeEmail(params: {
     };
   }
 
-  // 4. Parse bank transaction
-  const parsed = parseBankEmail({
+  // 4. Parse bank transaction (with optional Workers AI fallback for ambiguous/novel messages)
+  const regexParsed = parseBankEmail({
     from: fromAddr,
     subject,
     text,
     html,
     customPrefixes: settings.order_prefixes,
+  });
+  const parsed = await maybeRefineWithAi({
+    env,
+    settings,
+    sender: fromAddr,
+    subject,
+    text,
+    parsed: regexParsed,
   });
 
   return commitParsedTransaction({
@@ -472,12 +524,20 @@ export async function ingestJsonEmail(params: {
     };
   }
 
-  const parsed = parseBankEmail({
+  const regexParsed = parseBankEmail({
     from: fromAddr,
     subject,
     text,
     html,
     customPrefixes: settings.order_prefixes,
+  });
+  const parsed = await maybeRefineWithAi({
+    env,
+    settings,
+    sender: fromAddr,
+    subject,
+    text,
+    parsed: regexParsed,
   });
 
   return commitParsedTransaction({
@@ -722,11 +782,19 @@ export async function ingestWebhookJson(params: {
 
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
-        const segParsed = parseBankNotification({
+        const segRegexParsed = parseBankNotification({
           sender,
           subject: titleHint,
           text: seg,
           customPrefixes: settings.order_prefixes,
+        });
+        const segParsed = await maybeRefineWithAi({
+          env,
+          settings,
+          sender,
+          subject: titleHint,
+          text: seg,
+          parsed: segRegexParsed,
         });
         const itemOutcome = await commitParsedTransaction({
           db,
@@ -766,10 +834,20 @@ export async function ingestWebhookJson(params: {
     }
   }
 
-  const { parsed, eventKey, sender, recipient, subject, preview } = parseWebhookPayload(
+  const { parsed: initialParsed, eventKey, sender, recipient, subject, preview } = parseWebhookPayload(
     body,
     settings.order_prefixes,
   );
+  const parsed = isFreeTextNotification
+    ? await maybeRefineWithAi({
+        env,
+        settings,
+        sender,
+        subject: subject || '',
+        text: String(body.message || body.text || body.body || body.content || body.description || ''),
+        parsed: initialParsed,
+      })
+    : initialParsed;
 
   const singleOutcome = await commitParsedTransaction({
     db,

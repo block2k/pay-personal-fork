@@ -1,24 +1,36 @@
+import QRCode from 'qrcode';
 import { findBank } from '../shared/banks';
+import type { EdgeCapabilities, TransactionRecord } from '../shared/types';
+import { generateVietQRPayload } from '../shared/vietqr';
+import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
 import {
   generateRandomSecret,
+  sha256Hex,
   signAdminSession,
   timingSafeEqualStr,
   verifyAdminSession,
   verifyWebhookSignature,
 } from './crypto';
 import {
+  cancelPaymentLink,
   checkLoginRateLimit,
   clearLoginFailures,
+  createPaymentLink,
   createWebhook,
   ensureSchema,
   exportTransactionsCsv,
   getDashboardSummary,
+  getOrCreateInternalSessionSecret,
+  getPublicPaymentLinkBySlug,
   getSettings,
   getTransactionDetail,
   getWebhookById,
   listBankAccounts,
   listDeliveries,
   listInboundEvents,
+  listPaymentLinks,
+  listSepayApiTransactions,
+  listStaffCreditTransactions,
   listTransactions,
   listWebhooks,
   recordLoginFailure,
@@ -29,6 +41,7 @@ import {
   assertAllowedWebhookUrl,
   dispatchWebhooksForTransaction,
   executeDeliveryById,
+  formatVietnamSqlDateTime,
   normalizeWebhookMethod,
   retryDueDeliveries,
   sendTelegramTransactionAlert,
@@ -37,6 +50,12 @@ import {
 import type { Env } from './env';
 import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificationBatch } from './parser';
 import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPayload } from './pipeline';
+import { verifyCloudflareAccessJwt, verifyTurnstileToken } from './security';
+import { autoBindCloudflareEmailDomain } from './email-routing';
+import { handleMcpRequest } from './mcp';
+import { synthesizeVietnameseSpeech } from './tts';
+
+export { RealtimeHub } from './realtime';
 
 const SESSION_COOKIE = 'pp_session';
 const MAX_JSON_BYTES = 256 * 1024;
@@ -48,7 +67,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://cdn.vietqr.io https://img.vietqr.io https://vietqr.net; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://cdn.vietqr.io https://img.vietqr.io https://vietqr.net; media-src 'self' blob: data:; connect-src 'self' ws: wss: https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 
 class HttpError extends Error {
@@ -130,8 +149,45 @@ function isSameOriginMutation(request: Request, expectedOrigin: string): boolean
   return true;
 }
 
-function getSessionSecret(env: Env): string {
-  return env.SESSION_SECRET?.trim() || env.ADMIN_PASSWORD?.trim() || '';
+function getClientIp(request: Request): string {
+  return request.headers.get('cf-connecting-ip')?.trim() || 'local';
+}
+
+async function enforceTokenRateLimit(db: D1Database, request: Request): Promise<void> {
+  const rate = await checkLoginRateLimit(db, `tok:${getClientIp(request)}`);
+  if (!rate.allowed) {
+    throw new HttpError(
+      429,
+      `Quá nhiều yêu cầu sai khoá xác thực. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+}
+
+async function recordTokenFailure(db: D1Database, request: Request): Promise<void> {
+  await recordLoginFailure(db, `tok:${getClientIp(request)}`);
+}
+
+async function resolveSessionSecret(env: Env): Promise<string> {
+  const adminPass = env.ADMIN_PASSWORD?.trim();
+  if (!adminPass) return '';
+  const baseSecret = env.SESSION_SECRET?.trim() || (await getOrCreateInternalSessionSecret(env.DB));
+  const passDigest = await sha256Hex(`admin-pass-bind:${adminPass}`);
+  return `${baseSecret}:${passDigest}`;
+}
+
+async function revokeStaffRealtimeSockets(env: Env): Promise<void> {
+  if (!env.REALTIME_HUB) return;
+  try {
+    const stub = env.REALTIME_HUB.getByName('default') as unknown as {
+      disconnectStaffSockets?: () => Promise<number>;
+    };
+    if (typeof stub.disconnectStaffSockets === 'function') {
+      await stub.disconnectStaffSockets();
+    }
+  } catch (err) {
+    console.warn('[pay-personal] Failed to revoke staff sockets:', err instanceof Error ? err.message : err);
+  }
 }
 
 function readCookie(request: Request, name: string): string | null {
@@ -150,25 +206,122 @@ function readCookie(request: Request, name: string): string | null {
   return null;
 }
 
-async function isAdminAuthenticated(request: Request, env: Env): Promise<boolean> {
-  const secret = getSessionSecret(env);
-  if (!secret || !env.ADMIN_PASSWORD?.trim()) return false;
+async function resolveAdminAuth(
+  request: Request,
+  env: Env,
+): Promise<{ authenticated: boolean; accessEmail: string | null }> {
+  const url = new URL(request.url);
+  if (env.CF_ACCESS_TEAM_DOMAIN?.trim() && env.CF_ACCESS_AUD?.trim()) {
+    const access = await verifyCloudflareAccessJwt(request, env);
+    if (access.ok) {
+      if (!isSameOriginMutation(request, url.origin)) {
+        return { authenticated: false, accessEmail: null };
+      }
+      return { authenticated: true, accessEmail: access.email || null };
+    }
+  }
+
+  const secret = await resolveSessionSecret(env);
+  if (!secret || !env.ADMIN_PASSWORD?.trim()) {
+    return { authenticated: false, accessEmail: null };
+  }
 
   const authHeader = request.headers.get('authorization') || '';
   if (/^Bearer\s+/i.test(authHeader)) {
     const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
-    if (await verifyAdminSession(bearer, secret)) return true;
+    if (await verifyAdminSession(bearer, secret)) {
+      return { authenticated: true, accessEmail: null };
+    }
   }
 
   const cookieToken = readCookie(request, SESSION_COOKIE);
   if (cookieToken && (await verifyAdminSession(cookieToken, secret))) {
-    const url = new URL(request.url);
     if (!isSameOriginMutation(request, url.origin)) {
-      return false;
+      return { authenticated: false, accessEmail: null };
     }
-    return true;
+    return { authenticated: true, accessEmail: null };
   }
-  return false;
+  return { authenticated: false, accessEmail: null };
+}
+
+async function isAdminAuthenticated(request: Request, env: Env): Promise<boolean> {
+  const auth = await resolveAdminAuth(request, env);
+  return auth.authenticated;
+}
+
+function getEdgeCapabilities(env: Env): EdgeCapabilities {
+  return {
+    ai_bound: Boolean(env.AI),
+    realtime_bound: Boolean(env.REALTIME_HUB),
+    turnstile_configured: Boolean(env.TURNSTILE_SITE_KEY?.trim() && env.TURNSTILE_SECRET_KEY?.trim()),
+    access_configured: Boolean(env.CF_ACCESS_TEAM_DOMAIN?.trim() && env.CF_ACCESS_AUD?.trim()),
+    google_tts_configured: Boolean(env.GOOGLE_TTS_API_KEY?.trim()),
+    smart_placement: true,
+  };
+}
+
+async function verifyApiKeyAuth(request: Request, env: Env): Promise<{ ok: boolean; reason?: string }> {
+  await enforceTokenRateLimit(env.DB, request);
+  const settings = await getSettings(env.DB, env);
+  const suppliedKey =
+    request.headers.get('x-api-key')?.trim() ||
+    request.headers
+      .get('authorization')
+      ?.replace(/^(?:Bearer|Apikey)\s+/i, '')
+      .trim() ||
+    '';
+  if (suppliedKey && (await timingSafeEqualStr(suppliedKey, settings.ingest_api_key))) {
+    return { ok: true };
+  }
+  await recordTokenFailure(env.DB, request);
+  return { ok: false, reason: 'Thiếu hoặc sai API Key (X-Api-Key / Authorization: Bearer)' };
+}
+
+async function verifyStaffToken(
+  request: Request,
+  env: Env,
+  recordEmpty = false,
+): Promise<{ ok: boolean; allowedBanks: string[]; appTitle: string }> {
+  const url = new URL(request.url);
+  const supplied =
+    request.headers.get('x-staff-token')?.trim() ||
+    url.searchParams.get('staff_token')?.trim() ||
+    '';
+  if (!supplied && !recordEmpty) {
+    return { ok: false, allowedBanks: [], appTitle: env.APP_TITLE || 'Pay Personal' };
+  }
+  await enforceTokenRateLimit(env.DB, request);
+  const settings = await getSettings(env.DB, env);
+  if (!supplied || !settings.staff_viewer_enabled || !settings.staff_viewer_token) {
+    await recordTokenFailure(env.DB, request);
+    return { ok: false, allowedBanks: [], appTitle: env.APP_TITLE || 'Pay Personal' };
+  }
+  const ok = await timingSafeEqualStr(supplied, settings.staff_viewer_token);
+  if (!ok) {
+    await recordTokenFailure(env.DB, request);
+  }
+  return {
+    ok,
+    allowedBanks: ok ? settings.staff_allowed_banks : [],
+    appTitle: env.APP_TITLE || 'Pay Personal',
+  };
+}
+
+function toSepayTransactionDto(tx: TransactionRecord) {
+  return {
+    id: String(tx.id),
+    bank_brand_name: tx.bank_name,
+    account_number: tx.account_number || '',
+    transaction_date: formatVietnamSqlDateTime(tx.transaction_date),
+    amount_out: tx.transaction_type === 'debit' ? String(Math.round(tx.amount)) : '0',
+    amount_in: tx.transaction_type === 'credit' ? String(Math.round(tx.amount)) : '0',
+    accumulated: tx.balance_after !== null && tx.balance_after !== undefined ? String(Math.round(tx.balance_after)) : '0',
+    transaction_content: tx.description || '',
+    reference_number: tx.reference_code || '',
+    code: tx.order_id || null,
+    sub_account: null,
+    bank_account_id: tx.bank_code,
+  };
 }
 
 async function verifyIngestAuth(
@@ -176,6 +329,7 @@ async function verifyIngestAuth(
   rawBody: string,
   env: Env,
 ): Promise<{ ok: boolean; reason?: string }> {
+  await enforceTokenRateLimit(env.DB, request);
   const settings = await getSettings(env.DB, env);
 
   // 1. Check API Key header (X-Api-Key or Authorization: Bearer/Apikey)
@@ -201,9 +355,11 @@ async function verifyIngestAuth(
   if (sigHeader) {
     const valid = await verifyWebhookSignature(settings.ingest_hmac_secret, rawBody, sigHeader, tsHeader);
     if (valid) return { ok: true };
+    await recordTokenFailure(env.DB, request);
     return { ok: false, reason: 'Chữ ký HMAC không hợp lệ' };
   }
 
+  await recordTokenFailure(env.DB, request);
   return { ok: false, reason: 'Thiếu hoặc sai X-Api-Key / X-Webhook-Signature' };
 }
 
@@ -267,11 +423,14 @@ async function handleApiRequest(
   }
 
   if (method === 'GET' && path === '/api/auth/me') {
-    const authenticated = await isAdminAuthenticated(request, env);
+    const auth = await resolveAdminAuth(request, env);
     return json({
-      authenticated,
+      authenticated: auth.authenticated,
+      access_email: auth.accessEmail,
       app_title: env.APP_TITLE || 'Pay Personal',
       password_configured: Boolean(env.ADMIN_PASSWORD?.trim()),
+      turnstile_site_key: env.TURNSTILE_SITE_KEY?.trim() || null,
+      edge_capabilities: getEdgeCapabilities(env),
     });
   }
 
@@ -293,14 +452,27 @@ async function handleApiRequest(
       );
     }
 
-    const body = await readJsonBody<{ password?: string }>(request, 16 * 1024);
+    const body = await readJsonBody<{ password?: string; turnstile_token?: string }>(request, 16 * 1024);
+    const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim();
+    if (turnstileSecret) {
+      const check = await verifyTurnstileToken({
+        token: String(body.turnstile_token || ''),
+        remoteIp: clientIp,
+        expectedHostname: url.hostname,
+        secretKey: turnstileSecret,
+      });
+      if (!check.ok) {
+        return json({ error: check.error || 'Xác minh Cloudflare Turnstile thất bại' }, 403);
+      }
+    }
+
     const supplied = String(body.password || '');
     if (!(await timingSafeEqualStr(supplied, adminPass))) {
       await recordLoginFailure(env.DB, clientIp);
       return json({ error: 'Mật khẩu quản trị không chính xác' }, 401);
     }
     await clearLoginFailures(env.DB, clientIp);
-    const token = await signAdminSession(getSessionSecret(env));
+    const token = await signAdminSession(await resolveSessionSecret(env));
     const isSecure = url.protocol === 'https:';
     const cookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${isSecure ? '; Secure' : ''}`;
     return json({ ok: true }, 200, { 'Set-Cookie': cookie });
@@ -362,6 +534,219 @@ async function handleApiRequest(
       if (!auth.ok) return json({ error: auth.reason || 'Unauthorized' }, 401);
       const outcome = await ingestRawMimeEmail({ db: env.DB, env, rawBuffer, waitUntil });
       return json({ success: true, ...outcome });
+    }
+  }
+
+  // ─── Public Payment Link Checkout & Dynamic QR Image ────────────────────
+  const publicPayMatch = path.match(/^\/api\/public\/pay\/([a-zA-Z0-9_-]{4,32})$/);
+  if (method === 'GET' && publicPayMatch) {
+    const settings = await getSettings(env.DB, env);
+    const checkout = await getPublicPaymentLinkBySlug(
+      env.DB,
+      publicPayMatch[1],
+      settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+    );
+    if (!checkout) return json({ error: 'Không tìm thấy liên kết thanh toán' }, 404);
+    return json({ data: checkout });
+  }
+
+  if (method === 'GET' && path === '/api/qr/img') {
+    const bankParam = (url.searchParams.get('bank') || '').trim();
+    const accParam = (url.searchParams.get('acc') || url.searchParams.get('account') || '').trim();
+    const amountRaw = Number(url.searchParams.get('amount') || 0);
+    const desParam = (url.searchParams.get('des') || url.searchParams.get('addInfo') || '').trim();
+    const bank = findBank(bankParam);
+    if (!bank || !/^[A-Za-z0-9]{4,24}$/.test(accParam)) {
+      return json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400);
+    }
+    const payload = generateVietQRPayload({
+      bin: bank.bin,
+      accountNumber: accParam,
+      amount: Number.isFinite(amountRaw) && amountRaw > 0 ? Math.round(amountRaw) : undefined,
+      addInfo: desParam || undefined,
+    });
+    const svg = await QRCode.toString(payload, {
+      type: 'svg',
+      margin: 1,
+      width: 320,
+      color: { dark: '#0b1426', light: '#ffffff' },
+    });
+    return new Response(svg, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        ...SECURITY_HEADERS,
+      },
+    });
+  }
+
+  // ─── SePay-Compatible Pull API (/api/sepay/* & /userapi/*) ───────────────
+  if (
+    method === 'GET' &&
+    (path === '/api/sepay/transactions/list' ||
+      path === '/userapi/transactions/list' ||
+      path === '/userapi/v2/transactions')
+  ) {
+    const auth = await verifyApiKeyAuth(request, env);
+    if (!auth.ok) return json({ status: 401, error: auth.reason || 'Unauthorized' }, 401);
+    const sinceIdRaw = url.searchParams.get('since_id');
+    const amtInRaw = url.searchParams.get('amount_in');
+    const amtOutRaw = url.searchParams.get('amount_out');
+    const list = await listSepayApiTransactions(env.DB, {
+      account_number: url.searchParams.get('account_number') || undefined,
+      transaction_date_min: url.searchParams.get('transaction_date_min') || undefined,
+      transaction_date_max: url.searchParams.get('transaction_date_max') || undefined,
+      since_id: sinceIdRaw ? Number(sinceIdRaw) : undefined,
+      limit: Number(url.searchParams.get('limit') || 50),
+      reference_number: url.searchParams.get('reference_number') || undefined,
+      amount_in: amtInRaw ? Number(amtInRaw) : undefined,
+      amount_out: amtOutRaw ? Number(amtOutRaw) : undefined,
+    });
+    return json({
+      status: 200,
+      error: null,
+      messages: { success: true },
+      transactions: list.map(toSepayTransactionDto),
+    });
+  }
+
+  const sepayDetailMatch = path.match(/^\/(?:api\/sepay|userapi)\/transactions\/details\/(\d+)$/);
+  if (method === 'GET' && sepayDetailMatch) {
+    const auth = await verifyApiKeyAuth(request, env);
+    if (!auth.ok) return json({ status: 401, error: auth.reason || 'Unauthorized' }, 401);
+    const tx = await getTransactionDetail(env.DB, Number(sepayDetailMatch[1]));
+    if (!tx) return json({ status: 404, error: 'Transaction not found' }, 404);
+    return json({
+      status: 200,
+      error: null,
+      messages: { success: true },
+      transaction: toSepayTransactionDto(tx),
+    });
+  }
+
+  if (
+    method === 'GET' &&
+    (path === '/api/sepay/bankaccounts/list' || path === '/userapi/bankaccounts/list')
+  ) {
+    const auth = await verifyApiKeyAuth(request, env);
+    if (!auth.ok) return json({ status: 401, error: auth.reason || 'Unauthorized' }, 401);
+    const accounts = await listBankAccounts(env.DB);
+    return json({
+      status: 200,
+      error: null,
+      messages: { success: true },
+      bankaccounts: accounts.map((a) => ({
+        id: String(a.id),
+        bank_short_name: a.bank_name,
+        bank_code: a.bank_code,
+        account_number: a.account_number,
+        account_holder_name: a.account_holder,
+        active: '1',
+      })),
+    });
+  }
+
+  // ─── Staff / Cashier Read-Only Feed (Hides balance_after & debits) ───────
+  if (method === 'GET' && path === '/api/staff/feed') {
+    const staff = await verifyStaffToken(request, env, true);
+    if (!staff.ok) {
+      return json({ error: 'Liên kết thu ngân đã bị tắt hoặc mã truy cập không đúng' }, 401);
+    }
+    const [allAccounts, transactions] = await Promise.all([
+      listBankAccounts(env.DB),
+      listStaffCreditTransactions(env.DB, staff.allowedBanks, 40),
+    ]);
+    const filteredAccounts =
+      staff.allowedBanks.length > 0
+        ? allAccounts.filter((a) => staff.allowedBanks.includes(a.bank_code.toUpperCase()))
+        : allAccounts;
+    return json({
+      data: {
+        app_title: staff.appTitle,
+        allowed_banks: staff.allowedBanks,
+        bank_accounts: filteredAccounts,
+        transactions,
+      },
+    });
+  }
+
+  // ─── Realtime WebSocket & Google TTS (Admin OR valid Staff Token) ────────
+  if (method === 'GET' && path === '/api/realtime/ws') {
+    const isAdmin = await isAdminAuthenticated(request, env);
+    const staff = isAdmin ? { ok: false, allowedBanks: [] as string[] } : await verifyStaffToken(request, env);
+    if (!isAdmin && !staff.ok) {
+      return json({ error: 'Phiên đăng nhập hết hạn hoặc chưa xác thực' }, 401);
+    }
+    const originHeader = request.headers.get('origin');
+    if (originHeader && originHeader !== url.origin) {
+      return json({ error: 'Kết nối WebSocket chéo nguồn bị từ chối' }, 403);
+    }
+    if (!env.REALTIME_HUB) {
+      return json({ error: 'Chưa gắn Durable Object REALTIME_HUB trong cấu hình Worker' }, 503);
+    }
+    const stub = env.REALTIME_HUB.getByName('default');
+    if (!isAdmin && staff.ok) {
+      const staffUrl = new URL(request.url);
+      staffUrl.searchParams.set('role', 'staff');
+      staffUrl.searchParams.set('banks', staff.allowedBanks.join(','));
+      return stub.fetch(new Request(staffUrl.toString(), request));
+    }
+    return stub.fetch(request);
+  }
+
+  if (method === 'GET' && path === '/api/tts') {
+    const isAdmin = await isAdminAuthenticated(request, env);
+    const staff = isAdmin ? { ok: false } : await verifyStaffToken(request, env);
+    if (!isAdmin && !staff.ok) {
+      return json({ error: 'Phiên đăng nhập hết hạn hoặc chưa xác thực' }, 401);
+    }
+    const rawText = (url.searchParams.get('text') || '').trim();
+    const voice = (url.searchParams.get('voice') || 'google-vi').trim();
+    if (!rawText || rawText.length > 800) {
+      return json({ error: 'Nội dung TTS phải dài từ 1 đến 800 ký tự' }, 400);
+    }
+
+    const edgeCache =
+      typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined;
+    const cacheKey = new Request(
+      `https://tts-cache.pay-personal.local/v1?voice=${encodeURIComponent(voice)}&text=${encodeURIComponent(rawText)}`,
+    );
+    if (edgeCache) {
+      const cached = await edgeCache.match(cacheKey);
+      if (cached) return withSecurityHeaders(cached);
+    }
+
+    try {
+      const audioBytes = await synthesizeVietnameseSpeech({
+        text: rawText,
+        voice,
+        googleApiKey: env.GOOGLE_TTS_API_KEY,
+      });
+      const bodyBuffer = audioBytes.buffer.slice(
+        audioBytes.byteOffset,
+        audioBytes.byteOffset + audioBytes.byteLength,
+      ) as ArrayBuffer;
+      const resp = new Response(bodyBuffer, {
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/mpeg',
+          'Cache-Control': 'private, max-age=86400',
+          ...SECURITY_HEADERS,
+        },
+      });
+      if (edgeCache) {
+        const cacheCopy = resp.clone();
+        if (ctx) ctx.waitUntil(edgeCache.put(cacheKey, cacheCopy));
+        else await edgeCache.put(cacheKey, cacheCopy);
+      }
+      return resp;
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'Không thể tạo giọng đọc tiếng Việt' },
+        502,
+      );
     }
   }
 
@@ -604,10 +989,74 @@ async function handleApiRequest(
     }
   }
 
-  const bankAccMatch = path.match(/^\/api\/bank-accounts\/(\d+)$/);
-  if (method === 'DELETE' && bankAccMatch) {
+  const bankAccMatch = path.match(/^\/api\/bank-accounts\/(\d+)(?:\/(default))?$/);
+  if (bankAccMatch && bankAccMatch[2] === 'default' && method === 'POST') {
+    const id = Number(bankAccMatch[1]);
+    const exists = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first<{ id: number }>();
+    if (!exists) return json({ error: 'Không tìm thấy tài khoản ngân hàng' }, 404);
+    await env.DB.batch([
+      env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
+      env.DB.prepare('UPDATE bank_accounts SET is_default = 1 WHERE id = ?').bind(id),
+    ]);
+    return json({ data: await listBankAccounts(env.DB) });
+  }
+  if (method === 'DELETE' && bankAccMatch && !bankAccMatch[2]) {
     await env.DB.prepare('DELETE FROM bank_accounts WHERE id = ?').bind(Number(bankAccMatch[1])).run();
     return json({ ok: true });
+  }
+
+  // Payment Links & Order Reconciliation
+  if (path === '/api/payment-links') {
+    if (method === 'GET') {
+      const status = url.searchParams.get('status') || undefined;
+      const limit = Number(url.searchParams.get('limit') || 60);
+      return json({ data: await listPaymentLinks(env.DB, { status, limit }) });
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<{
+        title?: string;
+        order_code?: string;
+        customer_name?: string;
+        expected_amount?: number;
+        bank_code?: string;
+        account_number?: string;
+        account_holder?: string;
+        expires_in_minutes?: number | null;
+      }>(request);
+      try {
+        const created = await createPaymentLink(env.DB, {
+          title: String(body.title || ''),
+          order_code: body.order_code,
+          customer_name: body.customer_name,
+          expected_amount: body.expected_amount,
+          bank_code: String(body.bank_code || ''),
+          account_number: String(body.account_number || ''),
+          account_holder: String(body.account_holder || ''),
+          expires_in_minutes: body.expires_in_minutes,
+        });
+        return json({ data: created }, 201);
+      } catch (err) {
+        return json(
+          { error: err instanceof Error ? err.message : 'Không thể tạo link thanh toán' },
+          400,
+        );
+      }
+    }
+  }
+
+  const payLinkMatch = path.match(/^\/api\/payment-links\/(\d+)(?:\/(cancel))?$/);
+  if (payLinkMatch) {
+    const linkId = Number(payLinkMatch[1]);
+    const action = payLinkMatch[2];
+    if (method === 'POST' && action === 'cancel') {
+      const updated = await cancelPaymentLink(env.DB, linkId);
+      if (!updated) return json({ error: 'Không tìm thấy link thanh toán' }, 404);
+      return json({ data: updated });
+    }
+    if (method === 'DELETE' && !action) {
+      await env.DB.prepare('DELETE FROM payment_links WHERE id = ?').bind(linkId).run();
+      return json({ ok: true });
+    }
   }
 
   // Settings
@@ -618,7 +1067,15 @@ async function handleApiRequest(
     if (method === 'PUT') {
       const body = await readJsonBody<Record<string, unknown>>(request);
       try {
-        return json({ data: await updateSettings(env.DB, body, env) });
+        const updated = await updateSettings(env.DB, body, env);
+        if (
+          body.staff_viewer_enabled === false ||
+          body.staff_viewer_token !== undefined ||
+          body.staff_allowed_banks !== undefined
+        ) {
+          await revokeStaffRealtimeSockets(env);
+        }
+        return json({ data: updated });
       } catch (err) {
         return json({ error: err instanceof Error ? err.message : 'Cập nhật cài đặt không hợp lệ' }, 400);
       }
@@ -626,12 +1083,18 @@ async function handleApiRequest(
   }
 
   if (method === 'POST' && path === '/api/settings/rotate-keys') {
-    const body = await readJsonBody<{ target?: 'api_key' | 'hmac' | 'both' }>(request);
+    const body = await readJsonBody<{ target?: 'api_key' | 'hmac' | 'both' | 'staff_token' | 'mcp_key' }>(request);
     const target = body.target || 'both';
     const patch: Record<string, string> = {};
     if (target === 'api_key' || target === 'both') patch.ingest_api_key = generateRandomSecret('pp_live_', 16);
     if (target === 'hmac' || target === 'both') patch.ingest_hmac_secret = generateRandomSecret('whsec_', 16);
-    return json({ data: await updateSettings(env.DB, patch, env) });
+    if (target === 'staff_token') patch.staff_viewer_token = generateRandomSecret('stf_', 16);
+    if (target === 'mcp_key') patch.mcp_api_key = generateRandomSecret('mcp_live_', 16);
+    const updated = await updateSettings(env.DB, patch, env);
+    if (target === 'staff_token') {
+      await revokeStaffRealtimeSockets(env);
+    }
+    return json({ data: updated });
   }
 
   if (method === 'POST' && path === '/api/settings/test-telegram') {
@@ -656,6 +1119,55 @@ async function handleApiRequest(
     };
     const res = await sendTelegramTransactionAlert(settings, sampleTx);
     return json({ data: res }, res.ok ? 200 : 400);
+  }
+
+  if (method === 'POST' && path === '/api/settings/test-ai') {
+    const settings = await getSettings(env.DB, env);
+    const body = await readJsonBody<{ text?: string; sender?: string; subject?: string }>(request, 32 * 1024);
+    const sampleText =
+      body.text?.trim() ||
+      'MoMo: Bạn vừa nhận được 284.416đ từ PHAM VAN B. Lời nhắn: DH2026 thanh toan hoa don';
+    const sampleSender = body.sender?.trim() || 'MoMo';
+    const sampleSubject = body.subject?.trim() || '';
+    const regexParsed = parseBankNotification({
+      sender: sampleSender,
+      subject: sampleSubject,
+      text: sampleText,
+      customPrefixes: settings.order_prefixes,
+    });
+
+    if (!env.AI) {
+      return json({
+        data: {
+          ok: false,
+          ai_bound: false,
+          model: settings.ai_model,
+          used_ai: false,
+          ai_reason: 'Workers AI binding chưa khả dụng ở môi trường hiện tại',
+          parsed: regexParsed,
+        },
+      });
+    }
+
+    const aiRes = await classifyWithWorkersAi({
+      ai: env.AI,
+      model: settings.ai_model,
+      sender: sampleSender,
+      subject: sampleSubject,
+      text: sampleText,
+      customPrefixes: settings.order_prefixes,
+      fallback: regexParsed,
+    });
+    return json({
+      data: {
+        ok: true,
+        ai_bound: true,
+        model: settings.ai_model,
+        used_ai: aiRes.usedAi,
+        ai_reason: aiRes.aiReason,
+        parsed: aiRes.result,
+      },
+    });
   }
 
   // Admin Parser Sandbox & Simulator
@@ -732,7 +1244,24 @@ async function handleApiRequest(
           },
         });
       }
-      const { parsed } = parseWebhookPayload(body.webhook_payload, settings.order_prefixes);
+      const { parsed: initialParsed, sender: wpSender, subject: wpSubject } = parseWebhookPayload(
+        body.webhook_payload,
+        settings.order_prefixes,
+      );
+      const parsed =
+        isBatchCandidate && settings.ai_fallback_enabled && env.AI && shouldInvokeAiFallback(initialParsed, wpSubject || '', freeText)
+          ? (
+              await classifyWithWorkersAi({
+                ai: env.AI,
+                model: settings.ai_model,
+                sender: wpSender,
+                subject: wpSubject || '',
+                text: freeText,
+                customPrefixes: settings.order_prefixes,
+                fallback: initialParsed,
+              })
+            ).result
+          : initialParsed;
       return json({ data: { status: 'dry_run', parsed, batch_count: 1 } });
     }
 
@@ -761,13 +1290,64 @@ async function handleApiRequest(
     return json({ data: { status: 'dry_run', parsed } });
   }
 
+  // Cloudflare Email Routing Auto-Bind for Fixed Domain
+  if (method === 'POST' && path === '/api/email-routing/auto-bind') {
+    const body = await readJsonBody<{
+      domain?: string;
+      local_part?: string;
+      catch_all?: boolean;
+      worker_name?: string;
+      api_token?: string;
+      backup_forward_to?: string;
+    }>(request, 16 * 1024);
+
+    const apiToken = (body.api_token || env.CF_API_TOKEN || '').trim();
+    try {
+      const bound = await autoBindCloudflareEmailDomain({
+        domain: String(body.domain || ''),
+        localPart: body.local_part,
+        catchAll: Boolean(body.catch_all),
+        workerName: body.worker_name?.trim() || env.WORKER_NAME?.trim() || 'pay-personal',
+        apiToken,
+      });
+      const patch: Record<string, unknown> = {
+        inbound_email_address: bound.email_address,
+      };
+      if (body.backup_forward_to !== undefined) {
+        patch.email_backup_forward_to = String(body.backup_forward_to).trim();
+      }
+      const updatedSettings = await updateSettings(env.DB, patch, env);
+      return json({
+        data: {
+          ...bound,
+          settings: updatedSettings,
+        },
+      });
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'Tự động gắn domain Email Routing thất bại' },
+        400,
+      );
+    }
+  }
+
   return json({ error: 'API endpoint không tồn tại' }, 404);
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname.startsWith('/api/')) {
+    if (url.pathname === '/mcp' || url.pathname === '/api/mcp') {
+      try {
+        const isSameOriginAdmin =
+          request.method.toUpperCase() === 'POST' ? await isAdminAuthenticated(request, env) : false;
+        return await handleMcpRequest(request, env, ctx, isSameOriginAdmin);
+      } catch (err) {
+        console.error('[pay-personal] Unhandled MCP error:', err);
+        return json({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal MCP error' } }, 500);
+      }
+    }
+    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/userapi/')) {
       try {
         return await handleApiRequest(request, env, ctx);
       } catch (err) {
@@ -797,15 +1377,36 @@ export default {
         console.warn('[pay-personal] Rejected oversized inbound email:', rawBuffer.byteLength);
         return;
       }
-      await ingestRawMimeEmail({
+      const outcome = await ingestRawMimeEmail({
         db: env.DB,
         env,
         rawBuffer,
         envelopeFrom: message.from,
         envelopeTo: message.to,
         trustedAuthResults: message.headers?.get('authentication-results') || undefined,
-        waitUntil: (p) => ctx.waitUntil(p),
+        isExternalSmtp: true,
+        waitUntil: (p) => ctx?.waitUntil(p),
       });
+
+      if (outcome.status === 'rejected_spoof') {
+        message.setReject?.(outcome.message || 'SPF/DKIM/DMARC alignment failed');
+        return;
+      }
+
+      const settings = await getSettings(env.DB, env);
+      const backupTo = settings.email_backup_forward_to?.trim();
+      const envelopeToLower = (message.to || '').trim().toLowerCase();
+      if (
+        backupTo &&
+        backupTo.toLowerCase() !== envelopeToLower &&
+        typeof message.forward === 'function'
+      ) {
+        const fwdPromise = Promise.resolve(message.forward(backupTo)).catch((err) => {
+          console.warn('[pay-personal] Backup email forward failed:', err);
+        });
+        if (ctx?.waitUntil) ctx.waitUntil(fwdPromise);
+        else await fwdPromise;
+      }
     } catch (err) {
       console.error('[pay-personal] Error processing inbound email:', err);
     }

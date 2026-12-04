@@ -26,7 +26,7 @@ interface DashboardViewProps {
 export function StatusBadge({ status }: { status: string }) {
   switch (status) {
     case 'success':
-      return <span className="badge badge-success">Đã bắn đích</span>;
+      return <span className="badge badge-success">Đã báo đơn</span>;
     case 'processed':
     case 'confirmed':
       return <span className="badge badge-success">Đã ghi sổ</span>;
@@ -36,13 +36,13 @@ export function StatusBadge({ status }: { status: string }) {
     case 'dead':
       return <span className="badge badge-danger">Gửi lỗi</span>;
     case 'rejected_spoof':
-      return <span className="badge badge-danger">Chặn giả mạo</span>;
+      return <span className="badge badge-danger">Thư lạ bị chặn</span>;
     case 'partial':
       return <span className="badge badge-warning">Một phần</span>;
     case 'duplicate':
       return <span className="badge badge-info">Trùng lặp</span>;
     case 'forward_confirmation':
-      return <span className="badge badge-warning">Xác nhận Gmail</span>;
+      return <span className="badge badge-warning">Duyệt Gmail</span>;
     case 'no_endpoint':
       return (
         <span className="badge badge-neutral" title="Đã lưu vào sổ giao dịch, chưa gắn Web bán hàng đích">
@@ -51,6 +51,16 @@ export function StatusBadge({ status }: { status: string }) {
       );
     case 'skipped':
       return <span className="badge badge-neutral">Bỏ qua</span>;
+    case 'paid':
+      return <span className="badge badge-success">Đã thanh toán</span>;
+    case 'underpaid':
+      return <span className="badge badge-warning">Thiếu tiền</span>;
+    case 'overpaid':
+      return <span className="badge badge-info">Chuyển dư</span>;
+    case 'expired':
+      return <span className="badge badge-neutral">Hết hạn</span>;
+    case 'cancelled':
+      return <span className="badge badge-danger">Đã huỷ</span>;
     case 'dry_run':
       return <span className="badge badge-info">Xem trước</span>;
     default:
@@ -376,8 +386,8 @@ export function DashboardView({
                 </div>
                 <span style={{ fontSize: '12.5px', color: 'var(--ink-muted)', lineHeight: 1.5 }}>
                   {step3Done
-                    ? `Đang bật ${activeHooks > 0 ? `${activeHooks} Webhook đích` : 'báo tin Telegram tức thì'}.`
-                    : 'Nhận thông báo thu/chi ngay trên Telegram hoặc tự động duyệt đơn trên Website.'}
+                    ? `Đang bật ${activeHooks > 0 ? `${activeHooks} kênh nhận báo đơn` : 'báo tin Telegram tức thì'}.`
+                    : 'Nhận thông báo thu chi ngay trên Telegram hoặc tự xác nhận đơn trên Website.'}
                 </span>
               </div>
               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
@@ -386,7 +396,7 @@ export function DashboardView({
                   <span>Cài Telegram</span>
                 </button>
                 <button type="button" className="link-btn" onClick={() => onNavigate('webhooks')}>
-                  <span>Gắn Web đích</span>
+                  <span>Thêm nơi nhận báo đơn</span>
                   <ArrowRight size={13} aria-hidden="true" />
                 </button>
               </div>
@@ -444,31 +454,81 @@ export function DashboardView({
         </div>
 
         <div className="metric-cell">
-          <div className="metric-label">Bắn đơn tự động</div>
+          <div className="metric-label">Báo đơn tự động</div>
           <div className="metric-value tabular">
             {loading && !data ? (
               <div className="skeleton" style={{ height: 28, width: 84 }} />
             ) : activeHooks > 0 ? (
               `${data?.webhook_success_rate ?? 100}%`
             ) : (
-              '0 đích'
+              'Chưa bật'
             )}
           </div>
           <div className="metric-foot">
             {activeHooks > 0 ? (
               <span>
-                <strong className="mono">{activeHooks}</strong> đích bật ·{' '}
+                <strong className="mono">{activeHooks}</strong> kênh bật ·{' '}
                 <span className="mono">{data?.webhook_failed_count ?? 0}</span> lỗi
               </span>
             ) : (
               <button type="button" className="link-btn" onClick={() => onNavigate('webhooks')}>
-                <span>Thêm Web / Bot nhận đơn</span>
+                <span>Thêm nơi nhận báo đơn</span>
                 <ArrowRight size={13} aria-hidden="true" />
               </button>
             )}
           </div>
         </div>
       </section>
+
+      {/* Per-Account Balance & Cashflow Summary (SePay style) */}
+      {(data?.account_summaries?.length || 0) > 0 && (
+        <section style={{ marginBottom: 20 }} aria-label="Số dư theo tài khoản ngân hàng">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 700 }}>
+              Số dư &amp; Dòng tiền theo tài khoản ({data!.account_summaries.length})
+            </h2>
+            <button type="button" className="link-btn" onClick={() => onNavigate('settings')}>
+              <span>Quản lý tài khoản</span>
+              <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="account-summary-grid">
+            {data!.account_summaries.map((acc) => (
+              <div key={`${acc.bank_code}-${acc.account_number}`} className="account-summary-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <BankBadge code={acc.bank_code} name={acc.bank_name} />
+                  <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
+                    {acc.account_number}
+                  </span>
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>Số dư gần nhất</div>
+                  <div className="mono" style={{ fontSize: '18px', fontWeight: 800, marginTop: 2 }}>
+                    {acc.latest_balance !== null ? formatVND(acc.latest_balance) : 'Chưa có dữ liệu'}
+                  </div>
+                </div>
+                <div
+                  style={{
+                    marginTop: 10,
+                    paddingTop: 8,
+                    borderTop: '1px dashed var(--border-subtle)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: '12px',
+                  }}
+                >
+                  <span className="amount-credit mono">+{formatVND(acc.today_credit)}</span>
+                  {acc.today_debit > 0 ? (
+                    <span className="amount-debit mono">-{formatVND(acc.today_debit)}</span>
+                  ) : (
+                    <span style={{ color: 'var(--ink-muted)' }}>{acc.today_count} GD hôm nay</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* 7-Day Cashflow SVG Mini-Chart */}
       <section className="panel" style={{ marginBottom: 20 }}>
@@ -774,7 +834,7 @@ export function DashboardView({
                         </td>
                         <td>
                           <span className="badge badge-neutral">
-                            {tx.source === 'email' ? 'Email' : 'Điện thoại / API'}
+                            {tx.source === 'email' ? 'Email' : 'Điện thoại'}
                           </span>
                         </td>
                         <td>

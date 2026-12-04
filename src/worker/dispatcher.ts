@@ -382,6 +382,35 @@ export async function recomputeTransactionWebhookStatus(
   return nextStatus;
 }
 
+async function fetchWebhookWithSafeAppsScriptRedirect(
+  targetUrl: URL,
+  init: RequestInit,
+  allowLocal: boolean,
+): Promise<Response> {
+  const resp = await fetch(targetUrl.toString(), {
+    ...init,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (resp.status >= 300 && resp.status < 400 && targetUrl.hostname.toLowerCase() === 'script.google.com') {
+    const location = resp.headers.get('location');
+    if (location) {
+      const nextUrl = assertAllowedWebhookUrl(location, allowLocal);
+      const nextHost = nextUrl.hostname.toLowerCase();
+      if (nextHost === 'script.googleusercontent.com' || nextHost.endsWith('.googleusercontent.com')) {
+        return fetch(nextUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(8000),
+        });
+      }
+    }
+  }
+
+  return resp;
+}
+
 export async function executeDeliveryById(
   db: D1Database,
   deliveryId: number,
@@ -406,7 +435,7 @@ export async function executeDeliveryById(
   let headersSent: Record<string, string> = {};
 
   try {
-    assertAllowedWebhookUrl(delivery.url, allowLocal);
+    const targetUrl = assertAllowedWebhookUrl(delivery.url, allowLocal);
     if (rule) {
       headersSent = await buildSignedHeaders(rule, delivery.payload_json, {
         id: delivery.id,
@@ -416,13 +445,15 @@ export async function executeDeliveryById(
       headersSent = { 'Content-Type': 'application/json' };
     }
 
-    const resp = await fetch(delivery.url, {
-      method: rule?.http_method || 'POST',
-      headers: headersSent,
-      body: delivery.payload_json,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(8000),
-    });
+    const resp = await fetchWebhookWithSafeAppsScriptRedirect(
+      targetUrl,
+      {
+        method: rule?.http_method || 'POST',
+        headers: headersSent,
+        body: delivery.payload_json,
+      },
+      allowLocal,
+    );
 
     responseCode = resp.status;
     responseBody = (await resp.text().catch(() => '')).slice(0, 1000);
@@ -607,15 +638,17 @@ export async function sendTestWebhook(
 
   const started = Date.now();
   try {
-    assertAllowedWebhookUrl(rule.url, allowLocal);
+    const targetUrl = assertAllowedWebhookUrl(rule.url, allowLocal);
     const headers = await buildSignedHeaders(rule, payloadStr, { id: 0, attempt: 1 });
-    const resp = await fetch(rule.url, {
-      method: rule.http_method || 'POST',
-      headers,
-      body: payloadStr,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(8000),
-    });
+    const resp = await fetchWebhookWithSafeAppsScriptRedirect(
+      targetUrl,
+      {
+        method: rule.http_method || 'POST',
+        headers,
+        body: payloadStr,
+      },
+      allowLocal,
+    );
     const bodyText = (await resp.text().catch(() => '')).slice(0, 1500);
     const ok = resp.status >= 200 && resp.status < 300;
     return {

@@ -122,9 +122,9 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
       });
-      notify('Đã tải xuống bảng kê Excel/CSV');
+      notify('Đã tải xuống bảng kê Excel');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Xuất file CSV thất bại', 'error');
+      notify(err instanceof Error ? err.message : 'Không tải được bảng kê, vui lòng thử lại', 'error');
     } finally {
       setExporting(false);
     }
@@ -135,7 +135,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
     setBulkBusy(true);
     try {
       await Promise.allSettled(selectedIds.map((id) => api.retryTransactionWebhook(id)));
-      notify(`Đã gửi lại Webhook cho ${selectedIds.length} giao dịch`);
+      notify(`Đã gửi báo đơn lại cho ${selectedIds.length} giao dịch`);
       setSelectedIds([]);
       setConfirmBulkDelete(false);
       void load();
@@ -190,13 +190,13 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
         <div>
           <h1>Lịch sử giao dịch</h1>
           <p>
-            Tìm kiếm nhanh theo mã đơn, nội dung chuyển khoản hoặc ngân hàng và tải bảng kê đối soát ra Excel/CSV.
+            Tìm kiếm nhanh theo mã đơn, nội dung chuyển khoản hoặc ngân hàng và tải bảng kê đối soát ra Excel.
           </p>
         </div>
         <div className="header-actions">
           <button type="button" className="btn" onClick={() => void handleExport()} disabled={exporting}>
             <Download size={15} aria-hidden="true" />
-            <span>{exporting ? 'Đang xuất...' : 'Tải file CSV'}</span>
+            <span>{exporting ? 'Đang xuất...' : 'Tải bảng kê Excel'}</span>
           </button>
           <button type="button" className="btn btn-primary" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={15} className={loading ? 'spin-icon' : ''} aria-hidden="true" />
@@ -331,13 +331,13 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
                 }}
               >
                 <option value="">Mọi nguồn</option>
-                <option value="webhook">Điện thoại / Webhook</option>
+                <option value="webhook">Điện thoại</option>
                 <option value="email">Email ngân hàng</option>
               </select>
             </label>
 
             <label className="filter-item" style={{ minWidth: 146 }}>
-              <span>Trạng thái bắn đơn</span>
+              <span>Trạng thái báo đơn</span>
               <select
                 className="select"
                 value={whStatus}
@@ -347,10 +347,10 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
                 }}
               >
                 <option value="">Mọi trạng thái</option>
-                <option value="success">Đã bắn đích</option>
+                <option value="success">Đã báo đơn</option>
                 <option value="pending">Đang chờ gửi lại</option>
                 <option value="failed">Gửi lỗi</option>
-                <option value="no_endpoint">Đã lưu sổ (chưa gắn đích)</option>
+                <option value="no_endpoint">Đã lưu sổ (chưa nối web)</option>
               </select>
             </label>
 
@@ -440,7 +440,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
                 onClick={() => void handleBulkRetry()}
               >
                 <RotateCw size={13} aria-hidden="true" />
-                <span>Gửi lại Webhook</span>
+                <span>Gửi báo đơn lại</span>
               </button>
 
               {!confirmBulkDelete ? (
@@ -684,7 +684,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
                         </td>
                         <td>
                           <span className="badge badge-neutral">
-                            {tx.source === 'email' ? 'Email' : 'Điện thoại / API'}
+                            {tx.source === 'email' ? 'Email' : 'Điện thoại'}
                           </span>
                         </td>
                         <td>

@@ -14,6 +14,10 @@ import {
   Smartphone,
   Terminal,
   ArrowRight,
+  Wand2,
+  Globe,
+  CheckCircle2,
+  Save,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -104,6 +108,19 @@ export function InboundView({
   const [showApiKey, setShowApiKey] = useState(false);
   const [showHmac, setShowHmac] = useState(false);
 
+  // Email Routing Auto-Bind fixed domain state
+  const [emailDomain, setEmailDomain] = useState('');
+  const [emailLocalPart, setEmailLocalPart] = useState('pay');
+  const [emailCatchAll, setEmailCatchAll] = useState(false);
+  const [emailWorkerName, setEmailWorkerName] = useState('pay-personal');
+  const [cfApiToken, setCfApiToken] = useState('');
+  const [showCfToken, setShowCfToken] = useState(false);
+  const [backupForwardTo, setBackupForwardTo] = useState('');
+  const [manualInboundEmail, setManualInboundEmail] = useState('');
+  const [autoBindingEmail, setAutoBindingEmail] = useState(false);
+  const [savingEmailPref, setSavingEmailPref] = useState(false);
+  const [bindOutcomeMsg, setBindOutcomeMsg] = useState('');
+
   // Friendly Sandbox state: plain notification text first!
   const [simMode, setSimMode] = useState<'text' | 'email' | 'json'>('text');
   const [activeSample, setActiveSample] = useState<string>('iphoneBatch');
@@ -129,10 +146,18 @@ export function InboundView({
       ]);
       setSettings(settingsRes.data);
       setPendingConfirms(confirmRes.data);
+      setManualInboundEmail(settingsRes.data.inbound_email_address || '');
+      setBackupForwardTo(settingsRes.data.email_backup_forward_to || '');
+      if (!emailDomain && settingsRes.data.inbound_email_address?.includes('@')) {
+        const [lp, dom] = settingsRes.data.inbound_email_address.split('@');
+        if (dom) setEmailDomain(dom);
+        if (lp === '*') setEmailCatchAll(true);
+        else if (lp) setEmailLocalPart(lp);
+      }
     } catch {
       // non-fatal
     }
-  }, []);
+  }, [emailDomain]);
 
   const loadEvents = useCallback(async () => {
     setEventsLoading(true);
@@ -211,7 +236,7 @@ export function InboundView({
         notify('Đã tách thử nội dung thành công');
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Không thể phân tích (kiểm tra cú pháp JSON)', 'error');
+      notify(err instanceof Error ? err.message : 'Không đọc được nội dung vừa nhập, vui lòng kiểm tra lại', 'error');
     } finally {
       setSimRunning(false);
     }
@@ -311,16 +336,79 @@ export function InboundView({
       : [...DEFAULT_AUTHORIZED_EMAIL_SENDERS];
   const gmailFilterQuery = `from:(${activeAllowedSenders.join(' OR ')})`;
 
+  const normalizedDomainPreview = emailDomain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
+  const previewFixedAddress = normalizedDomainPreview
+    ? emailCatchAll
+      ? `*@${normalizedDomainPreview}`
+      : `${(emailLocalPart || 'pay').trim().toLowerCase().replace(/@.*$/, '')}@${normalizedDomainPreview}`
+    : '';
+  const cliSetupCommand = normalizedDomainPreview
+    ? emailCatchAll
+      ? `pnpm run email:setup -- --domain ${normalizedDomainPreview} --catch-all --worker ${emailWorkerName.trim() || 'pay-personal'}`
+      : `pnpm run email:setup -- --domain ${normalizedDomainPreview} --address ${previewFixedAddress} --worker ${emailWorkerName.trim() || 'pay-personal'}`
+    : 'pnpm run email:setup -- --domain notify.tenmien-cuaban.com --address pay@notify.tenmien-cuaban.com';
+
+  const handleAutoBindEmailDomain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailDomain.trim()) {
+      notify('Vui lòng nhập tên miền Cloudflare của bạn', 'error');
+      return;
+    }
+    setAutoBindingEmail(true);
+    setBindOutcomeMsg('');
+    try {
+      const res = await api.autoBindEmailDomain({
+        domain: emailDomain.trim(),
+        local_part: emailLocalPart.trim() || 'pay',
+        catch_all: emailCatchAll,
+        worker_name: emailWorkerName.trim() || 'pay-personal',
+        api_token: cfApiToken.trim() || undefined,
+        backup_forward_to: backupForwardTo.trim(),
+      });
+      setSettings(res.data.settings);
+      setManualInboundEmail(res.data.email_address);
+      setCfApiToken('');
+      setBindOutcomeMsg(
+        `Đã gắn thành công ${res.data.email_address} (Zone: ${res.data.zone_name}, DNS: ${res.data.dns_status}) → Worker "${res.data.worker_name}".`,
+      );
+      notify(`Đã tự động gắn ${res.data.email_address} vào Worker!`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Tự động gắn domain thất bại', 'error');
+    } finally {
+      setAutoBindingEmail(false);
+    }
+  };
+
+  const handleSaveManualEmailConfig = async () => {
+    setSavingEmailPref(true);
+    try {
+      const res = await api.updateSettings({
+        inbound_email_address: manualInboundEmail.trim().toLowerCase(),
+        email_backup_forward_to: backupForwardTo.trim().toLowerCase(),
+      });
+      setSettings(res.data);
+      notify('Đã lưu địa chỉ Email cố định & tuỳ chọn chuyển tiếp bản sao');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lưu cài đặt Email thất bại', 'error');
+    } finally {
+      setSavingEmailPref(false);
+    }
+  };
+
   return (
     <div>
       <header className="page-header">
         <div>
-          <h1>Nguồn nhận thông báo</h1>
+          <h1>Kết nối nhận tin báo tiền</h1>
           <p>
-            Kết nối thông báo từ Phím tắt iPhone, Gmail hoặc Android vào sổ thu chi tự động của bạn.
+            Kết nối thông báo chuyển khoản từ iPhone, Android hoặc Email ngân hàng vào sổ thu chi tự động của bạn.
           </p>
         </div>
-        <div className="segmented" role="tablist" aria-label="Các mục nguồn nhận">
+        <div className="segmented" role="tablist" aria-label="Các mục kết nối">
           <button
             type="button"
             role="tab"
@@ -337,7 +425,7 @@ export function InboundView({
             className={subTab === 'sandbox' ? 'is-active' : ''}
             onClick={() => setSubTab('sandbox')}
           >
-            Dán thử thông báo
+            Dán thử tin nhắn
           </button>
           <button
             type="button"
@@ -346,7 +434,7 @@ export function InboundView({
             className={subTab === 'events' ? 'is-active' : ''}
             onClick={() => setSubTab('events')}
           >
-            Nhật ký tin đến
+            Nhật ký tin nhận
           </button>
         </div>
       </header>
@@ -423,7 +511,7 @@ export function InboundView({
                 className={guideClient === 'iphone' ? 'is-active' : ''}
                 onClick={() => setGuideClient('iphone')}
               >
-                Phím tắt iPhone
+                iPhone (Phím tắt)
               </button>
               <button
                 type="button"
@@ -432,7 +520,7 @@ export function InboundView({
                 className={guideClient === 'gmail' ? 'is-active' : ''}
                 onClick={() => setGuideClient('gmail')}
               >
-                Tự động qua Gmail
+                Email ngân hàng &amp; Gmail
               </button>
               <button
                 type="button"
@@ -441,7 +529,7 @@ export function InboundView({
                 className={guideClient === 'macrodroid' ? 'is-active' : ''}
                 onClick={() => setGuideClient('macrodroid')}
               >
-                Android MacroDroid
+                Android (MacroDroid)
               </button>
               <button
                 type="button"
@@ -450,7 +538,7 @@ export function InboundView({
                 className={guideClient === 'json' ? 'is-active' : ''}
                 onClick={() => setGuideClient('json')}
               >
-                JSON / API / SePay
+                Phần mềm khác
               </button>
             </div>
           </div>
@@ -461,26 +549,28 @@ export function InboundView({
               <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="badge badge-brand mono">POST</span>
                     <strong style={{ fontSize: '14px', color: 'var(--ink-primary)' }}>
-                      Địa chỉ URL &amp; Mã khoá bảo mật của riêng bạn (bấm Chép để dán)
+                      Địa chỉ nhận tin &amp; Mã kết nối của riêng bạn (bấm Chép để dán)
                     </strong>
                   </div>
                 </div>
 
                 <div className="form-grid">
                   <div className="field">
-                    <span className="field-label">1. Đường dẫn URL nhận thông báo</span>
+                    <span className="field-label">1. Đường dẫn nhận thông báo</span>
                     <div className="copy-row">
-                      <input readOnly className="input mono" value={webhookEndpoint} aria-label="Webhook URL" />
-                      <CopyButton value={webhookEndpoint} label="URL nhận thông báo" text="Chép URL" />
+                      <input readOnly className="input mono" value={webhookEndpoint} aria-label="Đường dẫn nhận thông báo" />
+                      <CopyButton value={webhookEndpoint} label="đường dẫn nhận thông báo" text="Chép link" />
                     </div>
                   </div>
 
                   <div className="field">
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <span className="field-label">2. Khoá bảo mật Header: X-Api-Key</span>
-                      <CopyChip value="X-Api-Key" label="tên khóa X-Api-Key" />
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="field-label">2. Mã kết nối bảo mật</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '12px', color: 'var(--ink-muted)' }}>
+                        <span>Tên ô khóa:</span>
+                        <CopyChip value="X-Api-Key" label="tên ô khóa X-Api-Key" />
+                      </span>
                     </div>
                     <div className="copy-row">
                       <div className="input-with-action" style={{ flex: 1 }}>
@@ -596,54 +686,227 @@ export function InboundView({
               </div>
             )}
 
-            {/* Tab 2: Gmail Auto-Forwarding */}
+            {/* Tab 2: Cloudflare Email Routing Fixed Domain + Auto-Bind + Gmail Auto-Forwarding */}
             {guideClient === 'gmail' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {settings?.inbound_email_address && (
+                  <div className="notice notice-success" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: 9, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <CheckCircle2 size={18} aria-hidden="true" />
+                      <span style={{ fontSize: '13.5px' }}>
+                        <strong>Địa chỉ Email nhận tiền cố định đang cấu hình:</strong>
+                      </span>
+                      <CopyChip value={settings.inbound_email_address} label="địa chỉ email nhận tiền" />
+                    </div>
+                    {settings.email_backup_forward_to && (
+                      <span className="badge badge-neutral mono">
+                        Bản sao dự phòng → {settings.email_backup_forward_to}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 <div className="notice notice-info" style={{ marginBottom: 0 }}>
                   <div style={{ display: 'flex', gap: 9, alignItems: 'flex-start' }}>
                     <MailCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
                     <div style={{ fontSize: '13px', lineHeight: 1.55 }}>
-                      <strong>Ưu điểm khi dùng Email ngân hàng (Cake, ACB, Timo, VCB...):</strong> Hoạt động hoàn toàn tự động 24/7 trên mây kể cả khi điện thoại tắt máy hoặc hết pin. Mã xác nhận của Gmail sẽ tự động hiện ngay trên đầu trang này để bạn bấm duyệt.
+                      <strong>Nhận thư ngân hàng qua địa chỉ email riêng:</strong> Khi ngân hàng gửi email báo biến động, hệ thống tự kiểm tra thư thật từ ngân hàng (chặn thư giả mạo), chống ghi trùng, lưu số tiền vào sổ, phát loa báo tại quầy và có thể gửi kèm 1 bản sao về Gmail cá nhân của bạn.
                     </div>
                   </div>
                 </div>
 
-                <ol
-                  style={{
-                    margin: 0,
-                    paddingLeft: 20,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                    fontSize: '13.5px',
-                    color: 'var(--ink-secondary)',
-                    lineHeight: 1.6,
-                  }}
+                {/* Panel 1: 1-Click Automatic Binding to Cloudflare Domain */}
+                <form
+                  onSubmit={handleAutoBindEmailDomain}
+                  className="flat-well"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
                 >
-                  <li>
-                    Mở <strong>Cloudflare Dashboard</strong> → chọn tên miền của bạn → <strong>Email</strong> →{' '}
-                    <strong>Email Routing</strong> → tab <strong>Routing Rules</strong>.
-                  </li>
-                  <li>
-                    Bấm <strong>Create address</strong> → đặt một địa chỉ nhận riêng (ví dụ{' '}
-                    <code className="mono">pay@tenmien-cua-ban.com</code>) → chọn Action{' '}
-                    <strong>Send to a Worker</strong> → chọn <strong>pay-personal</strong>.
-                  </li>
-                  <li>
-                    Mở <strong>Gmail cá nhân</strong> trên máy tính → <em>Cài đặt → Chuyển tiếp và POP/IMAP</em> → bấm{' '}
-                    <strong>Thêm địa chỉ chuyển tiếp</strong> → nhập địa chỉ vừa tạo rồi quay lại trang này lấy mã xác nhận Google.{' '}
-                    <strong>Không bật chuyển tiếp toàn bộ hộp thư</strong> (giữ tắt mục chuyển tiếp chung để tránh lộ thư cá nhân).
-                  </li>
-                  <li>
-                    Vào <em>Cài đặt Gmail → Bộ lọc và địa chỉ bị chặn → Tạo bộ lọc mới</em>, dán chuỗi sau vào ô <strong>Từ (From)</strong> rồi chọn hành động <strong>Chuyển tiếp đến</strong> địa chỉ Cloudflare ở bước 2:{' '}
-                    <CopyChip
-                      value={gmailFilterQuery}
-                      displayValue={`from:(${activeAllowedSenders.slice(0, 3).join(' OR ')}${activeAllowedSenders.length > 3 ? ` ... +${activeAllowedSenders.length - 3}` : ''})`}
-                      label="bộ lọc Gmail theo danh sách ngân hàng"
-                      className="code-chip-neutral"
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Globe size={17} style={{ color: 'var(--brand-ink)' }} aria-hidden="true" />
+                      <strong style={{ fontSize: '14.5px', color: 'var(--ink-primary)' }}>
+                        Tự động tạo địa chỉ Email nhận thông báo trên tên miền riêng
+                      </strong>
+                    </div>
+                    <span className="badge badge-brand">Bật nhận thư tự động</span>
+                  </div>
+
+                  <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+                    Mẹo hay: Nếu tên miền chính (<code className="mono">tenmien.com</code>) đang dùng cho email công việc, hãy nhập một tên miền phụ riêng như <code className="mono">notify.tenmien.com</code> để không ảnh hưởng hộp thư hiện tại.
+                  </p>
+
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="field-label">Tên miền dùng nhận thư ngân hàng</span>
+                      <input
+                        className="input mono"
+                        placeholder="VD: notify.shopcuaban.vn hoặc shopcuaban.vn"
+                        value={emailDomain}
+                        onChange={(e) => setEmailDomain(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="field">
+                      <span className="field-label">Tên hộp thư (phần trước dấu @)</span>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <input
+                          className="input mono"
+                          placeholder="pay"
+                          disabled={emailCatchAll}
+                          value={emailCatchAll ? '*' : emailLocalPart}
+                          onChange={(e) => setEmailLocalPart(e.target.value)}
+                        />
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '12.5px', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={emailCatchAll}
+                            onChange={(e) => setEmailCatchAll(e.target.checked)}
+                          />
+                          <span>Nhận mọi tên (*@)</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="field">
+                    <span className="field-label">Gửi thêm bản sao dự phòng tới Gmail cá nhân (tuỳ chọn)</span>
+                    <input
+                      className="input mono"
+                      placeholder="VD: canhan@gmail.com (đã xác minh nhận thư trên Cloudflare)"
+                      value={backupForwardTo}
+                      onChange={(e) => setBackupForwardTo(e.target.value)}
                     />
-                  </li>
-                </ol>
+                  </label>
+
+                  <div className="field">
+                    <label htmlFor="cf-email-api-token" className="field-label">
+                      Mã kết nối Cloudflare (chỉ dùng 1 lần để tạo địa chỉ email, không lưu lại)
+                    </label>
+                    <div className="input-with-action">
+                      <input
+                        id="cf-email-api-token"
+                        type={showCfToken ? 'text' : 'password'}
+                        className="input mono"
+                        style={{ paddingRight: 36 }}
+                        placeholder="Dán mã kết nối Cloudflare của bạn..."
+                        value={cfApiToken}
+                        onChange={(e) => setCfApiToken(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="input-trailing-btn"
+                        onClick={() => setShowCfToken((v) => !v)}
+                        aria-label={showCfToken ? 'Ẩn mã kết nối' : 'Hiện mã kết nối'}
+                      >
+                        {showCfToken ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {previewFixedAddress && (
+                    <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                      Địa chỉ email sẽ kích hoạt: <strong className="mono">{previewFixedAddress}</strong>
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <button type="submit" className="btn btn-primary" disabled={autoBindingEmail}>
+                      <Wand2 size={14} aria-hidden="true" />
+                      <span>{autoBindingEmail ? 'Đang kích hoạt...' : 'Kích hoạt địa chỉ Email này'}</span>
+                    </button>
+                  </div>
+
+                  {bindOutcomeMsg && (
+                    <div className="notice notice-success" style={{ marginBottom: 0, fontSize: '13px' }}>
+                      {bindOutcomeMsg}
+                    </div>
+                  )}
+
+                  <details className="raw-details">
+                    <summary>
+                      <span>Tuỳ chọn nâng cao (dành cho người cài đặt kỹ thuật)</span>
+                    </summary>
+                    <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      <label className="field">
+                        <span className="field-label">Tên ứng dụng đích trên Cloudflare (khớp trường &ldquo;name&rdquo; trong wrangler.jsonc)</span>
+                        <input
+                          className="input mono"
+                          value={emailWorkerName}
+                          onChange={(e) => setEmailWorkerName(e.target.value)}
+                        />
+                      </label>
+
+                      <div className="field">
+                        <span className="field-label">
+                          Hoặc chạy lệnh cài nhanh qua dòng lệnh (nếu đã đăng nhập Wrangler trên máy)
+                        </span>
+                        <div className="copy-row">
+                          <input readOnly className="input mono" value={cliSetupCommand} aria-label="Lệnh cài đặt email tự động" />
+                          <CopyButton value={cliSetupCommand} label="lệnh cài đặt email" text="Chép lệnh" />
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+
+                  <div className="form-grid" style={{ alignItems: 'end' }}>
+                    <label className="field">
+                      <span className="field-label">Địa chỉ Email nhận tiền đã tạo sẵn</span>
+                      <input
+                        className="input mono"
+                        placeholder="VD: pay@tenmien-cuaban.com"
+                        value={manualInboundEmail}
+                        onChange={(e) => setManualInboundEmail(e.target.value)}
+                      />
+                    </label>
+                    <div>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={savingEmailPref}
+                        onClick={() => void handleSaveManualEmailConfig()}
+                      >
+                        <Save size={14} aria-hidden="true" />
+                        <span>{savingEmailPref ? 'Đang lưu...' : 'Lưu địa chỉ & email dự phòng'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {/* Panel 2: Step-by-step Architecture & 2 Usage Scenarios */}
+                <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <strong style={{ fontSize: '14px', color: 'var(--ink-primary)' }}>
+                    Hướng dẫn chi tiết 2 cách nhận tin ngân hàng vào địa chỉ email cố định
+                  </strong>
+                  <div style={{ fontSize: '13px', color: 'var(--ink-secondary)', lineHeight: 1.6 }}>
+                    <strong>Cách 1 — Đổi thẳng Email nhận thông báo trên App Ngân hàng (Khuyên dùng, nhanh nhất):</strong>
+                    <ol style={{ margin: '4px 0 8px', paddingLeft: 20 }}>
+                      <li>Tạo địa chỉ cố định ở khung trên (ví dụ <code className="mono">pay@notify.tenmien.com</code>).</li>
+                      <li>Nếu vẫn muốn giữ 1 bản sao thư trong Gmail cá nhân, điền Gmail cá nhân vào ô <em>Gửi thêm bản sao dự phòng</em> (nhớ bấm xác minh địa chỉ đó trên Cloudflare).</li>
+                      <li>Đổi email nhận biến động trên app Cake / ACB / Timo / VCB sang <code className="mono">pay@notify.tenmien.com</code> — ngân hàng gửi thư là sổ sẽ tự cập nhật sau 1–2 giây.</li>
+                    </ol>
+
+                    <strong>Cách 2 — Giữ nguyên Gmail cá nhân &amp; tự động chuyển tiếp thư ngân hàng:</strong>
+                    <ol style={{ margin: '4px 0 0', paddingLeft: 20 }}>
+                      <li>
+                        Mở <strong>Gmail</strong> → <em>Cài đặt → Chuyển tiếp và POP/IMAP</em> → bấm{' '}
+                        <strong>Thêm địa chỉ chuyển tiếp</strong> → nhập{' '}
+                        <code className="mono">{settings?.inbound_email_address || previewFixedAddress || 'pay@tenmien-cua-ban.com'}</code>. Mã xác nhận Google sẽ tự hiện ngay trên đầu trang này để bạn bấm duyệt.
+                      </li>
+                      <li>
+                        <strong>Không bật chuyển tiếp toàn bộ hộp thư</strong> (giữ tắt mục chuyển tiếp chung để tránh gửi nhầm thư cá nhân).
+                      </li>
+                      <li>
+                        Vào <em>Cài đặt Gmail → Bộ lọc và địa chỉ bị chặn → Tạo bộ lọc mới</em>, dán chuỗi sau vào ô <strong>Từ (From)</strong> rồi chọn <strong>Chuyển tiếp đến</strong> địa chỉ cố định ở bước 1:{' '}
+                        <CopyChip
+                          value={gmailFilterQuery}
+                          displayValue={`from:(${activeAllowedSenders.slice(0, 3).join(' OR ')}${activeAllowedSenders.length > 3 ? ` ... +${activeAllowedSenders.length - 3}` : ''})`}
+                          label="bộ lọc Gmail theo danh sách ngân hàng"
+                          className="code-chip-neutral"
+                        />
+                      </li>
+                    </ol>
+                  </div>
+                </div>
 
                 <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
@@ -674,7 +937,7 @@ export function InboundView({
                     ))}
                   </div>
                   <span style={{ fontSize: '12.5px', color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-                    Mọi email gửi từ địa chỉ ngoài danh sách trên hoặc sai xác thực SPF/DKIM/DMARC sẽ tự động bị bỏ qua/chặn. Nếu ngân hàng của bạn dùng địa chỉ khác, hãy bấm nút trên để thêm vào trong phần <strong>Cài đặt</strong> — bộ lọc Gmail mẫu sẽ tự cập nhật theo.
+                    Thư gửi từ địa chỉ ngoài danh sách trên hoặc thư có dấu hiệu giả mạo sẽ tự động bị chặn. Nếu ngân hàng của bạn dùng địa chỉ khác, hãy bấm nút trên để thêm vào mục <strong>Cài đặt</strong> — bộ lọc Gmail mẫu sẽ tự cập nhật theo.
                   </span>
                 </div>
 
@@ -682,7 +945,7 @@ export function InboundView({
 
                 <div className="field">
                   <span className="field-label">
-                    Tuỳ chọn nâng cao: Đường dẫn đẩy Email qua Google Apps Script (dùng cùng mã X-Api-Key)
+                    Tuỳ chọn nâng cao: Đường dẫn gửi Email qua Google Apps Script (dùng cùng mã kết nối điện thoại)
                   </span>
                   <div className="copy-row">
                     <input readOnly className="input mono" value={emailHttpEndpoint} aria-label="Email HTTP Endpoint" />
@@ -757,7 +1020,7 @@ export function InboundView({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <Terminal size={17} style={{ color: 'var(--brand-ink)', flexShrink: 0 }} aria-hidden="true" />
                     <strong style={{ fontSize: '14.5px', color: 'var(--ink-primary)' }}>
-                      Gửi gói tin JSON trực tiếp (<code className="mono">Content-Type: application/json</code>)
+                      Kết nối phần mềm kế toán, bán hàng hoặc tự động hoá riêng
                     </strong>
                   </div>
                 </div>
@@ -798,15 +1061,15 @@ export function InboundView({
                 <div className="form-grid">
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <span className="field-label">Mẫu JSON gửi lên</span>
-                      <CopyButton value={jsonBodyExample} label="JSON Body mẫu" text="Chép JSON" size="sm" variant="ghost" />
+                      <span className="field-label">Mẫu dữ liệu gửi lên</span>
+                      <CopyButton value={jsonBodyExample} label="mẫu dữ liệu gửi lên" text="Chép mẫu" size="sm" variant="ghost" />
                     </div>
                     <pre className="code-block">{jsonBodyExample}</pre>
                   </div>
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <span className="field-label">Kết quả JSON phản hồi (HTTP 200)</span>
-                      <CopyButton value={curlSmsExample} label="lệnh cURL JSON" text="Chép cURL" size="sm" variant="ghost" />
+                      <span className="field-label">Kết quả trả về khi nhận thành công</span>
+                      <CopyButton value={curlSmsExample} label="lệnh gửi thử nhanh" text="Chép lệnh thử" size="sm" variant="ghost" />
                     </div>
                     <pre className="code-block">{jsonResponseExample}</pre>
                   </div>
@@ -814,7 +1077,29 @@ export function InboundView({
 
                 <details className="raw-details">
                   <summary>
-                    <span>Xem khoá ký chữ ký HMAC-SHA256 (X-Webhook-Signature — dành cho server đối tác)</span>
+                    <span>Kết nối nâng cao theo chuẩn SePay &amp; Link ảnh QR động (cho phần mềm bán hàng)</span>
+                  </summary>
+                  <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className="field">
+                      <span className="field-label">Đường dẫn lấy danh sách giao dịch chuẩn SePay (dùng kèm mã X-Api-Key)</span>
+                      <div className="copy-row">
+                        <input readOnly className="input mono" value={`${origin}/api/sepay/transactions/list?limit=20`} />
+                        <CopyButton value={`${origin}/api/sepay/transactions/list?limit=20`} label="SePay Pull URL" text="Chép" size="sm" />
+                      </div>
+                    </div>
+                    <div className="field">
+                      <span className="field-label">Đường dẫn tạo ảnh VietQR tự động (nhúng thẳng vào Email / Hoá đơn)</span>
+                      <div className="copy-row">
+                        <input readOnly className="input mono" value={`${origin}/api/qr/img?bank=TPB&acc=1234567890&amount=150000&des=DH1024`} />
+                        <CopyButton value={`${origin}/api/qr/img?bank=TPB&acc=1234567890&amount=150000&des=DH1024`} label="Link ảnh QR động" text="Chép" size="sm" />
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <details className="raw-details">
+                  <summary>
+                    <span>Xem mã chữ ký bảo mật (X-Webhook-Signature — dành cho phần mềm đối tác)</span>
                   </summary>
                   <div className="raw-details-body">
                     <div className="copy-row" style={{ marginTop: 4 }}>
@@ -824,18 +1109,18 @@ export function InboundView({
                           className="input mono"
                           style={{ paddingRight: 34 }}
                           value={maskedHmac}
-                          aria-label="HMAC Secret"
+                          aria-label="Mã chữ ký bảo mật"
                         />
                         <button
                           type="button"
                           className="input-trailing-btn"
                           onClick={() => setShowHmac((v) => !v)}
-                          aria-label={showHmac ? 'Ẩn HMAC Secret' : 'Hiện HMAC Secret'}
+                          aria-label={showHmac ? 'Ẩn mã chữ ký bảo mật' : 'Hiện mã chữ ký bảo mật'}
                         >
                           {showHmac ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
                         </button>
                       </div>
-                      <CopyButton value={hmacSecret} label="HMAC Secret" text="Chép Secret" />
+                      <CopyButton value={hmacSecret} label="mã chữ ký bảo mật" text="Chép mã" />
                     </div>
                   </div>
                 </details>
@@ -906,7 +1191,7 @@ export function InboundView({
                   setSimResult(null);
                 }}
               >
-                Email / File .eml
+                Thư Email ngân hàng
               </button>
               <button
                 type="button"
@@ -917,7 +1202,7 @@ export function InboundView({
                   setSimResult(null);
                 }}
               >
-                JSON nâng cao
+                Dữ liệu nâng cao
               </button>
             </div>
           </div>
@@ -1036,7 +1321,7 @@ export function InboundView({
 
             {simMode === 'json' && (
               <label className="field">
-                <span className="field-label">Gói tin JSON (chuẩn SePay, Nested JSON hoặc Custom JSON)</span>
+                <span className="field-label">Mẫu dữ liệu gửi từ ứng dụng điện thoại (theo chuẩn SePay hoặc mẫu riêng)</span>
                 <textarea
                   className="textarea mono"
                   rows={8}
@@ -1159,7 +1444,7 @@ export function InboundView({
                   <summary>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <FileCode2 size={14} aria-hidden="true" />
-                      <span>Xem dữ liệu JSON chi tiết từ máy chủ</span>
+                      <span>Xem dữ liệu gốc chi tiết</span>
                     </span>
                   </summary>
                   <div className="raw-details-body">
@@ -1184,12 +1469,12 @@ export function InboundView({
               <select
                 className="select"
                 style={{ width: 146, height: 34, fontSize: '12.5px', padding: '4px 8px' }}
-                aria-label="Lọc kênh nhận"
+                aria-label="Lọc nguồn tin"
                 value={eventChannelFilter}
                 onChange={(e) => setEventChannelFilter(e.target.value)}
               >
                 <option value="">Mọi nguồn</option>
-                <option value="webhook">Điện thoại / Webhook</option>
+                <option value="webhook">Điện thoại</option>
                 <option value="email">Email ngân hàng</option>
               </select>
 
@@ -1203,8 +1488,8 @@ export function InboundView({
                 <option value="">Mọi trạng thái</option>
                 <option value="processed">Đã ghi sổ</option>
                 <option value="duplicate">Trùng lặp</option>
-                <option value="forward_confirmation">Xác nhận Gmail</option>
-                <option value="rejected_spoof">Chặn giả mạo</option>
+                <option value="forward_confirmation">Duyệt Gmail</option>
+                <option value="rejected_spoof">Thư lạ bị chặn</option>
                 <option value="skipped">Bỏ qua (tin rỗng / quảng cáo)</option>
               </select>
 

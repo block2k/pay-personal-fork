@@ -1,0 +1,1443 @@
+import { findBank, VIETQR_BANKS } from '../shared/banks';
+import type { AppSettings, BankAccountRecord, PaymentLinkRecord, TransactionRecord, WebhookRule } from '../shared/types';
+import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../shared/vietqr';
+import { amountToVietnameseWords } from '../shared/vn-speech';
+import { classifyWithWorkersAi } from './ai-classifier';
+import { timingSafeEqualStr } from './crypto';
+import {
+  cancelPaymentLink,
+  checkLoginRateLimit,
+  createPaymentLink,
+  createWebhook,
+  ensureSchema,
+  getDashboardSummary,
+  getSettings,
+  getTransactionDetail,
+  getWebhookById,
+  listBankAccounts,
+  listDeliveries,
+  listPaymentLinks,
+  listTransactions,
+  listWebhooks,
+  mapPaymentLinkRow,
+  mapTransactionRow,
+  recordLoginFailure,
+  updateSettings,
+  updateWebhook,
+} from './db';
+import {
+  assertAllowedWebhookUrl,
+  dispatchWebhooksForTransaction,
+  executeDeliveryById,
+  normalizeWebhookMethod,
+  sendTestWebhook,
+} from './dispatcher';
+import type { Env } from './env';
+import { parseBankNotification } from './parser';
+import { ingestWebhookJson } from './pipeline';
+
+const SUPPORTED_MCP_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
+const MAX_BATCH_SIZE = 20;
+const MAX_MCP_BYTES = 256 * 1024;
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface McpToolDef {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: {
+    readOnlyHint: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+  };
+}
+
+export interface PublicMcpSettingsView {
+  shop_name: string;
+  shop_phone: string;
+  shop_address: string;
+  receipt_footer: string;
+  qr_subtitle: string;
+  qr_preset_tags: string[];
+  order_prefixes: string[];
+  strict_email_whitelist: boolean;
+  allowed_email_senders: string[];
+  telegram_enabled: boolean;
+  ai_fallback_enabled: boolean;
+  ai_model: string;
+  staff_viewer_enabled: boolean;
+  mcp_enabled: boolean;
+  mcp_allow_write: boolean;
+  inbound_email_address: string;
+  email_backup_forward_to: string;
+}
+
+function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
+  return {
+    shop_name: s.shop_name,
+    shop_phone: s.shop_phone,
+    shop_address: s.shop_address,
+    receipt_footer: s.receipt_footer,
+    qr_subtitle: s.qr_subtitle,
+    qr_preset_tags: s.qr_preset_tags,
+    order_prefixes: s.order_prefixes,
+    strict_email_whitelist: s.strict_email_whitelist,
+    allowed_email_senders: s.allowed_email_senders,
+    telegram_enabled: s.telegram_enabled,
+    ai_fallback_enabled: s.ai_fallback_enabled,
+    ai_model: s.ai_model,
+    staff_viewer_enabled: s.staff_viewer_enabled,
+    mcp_enabled: s.mcp_enabled,
+    mcp_allow_write: s.mcp_allow_write,
+    inbound_email_address: s.inbound_email_address,
+    email_backup_forward_to: s.email_backup_forward_to,
+  };
+}
+
+function redactWebhookRule(rule: WebhookRule): WebhookRule {
+  return {
+    ...rule,
+    secret_key: rule.secret_key ? '***' : null,
+    api_key: rule.api_key ? '***' : null,
+    extra_headers: rule.extra_headers ? '***' : null,
+  };
+}
+
+function mcpCorsHeaders(extra?: Record<string, string>): Record<string, string> {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Content-Type, Accept, Authorization, X-Api-Key, X-MCP-Key, Mcp-Session-Id, MCP-Protocol-Version',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extra,
+  };
+}
+
+function mcpJson(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...mcpCorsHeaders(extraHeaders),
+    },
+  });
+}
+
+function rpcOk(id: string | number | null, result: unknown) {
+  return { jsonrpc: '2.0', id, result };
+}
+
+function rpcErr(id: string | number | null, code: number, message: string, data?: unknown) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: data !== undefined ? { code, message, data } : { code, message },
+  };
+}
+
+function toolOk(payload: unknown) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload,
+  };
+}
+
+function toolErr(message: string) {
+  const payload = { ok: false, error: message };
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload,
+    isError: true,
+  };
+}
+
+export const MCP_TOOLS: McpToolDef[] = [
+  {
+    name: 'get_dashboard_summary',
+    title: 'Xem tổng quan doanh thu & số dư',
+    description:
+      'Lấy tổng thu/chi hôm nay, số lượng giao dịch, tỷ lệ bắn webhook, số dư từng tài khoản ngân hàng và 10 giao dịch mới nhất.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'list_transactions',
+    title: 'Tra cứu lịch sử giao dịch',
+    description:
+      'Tìm kiếm và lọc danh sách biến động số dư (tiền vào / tiền ra) theo từ khoá, mã đơn, ngân hàng, ngày.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        page: { type: 'number', description: 'Trang (mặc định 1)' },
+        limit: { type: 'number', description: 'Số dòng mỗi trang (1-100, mặc định 20)' },
+        search: { type: 'string', description: 'Từ khoá nội dung, mã đơn, mã tham chiếu hoặc STK' },
+        bank_code: { type: 'string', description: 'Mã ngân hàng (VD: TPB, VCB, ACB, MOMO)' },
+        type: { type: 'string', enum: ['credit', 'debit'], description: 'credit = tiền vào, debit = tiền ra' },
+        date_from: { type: 'string', description: 'Từ ngày ISO (VD: 2026-12-01)' },
+        date_to: { type: 'string', description: 'Đến ngày ISO' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'get_transaction_detail',
+    title: 'Xem chi tiết giao dịch',
+    description: 'Lấy chi tiết đầy đủ một giao dịch theo ID kèm lịch sử gửi webhook đi các hệ thống khác.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'number', description: 'ID giao dịch trong sổ' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'check_order_payment',
+    title: 'Kiểm tra đơn hàng đã thanh toán chưa',
+    description:
+      'Đối soát trạng thái thanh toán của một mã đơn hàng (paid / underpaid / overpaid / unpaid) dựa trên cả Link thanh toán lẫn lịch sử giao dịch tiền vào.',
+    inputSchema: {
+      type: 'object',
+      required: ['order_code'],
+      properties: {
+        order_code: { type: 'string', description: 'Mã đơn hàng hoặc slug link thanh toán (VD: DH1024, PAY88)' },
+        expected_amount: { type: 'number', description: 'Số tiền kỳ vọng (nếu không có Link thanh toán sẵn)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'list_bank_accounts',
+    title: 'Danh sách tài khoản ngân hàng nhận tiền',
+    description: 'Liệt kê các tài khoản ngân hàng đã cấu hình (đánh dấu tài khoản mặc định) và tuỳ chọn danh sách ngân hàng VietQR hỗ trợ.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_supported_banks: { type: 'boolean', description: 'Kèm danh sách mã ngân hàng VietQR hỗ trợ' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'generate_vietqr',
+    title: 'Sinh mã VietQR thu tiền nhanh',
+    description:
+      'Tạo chuỗi EMV VietQR và đường dẫn ảnh QR SVG/PNG. Nếu bỏ trống bank_code hoặc account_number, hệ thống tự lấy tài khoản mặc định.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        amount: { type: 'number', description: 'Số tiền VND (bỏ trống hoặc 0 để khách tự nhập)' },
+        content: { type: 'string', description: 'Nội dung chuyển khoản / mã đơn (VD: DH1024)' },
+        bank_code: { type: 'string', description: 'Mã ngân hàng (VD: TPB, VCB). Bỏ trống = dùng TK mặc định' },
+        account_number: { type: 'string', description: 'Số tài khoản nhận. Bỏ trống = dùng TK mặc định' },
+        account_holder: { type: 'string', description: 'Tên chủ tài khoản không dấu' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'list_payment_links',
+    title: 'Danh sách Link thanh toán',
+    description: 'Liệt kê các Link thanh toán đã tạo kèm trạng thái pending / underpaid / paid / overpaid / expired / cancelled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['pending', 'underpaid', 'paid', 'overpaid', 'expired', 'cancelled'],
+          description: 'Lọc theo trạng thái',
+        },
+        limit: { type: 'number', description: 'Số lượng tối đa (1-200, mặc định 30)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'list_webhooks_and_deliveries',
+    title: 'Xem cấu hình Webhook & nhật ký bắn đơn',
+    description: 'Lấy danh sách Webhook đang cấu hình (đã che khoá bí mật) và tuỳ chọn nhật ký gửi gần nhất.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_deliveries: { type: 'boolean', description: 'Bao gồm nhật ký deliveries gần nhất' },
+        delivery_status: { type: 'string', enum: ['pending', 'success', 'failed', 'dead'] },
+        limit: { type: 'number', description: 'Số bản ghi deliveries tối đa (mặc định 20)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'parse_bank_message',
+    title: 'Phân tích thử tin nhắn / thông báo ngân hàng',
+    description: 'Chạy thử bộ lọc Regex (+ Workers AI tuỳ chọn) lên một đoạn văn bản thông báo biến động để kiểm tra nhận diện số tiền, ngân hàng, mã đơn.',
+    inputSchema: {
+      type: 'object',
+      required: ['text'],
+      properties: {
+        text: { type: 'string', description: 'Nội dung tin nhắn thông báo từ ngân hàng / ví' },
+        sender: { type: 'string', description: 'Tên app hoặc địa chỉ người gửi (VD: MoMo, TPBank)' },
+        subject: { type: 'string', description: 'Tiêu đề thông báo (tuỳ chọn)' },
+        use_ai: { type: 'boolean', description: 'Dùng thêm Cloudflare Workers AI nếu khả dụng' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'get_shop_settings',
+    title: 'Xem cấu hình cửa hàng & cổng thanh toán (đã che khoá bí mật)',
+    description: 'Đọc tên shop, địa chỉ, SĐT, lời chào hoá đơn, mẫu QR quầy, tiền tố mã đơn và trạng thái bật/tắt Telegram/Workers AI/MCP.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'create_payment_link',
+    title: 'Tạo Link thanh toán cho khách',
+    description:
+      'Tạo một Link thanh toán đối soát tự động (kiểu SePay). Tự động dùng tài khoản ngân hàng mặc định nếu không truyền bank_code / account_number.',
+    inputSchema: {
+      type: 'object',
+      required: ['title', 'expected_amount'],
+      properties: {
+        title: { type: 'string', description: 'Tên đơn hàng / mô tả hiển thị cho khách' },
+        expected_amount: { type: 'number', description: 'Số tiền cần thu (VND, 0 nếu khách tự nhập)' },
+        order_code: { type: 'string', description: 'Mã đơn đối soát (tự sinh nếu bỏ trống)' },
+        customer_name: { type: 'string', description: 'Tên khách hàng (tuỳ chọn)' },
+        expires_in_minutes: { type: 'number', description: 'Thời hạn hiệu lực (phút, VD: 60)' },
+        bank_code: { type: 'string', description: 'Mã ngân hàng (bỏ trống = dùng TK mặc định)' },
+        account_number: { type: 'string', description: 'Số tài khoản (bỏ trống = dùng TK mặc định)' },
+        account_holder: { type: 'string', description: 'Chủ tài khoản (bỏ trống = dùng TK mặc định)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: 'cancel_payment_link',
+    title: 'Huỷ Link thanh toán',
+    description: 'Huỷ một Link thanh toán đang chờ theo ID hoặc order_code.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: 'ID của Payment Link' },
+        order_code: { type: 'string', description: 'Mã đơn hàng nếu không biết ID' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'upsert_bank_account',
+    title: 'Thêm hoặc cập nhật tài khoản ngân hàng nhận tiền',
+    description: 'Lưu mới hoặc cập nhật tài khoản ngân hàng (khớp theo bank_code + account_number) và đặt làm mặc định nếu muốn.',
+    inputSchema: {
+      type: 'object',
+      required: ['bank_code', 'account_number', 'account_holder'],
+      properties: {
+        bank_code: { type: 'string', description: 'Mã ngân hàng (VD: TPB, VCB, ACB, MB)' },
+        account_number: { type: 'string', description: 'Số tài khoản ngân hàng' },
+        account_holder: { type: 'string', description: 'Tên chủ tài khoản viết hoa không dấu' },
+        default_prefix: { type: 'string', description: 'Tiền tố mã đơn mặc định (mặc định DH)' },
+        is_default: { type: 'boolean', description: 'Đặt làm tài khoản mặc định cho toàn hệ thống' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'set_default_bank_account',
+    title: 'Đổi tài khoản ngân hàng mặc định',
+    description: 'Chọn một tài khoản ngân hàng đã lưu theo ID làm tài khoản mặc định.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'number', description: 'ID tài khoản ngân hàng' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'delete_bank_account',
+    title: 'Xoá tài khoản ngân hàng',
+    description: 'Xoá một tài khoản ngân hàng khỏi danh sách đã lưu theo ID.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'number', description: 'ID tài khoản cần xoá' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+  {
+    name: 'update_shop_settings',
+    title: 'Cập nhật cài đặt cửa hàng, hoá đơn & mẫu QR',
+    description:
+      'Cập nhật thông tin cửa hàng (tên shop, SĐT, địa chỉ, chân bill), lời nhắc QR quầy, mẫu nội dung QR nhanh, tiền tố mã đơn và cờ bật/tắt AI hoặc Telegram.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        shop_name: { type: 'string' },
+        shop_phone: { type: 'string' },
+        shop_address: { type: 'string' },
+        receipt_footer: { type: 'string' },
+        qr_subtitle: { type: 'string' },
+        qr_preset_tags: { type: 'array', items: { type: 'string' } },
+        order_prefixes: { type: 'array', items: { type: 'string' } },
+        ai_fallback_enabled: { type: 'boolean' },
+        telegram_enabled: { type: 'boolean' },
+        inbound_email_address: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'manage_webhook',
+    title: 'Quản lý & kiểm tra Webhook outbound',
+    description:
+      'Tạo, sửa, xoá, gửi thử Webhook hoặc bắn lại Webhook cho một giao dịch bị lỗi (có kiểm tra chống SSRF).',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['create', 'update', 'delete', 'test', 'retry_transaction'],
+          description: 'Hành động thực hiện',
+        },
+        id: { type: 'number', description: 'ID Webhook (cho update/delete/test)' },
+        transaction_id: { type: 'number', description: 'ID giao dịch (cho retry_transaction)' },
+        name: { type: 'string' },
+        url: { type: 'string' },
+        http_method: { type: 'string' },
+        payload_format: { type: 'string', enum: ['sepay', 'standard', 'custom'] },
+        filter_type: { type: 'string', enum: ['credit', 'debit', 'both'] },
+        is_active: { type: 'boolean' },
+        require_sepay_ack: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+  {
+    name: 'record_manual_transaction',
+    title: 'Ghi nhận giao dịch thủ công / mô phỏng tiền về',
+    description:
+      'Ghi nhận một giao dịch vào sổ, tự động đối soát Payment Link, phát âm thanh Ting Ting realtime qua WebSocket và gửi Telegram/Webhook.',
+    inputSchema: {
+      type: 'object',
+      required: ['amount'],
+      properties: {
+        amount: { type: 'number', description: 'Số tiền VND (> 0)' },
+        transaction_type: { type: 'string', enum: ['credit', 'debit'], description: 'Mặc định credit (tiền vào)' },
+        bank_code: { type: 'string', description: 'Mã ngân hàng (bỏ trống = dùng TK mặc định)' },
+        account_number: { type: 'string', description: 'Số tài khoản (bỏ trống = dùng TK mặc định)' },
+        sender_name: { type: 'string', description: 'Tên người chuyển' },
+        order_code: { type: 'string', description: 'Mã đơn hàng liên kết' },
+        description: { type: 'string', description: 'Nội dung chuyển khoản' },
+        reference_code: { type: 'string', description: 'Mã tham chiếu ngân hàng (tự sinh nếu bỏ trống)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+];
+
+const MCP_RESOURCES = [
+  {
+    uri: 'pay://dashboard/summary',
+    name: 'Tổng quan dòng tiền',
+    description: 'Doanh thu hôm nay, số dư tài khoản và giao dịch gần nhất.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'pay://accounts/list',
+    name: 'Danh sách tài khoản ngân hàng',
+    description: 'Các tài khoản nhận tiền đã cấu hình trong hệ thống.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'pay://transactions/recent',
+    name: '25 giao dịch gần nhất',
+    description: 'Lịch sử tiền vào / tiền ra mới nhất.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'pay://payment-links/active',
+    name: 'Link thanh toán đang mở',
+    description: 'Các link thanh toán đang chờ hoặc thanh toán thiếu.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'pay://settings/public',
+    name: 'Cấu hình cửa hàng công khai',
+    description: 'Cấu hình vận hành của cửa hàng và cổng thanh toán (đã che mọi khoá bí mật).',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'pay://banks/supported',
+    name: 'Danh mục ngân hàng VietQR',
+    description: 'Danh sách mã ngân hàng và mã BIN Napas được hỗ trợ.',
+    mimeType: 'application/json',
+  },
+];
+
+const MCP_PROMPTS = [
+  {
+    name: 'doi-soat-doanh-thu-hom-nay',
+    title: 'Đối soát doanh thu hôm nay',
+    description: 'Tổng hợp dòng tiền vào/ra, đơn hàng đang chờ và cảnh báo webhook lỗi trong ngày.',
+    arguments: [],
+  },
+  {
+    name: 'tao-link-thu-tien-khach',
+    title: 'Tạo Link thu tiền nhanh cho khách',
+    description: 'Quy trình tạo Payment Link kèm QR VietQR bằng tài khoản mặc định của cửa hàng.',
+    arguments: [
+      { name: 'amount', description: 'Số tiền cần thu (VND)', required: true },
+      { name: 'title', description: 'Tên sản phẩm / đơn hàng', required: true },
+      { name: 'customer_name', description: 'Tên khách hàng (tuỳ chọn)', required: false },
+    ],
+  },
+  {
+    name: 'kiem-tra-don-hang',
+    title: 'Kiểm tra trạng thái thanh toán đơn hàng',
+    description: 'Kiểm tra khách đã chuyển đủ tiền cho một mã đơn hay chưa.',
+    arguments: [
+      { name: 'order_code', description: 'Mã đơn hàng cần kiểm tra', required: true },
+    ],
+  },
+];
+
+function getDefaultBankAccount(accounts: BankAccountRecord[]): BankAccountRecord | null {
+  return accounts.find((a) => a.is_default) || accounts[0] || null;
+}
+
+async function resolveOrderPaymentCheck(db: D1Database, rawCode: string, explicitExpected?: number) {
+  const orderCode = rawCode.trim();
+  if (!orderCode) throw new Error('Thiếu mã đơn hàng order_code');
+
+  const linkRow = await db
+    .prepare('SELECT * FROM payment_links WHERE UPPER(order_code) = UPPER(?) OR LOWER(slug) = LOWER(?) LIMIT 1')
+    .bind(orderCode, orderCode)
+    .first<Record<string, unknown>>();
+  const paymentLink = linkRow ? mapPaymentLinkRow(linkRow) : null;
+  const searchCode = paymentLink?.order_code || orderCode;
+
+  const { results: txRows } = await db
+    .prepare(
+      `SELECT * FROM transactions
+       WHERE transaction_type = 'credit'
+         AND (UPPER(COALESCE(order_id, '')) = UPPER(?) OR UPPER(COALESCE(description, '')) LIKE UPPER(?))
+       ORDER BY id DESC LIMIT 25`,
+    )
+    .bind(searchCode, `%${searchCode}%`)
+    .all<Record<string, unknown>>();
+
+  const escaped = searchCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const codeRe = new RegExp(`(?:^|[^A-Za-z0-9])${escaped}(?:$|[^A-Za-z0-9])`, 'i');
+  const matchedTransactions: TransactionRecord[] = txRows
+    .map(mapTransactionRow)
+    .filter((tx) => (tx.order_id || '').toUpperCase() === searchCode.toUpperCase() || codeRe.test(tx.description || ''));
+
+  const totalFromTxs = matchedTransactions.reduce((sum, tx) => sum + tx.amount, 0);
+  const totalReceived = paymentLink ? Math.max(paymentLink.paid_amount, totalFromTxs) : totalFromTxs;
+  const expectedAmount =
+    paymentLink && paymentLink.expected_amount > 0
+      ? paymentLink.expected_amount
+      : typeof explicitExpected === 'number' && Number.isFinite(explicitExpected) && explicitExpected > 0
+        ? Math.round(explicitExpected)
+        : 0;
+
+  let status: 'paid' | 'underpaid' | 'overpaid' | 'unpaid' = 'unpaid';
+  if (totalReceived > 0) {
+    if (expectedAmount > 0) {
+      if (totalReceived < expectedAmount) status = 'underpaid';
+      else if (totalReceived > expectedAmount) status = 'overpaid';
+      else status = 'paid';
+    } else {
+      status = 'paid';
+    }
+  } else if (paymentLink && (paymentLink.status === 'paid' || paymentLink.status === 'overpaid')) {
+    status = paymentLink.status;
+  }
+
+  return {
+    order_code: searchCode,
+    paid: status === 'paid' || status === 'overpaid',
+    status,
+    expected_amount: expectedAmount,
+    total_received: totalReceived,
+    remaining_amount: expectedAmount > 0 ? Math.max(0, expectedAmount - totalReceived) : 0,
+    payment_link: paymentLink,
+    matched_transactions: matchedTransactions,
+  };
+}
+
+async function executeMcpTool(
+  name: string,
+  args: Record<string, unknown>,
+  env: Env,
+  origin: string,
+  settings: AppSettings,
+  waitUntil?: (p: Promise<unknown>) => void,
+) {
+  const def = MCP_TOOLS.find((t) => t.name === name);
+  if (!def) {
+    return { unknownTool: true as const };
+  }
+
+  if (!def.annotations.readOnlyHint && !settings.mcp_allow_write) {
+    return {
+      result: toolErr(
+        `Công cụ "${name}" bị chặn vì MCP đang bật chế độ Chỉ đọc (mcp_allow_write = false). Hãy bật quyền Ghi trong trang MCP cho AI điều khiển nếu muốn cho phép thao tác này.`,
+      ),
+    };
+  }
+
+  const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+
+  try {
+    switch (name) {
+      case 'get_dashboard_summary': {
+        const summary = await getDashboardSummary(env.DB);
+        return { result: toolOk(summary) };
+      }
+
+      case 'list_transactions': {
+        const data = await listTransactions(env.DB, {
+          page: typeof args.page === 'number' ? args.page : 1,
+          limit: typeof args.limit === 'number' ? Math.min(100, Math.max(1, args.limit)) : 20,
+          search: typeof args.search === 'string' ? args.search : undefined,
+          bank_code: typeof args.bank_code === 'string' ? args.bank_code : undefined,
+          type: typeof args.type === 'string' ? args.type : undefined,
+          source: typeof args.source === 'string' ? args.source : undefined,
+          webhook_status: typeof args.webhook_status === 'string' ? args.webhook_status : undefined,
+          date_from: typeof args.date_from === 'string' ? args.date_from : undefined,
+          date_to: typeof args.date_to === 'string' ? args.date_to : undefined,
+        });
+        return { result: toolOk(data) };
+      }
+
+      case 'get_transaction_detail': {
+        const id = Number(args.id);
+        if (!Number.isInteger(id) || id <= 0) return { result: toolErr('Thiếu ID giao dịch hợp lệ') };
+        const detail = await getTransactionDetail(env.DB, id);
+        if (!detail) return { result: toolErr(`Không tìm thấy giao dịch #${id}`) };
+        return { result: toolOk(detail) };
+      }
+
+      case 'check_order_payment': {
+        const code = typeof args.order_code === 'string' ? args.order_code : '';
+        const expected = typeof args.expected_amount === 'number' ? args.expected_amount : undefined;
+        const report = await resolveOrderPaymentCheck(env.DB, code, expected);
+        return { result: toolOk(report) };
+      }
+
+      case 'list_bank_accounts': {
+        const accounts = await listBankAccounts(env.DB);
+        const includeBanks = Boolean(args.include_supported_banks);
+        return {
+          result: toolOk({
+            accounts,
+            default_account: getDefaultBankAccount(accounts),
+            ...(includeBanks
+              ? {
+                  supported_banks: VIETQR_BANKS.map((b) => ({
+                    code: b.code,
+                    shortName: b.shortName,
+                    bin: b.bin,
+                    name: b.name,
+                  })),
+                }
+              : {}),
+          }),
+        };
+      }
+
+      case 'generate_vietqr': {
+        const accounts = await listBankAccounts(env.DB);
+        const defAcc = getDefaultBankAccount(accounts);
+        const rawBankCode = typeof args.bank_code === 'string' && args.bank_code.trim() ? args.bank_code.trim() : defAcc?.bank_code;
+        const accNumber =
+          typeof args.account_number === 'string' && args.account_number.trim()
+            ? args.account_number.trim()
+            : defAcc?.account_number;
+        const accHolder =
+          typeof args.account_holder === 'string' && args.account_holder.trim()
+            ? args.account_holder.trim().toUpperCase()
+            : defAcc?.account_holder || '';
+
+        const bank = findBank(rawBankCode);
+        if (!bank || !accNumber) {
+          return {
+            result: toolErr(
+              'Chưa có tài khoản ngân hàng mặc định và không truyền bank_code / account_number. Hãy gọi upsert_bank_account hoặc truyền đủ thông tin.',
+            ),
+          };
+        }
+
+        const amountNum = typeof args.amount === 'number' && Number.isFinite(args.amount) && args.amount > 0 ? Math.round(args.amount) : 0;
+        const content = typeof args.content === 'string' ? args.content.trim().slice(0, 50) : '';
+        const emvPayload = generateVietQRPayload({
+          bin: bank.bin,
+          accountNumber: accNumber,
+          amount: amountNum > 0 ? amountNum : undefined,
+          addInfo: content || undefined,
+        });
+        const qrSvgParams = new URLSearchParams({ bank: bank.code, acc: accNumber });
+        if (amountNum > 0) qrSvgParams.set('amount', String(amountNum));
+        if (content) qrSvgParams.set('des', content);
+
+        return {
+          result: toolOk({
+            bank_code: bank.code,
+            bank_name: bank.shortName,
+            account_number: accNumber,
+            account_holder: accHolder,
+            amount: amountNum,
+            amount_formatted: amountNum > 0 ? formatVND(amountNum) : 'Khách tự nhập',
+            amount_in_words: amountNum > 0 ? amountToVietnameseWords(amountNum) : null,
+            content,
+            emv_payload: emvPayload,
+            qr_svg_url: `${origin}/api/qr/img?${qrSvgParams.toString()}`,
+            vietqr_image_url: buildVietQRImageUrl({
+              bankCode: bank.code,
+              accountNumber: accNumber,
+              accountHolder: accHolder || undefined,
+              amount: amountNum > 0 ? amountNum : undefined,
+              addInfo: content || undefined,
+            }),
+          }),
+        };
+      }
+
+      case 'list_payment_links': {
+        const status = typeof args.status === 'string' ? args.status : undefined;
+        const limit = typeof args.limit === 'number' ? args.limit : 30;
+        const links = await listPaymentLinks(env.DB, { status, limit });
+        return {
+          result: toolOk({
+            payment_links: links.map((l) => ({
+              ...l,
+              checkout_url: `${origin}/pay/${l.slug}`,
+              qr_svg_url: `${origin}/api/qr/img?bank=${encodeURIComponent(l.bank_code)}&acc=${encodeURIComponent(l.account_number)}&amount=${l.expected_amount}&des=${encodeURIComponent(l.order_code)}`,
+            })),
+          }),
+        };
+      }
+
+      case 'list_webhooks_and_deliveries': {
+        const rules = (await listWebhooks(env.DB)).map(redactWebhookRule);
+        const includeDeliveries = Boolean(args.include_deliveries);
+        if (!includeDeliveries) {
+          return { result: toolOk({ webhooks: rules }) };
+        }
+        const limit = typeof args.limit === 'number' ? Math.min(100, Math.max(1, args.limit)) : 20;
+        const status = typeof args.delivery_status === 'string' ? args.delivery_status : undefined;
+        const deliveries = await listDeliveries(env.DB, limit, status);
+        return { result: toolOk({ webhooks: rules, deliveries }) };
+      }
+
+      case 'parse_bank_message': {
+        const text = typeof args.text === 'string' ? args.text.trim() : '';
+        if (!text) return { result: toolErr('Thiếu nội dung text để phân tích') };
+        const sender = typeof args.sender === 'string' ? args.sender : 'Webhook';
+        const subject = typeof args.subject === 'string' ? args.subject : '';
+        const regexParsed = parseBankNotification({
+          sender,
+          subject,
+          text,
+          customPrefixes: settings.order_prefixes,
+        });
+        if (args.use_ai && env.AI) {
+          const aiRes = await classifyWithWorkersAi({
+            ai: env.AI,
+            model: settings.ai_model,
+            sender,
+            subject,
+            text,
+            customPrefixes: settings.order_prefixes,
+            fallback: regexParsed,
+          });
+          return {
+            result: toolOk({
+              used_ai: aiRes.usedAi,
+              ai_reason: aiRes.aiReason,
+              parsed: aiRes.result,
+            }),
+          };
+        }
+        return { result: toolOk({ used_ai: false, parsed: regexParsed }) };
+      }
+
+      case 'get_shop_settings': {
+        return { result: toolOk(toPublicMcpSettings(settings)) };
+      }
+
+      case 'create_payment_link': {
+        const accounts = await listBankAccounts(env.DB);
+        const defAcc = getDefaultBankAccount(accounts);
+        const bankCode =
+          typeof args.bank_code === 'string' && args.bank_code.trim() ? args.bank_code.trim() : defAcc?.bank_code || '';
+        const accountNumber =
+          typeof args.account_number === 'string' && args.account_number.trim()
+            ? args.account_number.trim()
+            : defAcc?.account_number || '';
+        const accountHolder =
+          typeof args.account_holder === 'string' && args.account_holder.trim()
+            ? args.account_holder.trim()
+            : defAcc?.account_holder || '';
+
+        if (!bankCode || !accountNumber || !accountHolder) {
+          return {
+            result: toolErr(
+              'Chưa có tài khoản ngân hàng mặc định. Hãy cấu hình bằng upsert_bank_account hoặc truyền đủ bank_code, account_number, account_holder.',
+            ),
+          };
+        }
+
+        const created: PaymentLinkRecord = await createPaymentLink(env.DB, {
+          title: typeof args.title === 'string' ? args.title : '',
+          expected_amount: typeof args.expected_amount === 'number' ? args.expected_amount : 0,
+          order_code: typeof args.order_code === 'string' ? args.order_code : undefined,
+          customer_name: typeof args.customer_name === 'string' ? args.customer_name : undefined,
+          expires_in_minutes:
+            typeof args.expires_in_minutes === 'number' ? args.expires_in_minutes : undefined,
+          bank_code: bankCode,
+          account_number: accountNumber,
+          account_holder: accountHolder,
+        });
+
+        return {
+          result: toolOk({
+            payment_link: created,
+            checkout_url: `${origin}/pay/${created.slug}`,
+            qr_svg_url: `${origin}/api/qr/img?bank=${encodeURIComponent(created.bank_code)}&acc=${encodeURIComponent(created.account_number)}&amount=${created.expected_amount}&des=${encodeURIComponent(created.order_code)}`,
+            amount_in_words: created.expected_amount > 0 ? amountToVietnameseWords(created.expected_amount) : null,
+          }),
+        };
+      }
+
+      case 'cancel_payment_link': {
+        let linkId = typeof args.id === 'number' ? args.id : 0;
+        if (!linkId && typeof args.order_code === 'string' && args.order_code.trim()) {
+          const row = await env.DB
+            .prepare('SELECT id FROM payment_links WHERE UPPER(order_code) = UPPER(?) OR LOWER(slug) = LOWER(?) LIMIT 1')
+            .bind(args.order_code.trim(), args.order_code.trim())
+            .first<{ id: number }>();
+          if (row) linkId = Number(row.id);
+        }
+        if (!linkId) return { result: toolErr('Cần truyền id hoặc order_code của Payment Link') };
+        const updated = await cancelPaymentLink(env.DB, linkId);
+        if (!updated) return { result: toolErr(`Không tìm thấy Link thanh toán #${linkId}`) };
+        return { result: toolOk(updated) };
+      }
+
+      case 'upsert_bank_account': {
+        const bank = findBank(typeof args.bank_code === 'string' ? args.bank_code : '');
+        const accNum = typeof args.account_number === 'string' ? args.account_number.trim() : '';
+        const holder = typeof args.account_holder === 'string' ? args.account_holder.trim().toUpperCase() : '';
+        const prefix =
+          typeof args.default_prefix === 'string' && args.default_prefix.trim()
+            ? args.default_prefix.trim().toUpperCase()
+            : 'DH';
+        if (!bank || !accNum || !holder) {
+          return { result: toolErr('Thiếu hoặc sai bank_code / account_number / account_holder') };
+        }
+
+        const existing = await env.DB
+          .prepare('SELECT id FROM bank_accounts WHERE UPPER(bank_code) = UPPER(?) AND account_number = ? LIMIT 1')
+          .bind(bank.code, accNum)
+          .first<{ id: number }>();
+        const existingCount = await env.DB
+          .prepare('SELECT COUNT(*) as cnt FROM bank_accounts')
+          .first<{ cnt: number }>();
+        const shouldBeDefault = Boolean(args.is_default) || (!existing && (existingCount?.cnt || 0) === 0);
+
+        if (shouldBeDefault) {
+          await env.DB.prepare('UPDATE bank_accounts SET is_default = 0').run();
+        }
+
+        if (existing) {
+          await env.DB
+            .prepare(
+              'UPDATE bank_accounts SET bank_bin = ?, bank_name = ?, account_holder = ?, default_prefix = ?, is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END WHERE id = ?',
+            )
+            .bind(bank.bin, bank.shortName, holder, prefix, shouldBeDefault ? 1 : 0, existing.id)
+            .run();
+        } else {
+          await env.DB
+            .prepare(
+              `INSERT INTO bank_accounts (
+                bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix, is_default, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(bank.code, bank.bin, bank.shortName, accNum, holder, prefix, shouldBeDefault ? 1 : 0, new Date().toISOString())
+            .run();
+        }
+
+        const accounts = await listBankAccounts(env.DB);
+        return { result: toolOk({ accounts, default_account: getDefaultBankAccount(accounts) }) };
+      }
+
+      case 'set_default_bank_account': {
+        const id = Number(args.id);
+        if (!Number.isInteger(id) || id <= 0) return { result: toolErr('Thiếu ID tài khoản hợp lệ') };
+        const row = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first<{ id: number }>();
+        if (!row) return { result: toolErr(`Không tìm thấy tài khoản ngân hàng #${id}`) };
+        await env.DB.batch([
+          env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
+          env.DB.prepare('UPDATE bank_accounts SET is_default = 1 WHERE id = ?').bind(id),
+        ]);
+        const accounts = await listBankAccounts(env.DB);
+        return { result: toolOk({ accounts, default_account: getDefaultBankAccount(accounts) }) };
+      }
+
+      case 'delete_bank_account': {
+        const id = Number(args.id);
+        if (!Number.isInteger(id) || id <= 0) return { result: toolErr('Thiếu ID tài khoản hợp lệ') };
+        const row = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first<{ id: number }>();
+        if (!row) return { result: toolErr(`Không tìm thấy tài khoản ngân hàng #${id}`) };
+        await env.DB.prepare('DELETE FROM bank_accounts WHERE id = ?').bind(id).run();
+        return { result: toolOk({ deleted_id: id, accounts: await listBankAccounts(env.DB) }) };
+      }
+
+      case 'update_shop_settings': {
+        const safePatch: Partial<AppSettings> = {};
+        if (args.shop_name !== undefined) safePatch.shop_name = String(args.shop_name);
+        if (args.shop_phone !== undefined) safePatch.shop_phone = String(args.shop_phone);
+        if (args.shop_address !== undefined) safePatch.shop_address = String(args.shop_address);
+        if (args.receipt_footer !== undefined) safePatch.receipt_footer = String(args.receipt_footer);
+        if (args.qr_subtitle !== undefined) safePatch.qr_subtitle = String(args.qr_subtitle);
+        if (args.qr_preset_tags !== undefined) {
+          safePatch.qr_preset_tags = Array.isArray(args.qr_preset_tags) ? args.qr_preset_tags.map(String) : [];
+        }
+        if (args.order_prefixes !== undefined) {
+          safePatch.order_prefixes = Array.isArray(args.order_prefixes) ? args.order_prefixes.map(String) : [];
+        }
+        if (args.ai_fallback_enabled !== undefined) {
+          safePatch.ai_fallback_enabled = Boolean(args.ai_fallback_enabled);
+        }
+        if (args.telegram_enabled !== undefined) {
+          safePatch.telegram_enabled = Boolean(args.telegram_enabled);
+        }
+        if (args.inbound_email_address !== undefined) {
+          safePatch.inbound_email_address = String(args.inbound_email_address);
+        }
+        const updated = await updateSettings(env.DB, safePatch, env);
+        return { result: toolOk(toPublicMcpSettings(updated)) };
+      }
+
+      case 'manage_webhook': {
+        const action = typeof args.action === 'string' ? args.action : '';
+        if (action === 'create') {
+          const whName = typeof args.name === 'string' ? args.name.trim() : '';
+          const whUrl = typeof args.url === 'string' ? args.url.trim() : '';
+          if (!whName || !whUrl) return { result: toolErr('Tạo Webhook cần name và url') };
+          assertAllowedWebhookUrl(whUrl, allowLocal);
+          const created = await createWebhook(env.DB, {
+            name: whName,
+            url: whUrl,
+            http_method: normalizeWebhookMethod(typeof args.http_method === 'string' ? args.http_method : undefined),
+            payload_format: (args.payload_format as WebhookRule['payload_format']) || 'sepay',
+            auth_type: 'none',
+            filter_type: (args.filter_type as WebhookRule['filter_type']) || 'credit',
+            require_sepay_ack: Boolean(args.require_sepay_ack),
+            is_active: args.is_active !== false,
+          });
+          return { result: toolOk({ webhook: redactWebhookRule(created) }) };
+        }
+        if (action === 'update') {
+          const id = Number(args.id);
+          if (!Number.isInteger(id) || id <= 0) return { result: toolErr('Thiếu ID webhook') };
+          const patch: Record<string, unknown> = {};
+          if (args.name !== undefined) patch.name = String(args.name);
+          if (args.url !== undefined) {
+            assertAllowedWebhookUrl(String(args.url), allowLocal);
+            patch.url = String(args.url);
+          }
+          if (args.http_method !== undefined) patch.http_method = normalizeWebhookMethod(String(args.http_method));
+          if (args.payload_format !== undefined) patch.payload_format = args.payload_format;
+          if (args.filter_type !== undefined) patch.filter_type = args.filter_type;
+          if (args.is_active !== undefined) patch.is_active = Boolean(args.is_active);
+          if (args.require_sepay_ack !== undefined) patch.require_sepay_ack = Boolean(args.require_sepay_ack);
+          const updated = await updateWebhook(env.DB, id, patch);
+          if (!updated) return { result: toolErr(`Webhook #${id} không tồn tại`) };
+          return { result: toolOk({ webhook: redactWebhookRule(updated) }) };
+        }
+        if (action === 'delete') {
+          const id = Number(args.id);
+          if (!Number.isInteger(id) || id <= 0) return { result: toolErr('Thiếu ID webhook') };
+          await env.DB.batch([
+            env.DB.prepare('DELETE FROM webhook_deliveries WHERE webhook_id = ?').bind(id),
+            env.DB.prepare('DELETE FROM webhooks WHERE id = ?').bind(id),
+          ]);
+          return { result: toolOk({ deleted_webhook_id: id }) };
+        }
+        if (action === 'test') {
+          const id = Number(args.id);
+          if (!Number.isInteger(id) || id <= 0) return { result: toolErr('Thiếu ID webhook') };
+          const rule = await getWebhookById(env.DB, id);
+          if (!rule) return { result: toolErr(`Webhook #${id} không tồn tại`) };
+          const testOutcome = await sendTestWebhook(rule, {}, allowLocal);
+          return { result: toolOk({ ...testOutcome, request_headers: undefined }) };
+        }
+        if (action === 'retry_transaction') {
+          const txId = Number(args.transaction_id || args.id);
+          if (!Number.isInteger(txId) || txId <= 0) return { result: toolErr('Thiếu transaction_id') };
+          const detail = await getTransactionDetail(env.DB, txId);
+          if (!detail) return { result: toolErr(`Giao dịch #${txId} không tồn tại`) };
+          const failed = (detail.deliveries || []).filter((d) => d.status !== 'success');
+          if (failed.length > 0) {
+            await Promise.allSettled(
+              failed.map(async (d) => {
+                await env.DB
+                  .prepare("UPDATE webhook_deliveries SET status = 'pending', attempt_number = 0 WHERE id = ?")
+                  .bind(d.id)
+                  .run();
+                await executeDeliveryById(env.DB, d.id, allowLocal);
+              }),
+            );
+          } else {
+            await dispatchWebhooksForTransaction(env.DB, detail, settings, allowLocal);
+          }
+          return { result: toolOk({ retried_transaction_id: txId, detail: await getTransactionDetail(env.DB, txId) }) };
+        }
+        return { result: toolErr('action phải là create, update, delete, test hoặc retry_transaction') };
+      }
+
+      case 'record_manual_transaction': {
+        const amount = Math.round(Number(args.amount || 0));
+        if (!Number.isFinite(amount) || amount <= 0) {
+          return { result: toolErr('Số tiền giao dịch phải > 0 VND') };
+        }
+        const accounts = await listBankAccounts(env.DB);
+        const defAcc = getDefaultBankAccount(accounts);
+        const txType = args.transaction_type === 'debit' ? 'debit' : 'credit';
+        const bankCode =
+          typeof args.bank_code === 'string' && args.bank_code.trim()
+            ? args.bank_code.trim().toUpperCase()
+            : defAcc?.bank_code || 'TPB';
+        const bank = findBank(bankCode);
+        const accountNumber =
+          typeof args.account_number === 'string' && args.account_number.trim()
+            ? args.account_number.trim()
+            : defAcc?.account_number || '';
+        const orderCode = typeof args.order_code === 'string' ? args.order_code.trim().toUpperCase() : '';
+        const refCode =
+          typeof args.reference_code === 'string' && args.reference_code.trim()
+            ? args.reference_code.trim()
+            : `MCP${Date.now()}${Math.floor(10 + Math.random() * 90)}`;
+        const senderName = typeof args.sender_name === 'string' ? args.sender_name.trim() : '';
+        const rawDesc = typeof args.description === 'string' ? args.description.trim() : '';
+        const content = [orderCode, senderName ? `Tu ${senderName}` : '', rawDesc || 'Ghi nhan qua MCP']
+          .filter(Boolean)
+          .join(' ');
+
+        const payload = {
+          id: refCode,
+          gateway: bank?.shortName || bankCode,
+          accountNumber,
+          transferType: txType === 'debit' ? 'out' : 'in',
+          transferAmount: amount,
+          content,
+          code: orderCode || undefined,
+          referenceCode: refCode,
+        };
+        const outcome = await ingestWebhookJson({
+          db: env.DB,
+          env,
+          rawBody: JSON.stringify(payload),
+          body: payload,
+          waitUntil,
+        });
+        return { result: toolOk(outcome) };
+      }
+
+      default:
+        return { unknownTool: true as const };
+    }
+  } catch (err) {
+    return {
+      result: toolErr(err instanceof Error ? err.message : 'Lỗi thực thi công cụ MCP'),
+    };
+  }
+}
+
+async function readMcpResource(uri: string, env: Env, settings: AppSettings) {
+  switch (uri) {
+    case 'pay://dashboard/summary':
+      return JSON.stringify(await getDashboardSummary(env.DB), null, 2);
+    case 'pay://accounts/list':
+      return JSON.stringify(await listBankAccounts(env.DB), null, 2);
+    case 'pay://transactions/recent':
+      return JSON.stringify((await listTransactions(env.DB, { page: 1, limit: 25 })).data, null, 2);
+    case 'pay://payment-links/active': {
+      const pending = await listPaymentLinks(env.DB, { status: 'pending', limit: 50 });
+      const underpaid = await listPaymentLinks(env.DB, { status: 'underpaid', limit: 50 });
+      return JSON.stringify([...pending, ...underpaid], null, 2);
+    }
+    case 'pay://settings/public':
+      return JSON.stringify(toPublicMcpSettings(settings), null, 2);
+    case 'pay://banks/supported':
+      return JSON.stringify(
+        VIETQR_BANKS.map((b) => ({ code: b.code, shortName: b.shortName, bin: b.bin, name: b.name })),
+        null,
+        2,
+      );
+    default:
+      return null;
+  }
+}
+
+function buildMcpPrompt(name: string, args: Record<string, unknown>) {
+  switch (name) {
+    case 'doi-soat-doanh-thu-hom-nay':
+      return {
+        description: 'Báo cáo nhanh doanh thu & trạng thái đơn trong ngày',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: 'Hãy gọi get_dashboard_summary, list_payment_links (status=pending) và list_webhooks_and_deliveries (include_deliveries=true) rồi tóm tắt ngắn gọn: tổng thu/chi hôm nay, số dư các tài khoản, đơn chưa thanh toán và lỗi webhook nếu có.',
+            },
+          },
+        ],
+      };
+    case 'tao-link-thu-tien-khach': {
+      const amount = Number(args.amount || 0);
+      const title = String(args.title || 'Thanh toán đơn hàng');
+      const customer = args.customer_name ? ` cho khách "${String(args.customer_name)}"` : '';
+      return {
+        description: 'Tạo Link thanh toán VietQR nhanh',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Hãy gọi create_payment_link với title="${title}", expected_amount=${amount}${args.customer_name ? `, customer_name="${String(args.customer_name)}"` : ''} (dùng tài khoản mặc định), sau đó gửi lại tôi checkout_url, mã đơn và link ảnh QR để gửi${customer}.`,
+            },
+          },
+        ],
+      };
+    }
+    case 'kiem-tra-don-hang': {
+      const orderCode = String(args.order_code || '');
+      return {
+        description: 'Kiểm tra trạng thái thanh toán của một đơn hàng',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Hãy gọi check_order_payment với order_code="${orderCode}" và báo rõ khách đã chuyển đủ, chuyển thiếu hay chưa chuyển, kèm số tiền còn thiếu nếu có.`,
+            },
+          },
+        ],
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+async function dispatchSingleRpc(
+  req: JsonRpcRequest,
+  env: Env,
+  origin: string,
+  settings: AppSettings,
+  negotiatedVersion: string,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<{ response: Record<string, unknown> | null; negotiated?: string }> {
+  const hasId = req.id !== undefined;
+  const id = hasId ? (req.id as string | number | null) : null;
+  const method = typeof req.method === 'string' ? req.method : '';
+
+  if (!method || req.jsonrpc !== '2.0') {
+    return {
+      response: hasId ? rpcErr(id, -32600, 'Invalid Request: Yêu cầu jsonrpc: "2.0" và method hợp lệ') : null,
+    };
+  }
+
+  // Notifications require no JSON-RPC response payload
+  if (!hasId || method.startsWith('notifications/')) {
+    return { response: null };
+  }
+
+  const params = req.params && typeof req.params === 'object' && !Array.isArray(req.params) ? req.params : {};
+
+  switch (method) {
+    case 'initialize': {
+      const reqVer = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+      const version = (SUPPORTED_MCP_VERSIONS as readonly string[]).includes(reqVer)
+        ? reqVer
+        : negotiatedVersion;
+      return {
+        negotiated: version,
+        response: rpcOk(id, {
+          protocolVersion: version,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+            prompts: { listChanged: false },
+          },
+          serverInfo: {
+            name: 'pay-personal-mcp',
+            version: '1.0.0',
+          },
+          instructions:
+            'Pay Personal MCP Server: Cho phép AI tra cứu giao dịch ngân hàng Việt Nam, đối soát mã đơn hàng, sinh mã VietQR, tạo/huỷ Link thanh toán, cấu hình tài khoản ngân hàng/cửa hàng và quản lý Webhook trên Cloudflare Workers + D1.',
+        }),
+      };
+    }
+
+    case 'ping':
+      return { response: rpcOk(id, {}) };
+
+    case 'tools/list':
+      return { response: rpcOk(id, { tools: MCP_TOOLS }) };
+
+    case 'tools/call': {
+      const toolName = typeof params.name === 'string' ? params.name.trim() : '';
+      const rawArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      if (!toolName) {
+        return { response: rpcErr(id, -32602, 'Invalid params: Thiếu params.name') };
+      }
+      const outcome = await executeMcpTool(toolName, rawArgs, env, origin, settings, waitUntil);
+      if ('unknownTool' in outcome) {
+        return { response: rpcErr(id, -32602, `Unknown tool: ${toolName}`) };
+      }
+      return { response: rpcOk(id, outcome.result) };
+    }
+
+    case 'resources/list':
+      return { response: rpcOk(id, { resources: MCP_RESOURCES }) };
+
+    case 'resources/read': {
+      const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
+      if (!uri) return { response: rpcErr(id, -32602, 'Invalid params: Thiếu params.uri') };
+      const text = await readMcpResource(uri, env, settings);
+      if (text === null) return { response: rpcErr(id, -32002, `Resource not found: ${uri}`) };
+      return {
+        response: rpcOk(id, {
+          contents: [{ uri, mimeType: 'application/json', text }],
+        }),
+      };
+    }
+
+    case 'prompts/list':
+      return { response: rpcOk(id, { prompts: MCP_PROMPTS }) };
+
+    case 'prompts/get': {
+      const promptName = typeof params.name === 'string' ? params.name.trim() : '';
+      const promptArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      const prompt = buildMcpPrompt(promptName, promptArgs);
+      if (!prompt) return { response: rpcErr(id, -32602, `Prompt not found: ${promptName}`) };
+      return { response: rpcOk(id, prompt) };
+    }
+
+    default:
+      return { response: rpcErr(id, -32601, `Method not found: ${method}`) };
+  }
+}
+
+export async function handleMcpRequest(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  isSameOriginAdmin: boolean,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: mcpCorsHeaders() });
+  }
+
+  if (method === 'DELETE') {
+    return mcpJson({ ok: true });
+  }
+
+  if (method === 'GET') {
+    const accept = (request.headers.get('accept') || '').toLowerCase();
+    if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
+      return mcpJson(
+        { error: 'This stateless MCP endpoint accepts JSON-RPC via POST requests.' },
+        405,
+        { Allow: 'GET, POST, DELETE, OPTIONS' },
+      );
+    }
+    return mcpJson({
+      service: 'pay-personal-mcp',
+      protocol: 'MCP Streamable HTTP (JSON-RPC 2.0)',
+      versions: SUPPORTED_MCP_VERSIONS,
+      endpoint: `${url.origin}/mcp`,
+      auth: 'Authorization: Bearer <mcp_api_key>',
+      tools_count: MCP_TOOLS.length,
+      resources_count: MCP_RESOURCES.length,
+      prompts_count: MCP_PROMPTS.length,
+    });
+  }
+
+  if (method !== 'POST') {
+    return mcpJson({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, POST, DELETE, OPTIONS' });
+  }
+
+  await ensureSchema(env.DB);
+  const clientIp = request.headers.get('cf-connecting-ip')?.trim() || 'local';
+  const rateKey = `tok:${clientIp}`;
+  if (!isSameOriginAdmin) {
+    const rate = await checkLoginRateLimit(env.DB, rateKey);
+    if (!rate.allowed) {
+      return mcpJson(
+        rpcErr(null, -32029, `Quá nhiều yêu cầu sai khoá xác thực. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`),
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) },
+      );
+    }
+  }
+
+  const settings = await getSettings(env.DB, env);
+
+  const suppliedKey =
+    request.headers.get('x-mcp-key')?.trim() ||
+    request.headers.get('x-api-key')?.trim() ||
+    request.headers
+      .get('authorization')
+      ?.replace(/^(?:Bearer|Apikey)\s+/i, '')
+      .trim() ||
+    '';
+
+  const keyMatched = suppliedKey ? await timingSafeEqualStr(suppliedKey, settings.mcp_api_key) : false;
+
+  if (keyMatched) {
+    if (!settings.mcp_enabled) {
+      return mcpJson(rpcErr(null, -32003, 'Cổng MCP đang tạm tắt trong cài đặt'), 403);
+    }
+  } else if (!isSameOriginAdmin) {
+    await recordLoginFailure(env.DB, rateKey);
+    return mcpJson(
+      rpcErr(null, -32001, 'Unauthorized: Thiếu hoặc sai MCP API Key (Authorization: Bearer mcp_live_...)'),
+      401,
+    );
+  }
+
+  const declaredLen = Number(request.headers.get('content-length') || 0);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_BYTES) {
+    return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn 256KB'), 413);
+  }
+
+  let parsedBody: unknown;
+  try {
+    const rawBuf = await request.arrayBuffer();
+    if (rawBuf.byteLength > MAX_MCP_BYTES) {
+      return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn 256KB'), 413);
+    }
+    const raw = new TextDecoder().decode(rawBuf);
+    parsedBody = raw.trim() ? JSON.parse(raw) : {};
+  } catch {
+    return mcpJson(rpcErr(null, -32700, 'Parse error: JSON không hợp lệ'), 400);
+  }
+
+  const sessionId = request.headers.get('mcp-session-id')?.trim() || crypto.randomUUID();
+  const headerProto = request.headers.get('mcp-protocol-version')?.trim() || '';
+  let negotiatedVersion: string = (SUPPORTED_MCP_VERSIONS as readonly string[]).includes(headerProto)
+    ? headerProto
+    : '2025-03-26';
+
+  if (Array.isArray(parsedBody)) {
+    if (parsedBody.length === 0 || parsedBody.length > MAX_BATCH_SIZE) {
+      return mcpJson(rpcErr(null, -32600, `Invalid Request: Batch phải có từ 1 đến ${MAX_BATCH_SIZE} mục`), 400);
+    }
+    const responses: Record<string, unknown>[] = [];
+    for (const item of parsedBody) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        responses.push(rpcErr(null, -32600, 'Invalid Request'));
+        continue;
+      }
+      const out = await dispatchSingleRpc(
+        item as JsonRpcRequest,
+        env,
+        url.origin,
+        settings,
+        negotiatedVersion,
+        waitUntil,
+      );
+      if (out.negotiated) negotiatedVersion = out.negotiated;
+      if (out.response) responses.push(out.response);
+    }
+    if (responses.length === 0) {
+      return new Response(null, {
+        status: 202,
+        headers: mcpCorsHeaders({
+          'Mcp-Session-Id': sessionId,
+          'MCP-Protocol-Version': negotiatedVersion,
+        }),
+      });
+    }
+    return mcpJson(responses, 200, {
+      'Mcp-Session-Id': sessionId,
+      'MCP-Protocol-Version': negotiatedVersion,
+    });
+  }
+
+  if (!parsedBody || typeof parsedBody !== 'object') {
+    return mcpJson(rpcErr(null, -32600, 'Invalid Request'), 400);
+  }
+
+  const out = await dispatchSingleRpc(
+    parsedBody as JsonRpcRequest,
+    env,
+    url.origin,
+    settings,
+    negotiatedVersion,
+    waitUntil,
+  );
+  if (out.negotiated) negotiatedVersion = out.negotiated;
+
+  if (!out.response) {
+    return new Response(null, {
+      status: 202,
+      headers: mcpCorsHeaders({
+        'Mcp-Session-Id': sessionId,
+        'MCP-Protocol-Version': negotiatedVersion,
+      }),
+    });
+  }
+
+  return mcpJson(out.response, 200, {
+    'Mcp-Session-Id': sessionId,
+    'MCP-Protocol-Version': negotiatedVersion,
+  });
+}

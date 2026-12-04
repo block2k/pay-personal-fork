@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { X, RotateCw, Trash2, Clock, FileCode2, Send, ArrowRight } from 'lucide-react';
+import { X, RotateCw, Trash2, Clock, FileCode2, Send, ArrowRight, Printer, Volume2 } from 'lucide-react';
 import type { TransactionRecord } from '../../shared/types';
 import { formatVND } from '../../shared/vietqr';
+import { buildTransactionTtsPrompt } from '../../shared/vn-speech';
 import { api } from '../api';
+import { speakVietnamese, unlockAudioEngine } from '../audio';
+import { loadVoicePrefs } from '../realtime';
 import { CopyButton, CopyChip, useToast } from './Toast';
 import { BankBadge, formatShortDateTime, StatusBadge } from '../views/DashboardView';
 
@@ -11,6 +14,7 @@ interface TransactionDetailDrawerProps {
   onClose: () => void;
   onChanged: () => void;
   onNavigate?: (tab: string) => void;
+  onPrintTransaction?: (tx: TransactionRecord) => void;
 }
 
 function formatPrettyPayload(raw: string | null): string {
@@ -31,6 +35,7 @@ export function TransactionDetailDrawer({
   onClose,
   onChanged,
   onNavigate,
+  onPrintTransaction,
 }: TransactionDetailDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tx, setTx] = useState<TransactionRecord | null>(null);
@@ -64,7 +69,7 @@ export function TransactionDetailDrawer({
     try {
       const res = await api.retryTransactionWebhook(tx.id);
       setTx(res.data);
-      notify('Đã gửi lại thông báo Webhook cho giao dịch này');
+      notify('Đã gửi báo đơn lại cho giao dịch này');
       onChanged();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Gửi lại thất bại', 'error');
@@ -164,7 +169,7 @@ export function TransactionDetailDrawer({
                     {dt?.date} · {dt?.time}
                   </span>
                   <span>
-                    Nhận từ: <strong>{tx.source === 'email' ? 'Email ngân hàng' : 'Thông báo điện thoại / Webhook'}</strong>
+                    Nhận từ: <strong>{tx.source === 'email' ? 'Email ngân hàng' : 'Thông báo điện thoại'}</strong>
                   </span>
                 </div>
               </div>
@@ -271,7 +276,7 @@ export function TransactionDetailDrawer({
                 >
                   <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                     <Send size={13} aria-hidden="true" />
-                    <span>Lịch sử bắn đơn tự động ({tx.deliveries?.length || 0})</span>
+                    <span>Lịch sử báo đơn sang Web / Nhóm chat ({tx.deliveries?.length || 0})</span>
                   </span>
                   <button
                     type="button"
@@ -280,7 +285,7 @@ export function TransactionDetailDrawer({
                     disabled={retrying}
                   >
                     <RotateCw size={13} className={retrying ? 'spin-icon' : ''} aria-hidden="true" />
-                    <span>{retrying ? 'Đang gửi lại...' : 'Gửi lại Webhook'}</span>
+                    <span>{retrying ? 'Đang gửi lại...' : 'Gửi báo đơn lại'}</span>
                   </button>
                 </div>
 
@@ -333,7 +338,11 @@ export function TransactionDetailDrawer({
 
                             <div className="timeline-metrics">
                               <span className={`http-pill${is2xx ? ' is-2xx' : isErr ? ' is-err' : ''}`}>
-                                {d.response_code !== null ? `HTTP ${d.response_code}` : d.error_code || 'LỖI MẠNG'}
+                                {d.response_code !== null
+                                  ? is2xx
+                                    ? `Thành công (${d.response_code})`
+                                    : `Mã lỗi ${d.response_code}`
+                                  : 'Lỗi mạng'}
                               </span>
                               <span className="http-pill">{d.response_time_ms ?? 0} ms</span>
                               <span className="http-pill">Lần #{d.attempt_number}</span>
@@ -387,7 +396,7 @@ export function TransactionDetailDrawer({
                   <summary>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <FileCode2 size={14} aria-hidden="true" />
-                      <span>Xem tin nhắn / gói tin gốc ban đầu</span>
+                      <span>Xem nội dung tin nhắn gốc</span>
                     </span>
                     <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
                       {tx.raw_data.length.toLocaleString('vi-VN')} ký tự
@@ -444,6 +453,47 @@ export function TransactionDetailDrawer({
                     Huỷ
                   </button>
                 </>
+              )}
+            </div>
+          )}
+          {tx && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  void unlockAudioEngine();
+                  const prefs = loadVoicePrefs();
+                  speakVietnamese(
+                    buildTransactionTtsPrompt(tx, {
+                      includeBank: prefs.includeBank,
+                      includeOrder: prefs.includeOrder,
+                    }),
+                    {
+                      rate: prefs.rate,
+                      volume: prefs.volume,
+                      voicePreset: prefs.voicePreset,
+                      playChimeFirst: prefs.chimeEnabled,
+                      interruptCurrent: true,
+                    },
+                  );
+                }}
+              >
+                <Volume2 size={14} aria-hidden="true" />
+                <span>Đọc số tiền</span>
+              </button>
+              {onPrintTransaction && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    onClose();
+                    onPrintTransaction(tx);
+                  }}
+                >
+                  <Printer size={14} aria-hidden="true" />
+                  <span>In Bill</span>
+                </button>
               )}
             </div>
           )}

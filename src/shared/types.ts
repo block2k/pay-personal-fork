@@ -119,6 +119,60 @@ export interface BankAccountRecord {
   created_at: string;
 }
 
+export type PaymentLinkStatus = 'pending' | 'underpaid' | 'paid' | 'overpaid' | 'expired' | 'cancelled';
+
+export interface PaymentLinkRecord {
+  id: number;
+  slug: string;
+  order_code: string;
+  title: string;
+  customer_name: string | null;
+  expected_amount: number;
+  paid_amount: number;
+  status: PaymentLinkStatus;
+  bank_code: string;
+  bank_bin: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  matched_tx_id: number | null;
+  expires_at: string | null;
+  paid_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicPaymentCheckout {
+  slug: string;
+  order_code: string;
+  title: string;
+  customer_name: string | null;
+  expected_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  status: PaymentLinkStatus;
+  bank_code: string;
+  bank_bin: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  expires_at: string | null;
+  paid_at: string | null;
+  app_title: string;
+}
+
+export interface AccountBalanceSummary {
+  bank_code: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string | null;
+  latest_balance: number | null;
+  today_credit: number;
+  today_debit: number;
+  today_count: number;
+  last_tx_at: string | null;
+}
+
 export interface AppSettings {
   ingest_api_key: string;
   ingest_hmac_secret: string;
@@ -128,6 +182,39 @@ export interface AppSettings {
   telegram_bot_token: string;
   telegram_chat_id: string;
   telegram_enabled: boolean;
+  ai_fallback_enabled: boolean;
+  ai_model: string;
+  staff_viewer_enabled: boolean;
+  staff_viewer_token: string;
+  staff_allowed_banks: string[];
+  shop_name: string;
+  shop_phone: string;
+  shop_address: string;
+  receipt_footer: string;
+  qr_subtitle: string;
+  qr_preset_tags: string[];
+  mcp_enabled: boolean;
+  mcp_allow_write: boolean;
+  mcp_api_key: string;
+  inbound_email_address: string;
+  email_backup_forward_to: string;
+}
+
+export interface EdgeCapabilities {
+  ai_bound: boolean;
+  realtime_bound: boolean;
+  turnstile_configured: boolean;
+  access_configured: boolean;
+  google_tts_configured: boolean;
+  smart_placement: boolean;
+}
+
+export interface RealtimeEventPayload {
+  type: 'connected' | 'transaction.created' | 'pong';
+  online?: number;
+  recent?: TransactionRecord[];
+  transaction?: TransactionRecord;
+  timestamp?: string;
 }
 
 export interface DashboardSummary {
@@ -147,4 +234,5 @@ export interface DashboardSummary {
   }>;
   pending_confirmations: InboundEventRecord[];
   recent_transactions: TransactionRecord[];
+  account_summaries: AccountBalanceSummary[];
 }
