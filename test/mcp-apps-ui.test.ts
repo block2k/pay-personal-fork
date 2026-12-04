@@ -355,4 +355,29 @@ describe('Pay Personal MCP Apps UI Widgets & OAuth Token Enforcement', () => {
       expect(badRes.headers.get('www-authenticate')).toContain('resource_metadata=');
     }
   });
+
+  it('serves static MCP widget preview shells via /api/mcp/widget-preview with isolated iframe CSP', async () => {
+    const okRes = await worker.fetch(
+      new Request(
+        `http://localhost/api/mcp/widget-preview?uri=${encodeURIComponent(MCP_WIDGET_URIS.qrCheckout)}`,
+      ),
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('content-type')).toContain('text/html');
+    expect(okRes.headers.get('x-frame-options')).toBeNull();
+    const csp = okRes.headers.get('content-security-policy') || '';
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("script-src 'unsafe-inline'");
+    expect(csp).toContain("frame-ancestors 'self'");
+    const html = await okRes.text();
+    expect(html.startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(html).toContain('ui/initialize');
+
+    const badRes = await worker.fetch(
+      new Request('http://localhost/api/mcp/widget-preview?uri=ui://pay-personal/unknown.html'),
+      env,
+    );
+    expect(badRes.status).toBe(404);
+  });
 });

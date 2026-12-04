@@ -313,7 +313,8 @@ export function McpControlView({
       ? 'dark'
       : 'light',
   );
-  const [widgetHtml, setWidgetHtml] = useState<string>('');
+  const [widgetSrc, setWidgetSrc] = useState<string>('');
+  const [widgetLoadSeq, setWidgetLoadSeq] = useState(0);
   const [widgetError, setWidgetError] = useState<string | null>(null);
   const [loadingWidget, setLoadingWidget] = useState(false);
   const [iframeHeight, setIframeHeight] = useState(500);
@@ -465,12 +466,13 @@ export function McpControlView({
           arguments: spec.toolArgs,
           result: tResult,
         };
-        setWidgetHtml(html);
+        setWidgetSrc(`/api/mcp/widget-preview?uri=${encodeURIComponent(spec.uri)}`);
+        setWidgetLoadSeq((n) => n + 1);
         setIframeHeight(520);
         setLastWidgetEvent(`Đã nạp dữ liệu thật từ ${spec.toolName}`);
         pushPendingToolPayloadToIframe();
       } catch (err) {
-        setWidgetHtml('');
+        setWidgetSrc('');
         setWidgetError(err instanceof Error ? err.message : 'Không tải được widget xem trước');
       } finally {
         setLoadingWidget(false);
@@ -1283,12 +1285,13 @@ export function McpControlView({
                 background: previewTheme === 'dark' ? '#09101d' : '#f1f5f9',
               }}
             >
-              {widgetHtml ? (
+              {widgetSrc ? (
                 <iframe
+                  key={`${widgetSrc}:${widgetLoadSeq}`}
                   ref={iframeRef}
                   title={`Xem trước MCP Widget: ${activeWidgetSpec.label}`}
                   sandbox="allow-scripts"
-                  srcDoc={widgetHtml}
+                  src={widgetSrc}
                   style={{
                     width: '100%',
                     height: iframeHeight,

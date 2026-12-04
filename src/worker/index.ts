@@ -70,6 +70,7 @@ import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPay
 import { verifyCloudflareAccessJwt, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
 import { handleMcpRequest } from './mcp';
+import { getMcpWidgetHtml, MCP_WIDGET_URIS } from '../shared/mcp-widgets';
 import { handleOauthRequest } from './oauth';
 import { revokeStaffRealtimeSockets } from './realtime';
 import { synthesizeVietnameseSpeech } from './tts';
@@ -928,6 +929,27 @@ async function handleApiRequest(
         502,
       );
     }
+  }
+
+  // Static generic MCP App HTML widget shell for isolated sandboxed iframe preview
+  if (method === 'GET' && path === '/api/mcp/widget-preview') {
+    const uri = (url.searchParams.get('uri') || '').trim();
+    const allowed = (Object.values(MCP_WIDGET_URIS) as string[]).includes(uri);
+    const html = allowed ? getMcpWidgetHtml(uri) : null;
+    if (!html) {
+      return json({ error: 'Không tìm thấy widget MCP' }, 404);
+    }
+    return new Response(html, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy':
+          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+      },
+    });
   }
 
   // ─── Admin Authentication Gate for all remaining /api/* routes ───────────
