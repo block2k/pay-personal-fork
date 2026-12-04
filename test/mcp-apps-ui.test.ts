@@ -379,5 +379,12 @@ describe('Pay Personal MCP Apps UI Widgets & OAuth Token Enforcement', () => {
       env,
     );
     expect(badRes.status).toBe(404);
+
+    // Parent Worker response CSP keeps script-src 'self' while allowing frame-src 'self' for /api/mcp/widget-preview
+    const healthRes = await worker.fetch(new Request('http://localhost/api/health'), env);
+    expect(healthRes.status).toBe(200);
+    const parentCsp = healthRes.headers.get('content-security-policy') || '';
+    expect(parentCsp).toContain("script-src 'self'");
+    expect(parentCsp).toContain("frame-src 'self' https://challenges.cloudflare.com");
   });
 });
