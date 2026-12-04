@@ -42,12 +42,23 @@ import {
 import { usePwaStatus } from './pwa';
 import { LoginView } from './views/LoginView';
 import { DashboardView } from './views/DashboardView';
-import { TransactionsView } from './views/TransactionsView';
-import { VietQrView } from './views/VietQrView';
-import { QrDisplayView } from './views/QrDisplayView';
-import { VoiceAnnouncerView } from './views/VoiceAnnouncerView';
-import { PaymentLinksView } from './views/PaymentLinksView';
 import type { SettingsSection } from './views/SettingsView';
+
+const TransactionsView = lazy(() =>
+  import('./views/TransactionsView').then((m) => ({ default: m.TransactionsView })),
+);
+const VietQrView = lazy(() =>
+  import('./views/VietQrView').then((m) => ({ default: m.VietQrView })),
+);
+const QrDisplayView = lazy(() =>
+  import('./views/QrDisplayView').then((m) => ({ default: m.QrDisplayView })),
+);
+const VoiceAnnouncerView = lazy(() =>
+  import('./views/VoiceAnnouncerView').then((m) => ({ default: m.VoiceAnnouncerView })),
+);
+const PaymentLinksView = lazy(() =>
+  import('./views/PaymentLinksView').then((m) => ({ default: m.PaymentLinksView })),
+);
 
 const ReceiptPrinterView = lazy(() =>
   import('./views/ReceiptPrinterView').then((m) => ({ default: m.ReceiptPrinterView })),

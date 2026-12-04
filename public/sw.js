@@ -1,6 +1,6 @@
 // Pay Personal PWA Service Worker (static shell & assets only — never caches authenticated API or payment checkout traffic)
-const CACHE_SHELL = 'pay-personal-shell-v2';
-const CACHE_ASSETS = 'pay-personal-assets-v2';
+const CACHE_SHELL = 'pay-personal-shell-v3';
+const CACHE_ASSETS = 'pay-personal-assets-v3';
 const PRECACHE_SHELL = ['/', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 function isNeverCachedPath(pathname) {
@@ -12,6 +12,8 @@ function isNeverCachedPath(pathname) {
     pathname.startsWith('/oauth/') ||
     pathname.startsWith('/cdn-cgi/') ||
     pathname.startsWith('/pay/') ||
+    pathname.startsWith('/staff/') ||
+    pathname === '/openapi.json' ||
     pathname === '/img' ||
     pathname === '/qr.png'
   );
