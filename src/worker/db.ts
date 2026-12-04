@@ -42,6 +42,29 @@ import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
 
 const initializedDbs = new WeakSet<object>();
+const ftsAvailableDbs = new WeakSet<object>();
+
+export const TX_SUMMARY_COLUMNS =
+  'id, order_id, reference_code, amount, bank_code, bank_name, account_number, sender_name, transaction_type, transaction_date, description, balance_after, source, webhook_status, created_at';
+
+const CACHE_TTL_MS = 5000;
+const settingsCache = new WeakMap<object, Map<string, { value: AppSettings; expiresAt: number }>>();
+const secretsCache = new WeakMap<object, Map<string, { value: RuntimeSecrets; expiresAt: number }>>();
+
+function getEnvSignature(env: Env): string {
+  return `${env.ADMIN_PASSWORD || ''}|${env.SESSION_SECRET || ''}|${env.INGEST_SECRET || ''}`;
+}
+
+/** Invalidate in-isolate micro-caches for settings and runtime secrets on a D1 instance. */
+export function invalidateSettingsCache(db: D1Database): void {
+  settingsCache.delete(db as unknown as object);
+  secretsCache.delete(db as unknown as object);
+}
+
+/** Whether FTS5 full-text search is active on the given D1 instance. */
+export function isFtsAvailable(db: D1Database): boolean {
+  return ftsAvailableDbs.has(db as unknown as object);
+}
 
 const BOOTSTRAP_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS settings (
@@ -187,6 +210,7 @@ const BOOTSTRAP_STATEMENTS = [
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     access_token_hash TEXT NOT NULL UNIQUE,
     refresh_token_hash TEXT UNIQUE,
+    previous_refresh_token_hash TEXT,
     client_id TEXT NOT NULL,
     client_name TEXT NOT NULL,
     scope TEXT NOT NULL,
@@ -199,6 +223,8 @@ const BOOTSTRAP_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_expires ON mcp_oauth_codes(expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_active ON mcp_oauth_tokens(revoked_at, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_client_active ON mcp_oauth_tokens(client_id, revoked_at, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_prev_rt ON mcp_oauth_tokens(previous_refresh_token_hash) WHERE previous_refresh_token_hash IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS admin_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL UNIQUE,
@@ -213,6 +239,85 @@ const BOOTSTRAP_STATEMENTS = [
     revoked_at TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_admin_sessions_active ON admin_sessions(revoked_at, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_sessions_lookup ON admin_sessions(revoked_at, expires_at, last_used_at DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(transaction_date DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_order_id ON transactions(order_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_bank_code ON transactions(bank_code)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_type_date_id ON transactions(transaction_type, transaction_date DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_bank_type_date ON transactions(bank_code, transaction_type, transaction_date DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_acc_date ON transactions(bank_code, account_number, transaction_date DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_acc_bal_date ON transactions(bank_code, account_number, transaction_date DESC, id DESC) WHERE balance_after IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_date_cover ON transactions(transaction_date, transaction_type, bank_code, account_number, amount)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_wh_status ON transactions(webhook_status)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_dedupe_v2 ON transactions(bank_code, transaction_type, amount, order_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_ref ON transactions(reference_code) WHERE reference_code IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_events_received_at ON inbound_events(received_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_events_status_id ON inbound_events(status, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_events_channel_status_id ON inbound_events(channel, status, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_deliveries_tx ON webhook_deliveries(transaction_id, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_deliveries_retry ON webhook_deliveries(status, next_attempt_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_deliveries_created ON webhook_deliveries(created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_links_pending_expires ON payment_links(expires_at) WHERE status = 'pending' AND expires_at IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window ON auth_rate_limits(window_start)`,
+  `CREATE TABLE IF NOT EXISTS tx_global_stats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    total_count INTEGER NOT NULL DEFAULT 0,
+    wh_success_count INTEGER NOT NULL DEFAULT 0,
+    wh_failed_count INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TRIGGER IF NOT EXISTS trg_tx_stats_ai AFTER INSERT ON transactions BEGIN
+    INSERT OR IGNORE INTO tx_global_stats (id, total_count, wh_success_count, wh_failed_count) VALUES (1, 0, 0, 0);
+    UPDATE tx_global_stats
+    SET total_count = total_count + 1,
+        wh_success_count = wh_success_count + CASE WHEN NEW.webhook_status = 'success' THEN 1 ELSE 0 END,
+        wh_failed_count = wh_failed_count + CASE WHEN NEW.webhook_status IN ('failed', 'dead', 'partial') THEN 1 ELSE 0 END
+    WHERE id = 1;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_tx_stats_ad AFTER DELETE ON transactions BEGIN
+    UPDATE tx_global_stats
+    SET total_count = MAX(0, total_count - 1),
+        wh_success_count = MAX(0, wh_success_count - CASE WHEN OLD.webhook_status = 'success' THEN 1 ELSE 0 END),
+        wh_failed_count = MAX(0, wh_failed_count - CASE WHEN OLD.webhook_status IN ('failed', 'dead', 'partial') THEN 1 ELSE 0 END)
+    WHERE id = 1;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_tx_stats_au_wh AFTER UPDATE OF webhook_status ON transactions
+  WHEN OLD.webhook_status IS NOT NEW.webhook_status BEGIN
+    UPDATE tx_global_stats
+    SET wh_success_count = MAX(0, wh_success_count
+          - CASE WHEN OLD.webhook_status = 'success' THEN 1 ELSE 0 END
+          + CASE WHEN NEW.webhook_status = 'success' THEN 1 ELSE 0 END),
+        wh_failed_count = MAX(0, wh_failed_count
+          - CASE WHEN OLD.webhook_status IN ('failed', 'dead', 'partial') THEN 1 ELSE 0 END
+          + CASE WHEN NEW.webhook_status IN ('failed', 'dead', 'partial') THEN 1 ELSE 0 END)
+    WHERE id = 1;
+  END`,
+];
+
+const FTS_BOOTSTRAP_STATEMENTS = [
+  `CREATE VIRTUAL TABLE IF NOT EXISTS transactions_fts USING fts5(
+    order_id,
+    reference_code,
+    account_number,
+    sender_name,
+    description,
+    content='transactions',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+  )`,
+  `CREATE TRIGGER IF NOT EXISTS trg_transactions_fts_ai AFTER INSERT ON transactions BEGIN
+    INSERT INTO transactions_fts(rowid, order_id, reference_code, account_number, sender_name, description)
+    VALUES (NEW.id, NEW.order_id, NEW.reference_code, NEW.account_number, NEW.sender_name, NEW.description);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_transactions_fts_ad AFTER DELETE ON transactions BEGIN
+    INSERT INTO transactions_fts(transactions_fts, rowid, order_id, reference_code, account_number, sender_name, description)
+    VALUES ('delete', OLD.id, OLD.order_id, OLD.reference_code, OLD.account_number, OLD.sender_name, OLD.description);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_transactions_fts_au AFTER UPDATE OF order_id, reference_code, account_number, sender_name, description ON transactions BEGIN
+    INSERT INTO transactions_fts(transactions_fts, rowid, order_id, reference_code, account_number, sender_name, description)
+    VALUES ('delete', OLD.id, OLD.order_id, OLD.reference_code, OLD.account_number, OLD.sender_name, OLD.description);
+    INSERT INTO transactions_fts(rowid, order_id, reference_code, account_number, sender_name, description)
+    VALUES (NEW.id, NEW.order_id, NEW.reference_code, NEW.account_number, NEW.sender_name, NEW.description);
+  END`,
 ];
 
 const LOGIN_WINDOW_SEC = 15 * 60;
@@ -269,8 +374,27 @@ export async function clearLoginFailures(db: D1Database, ip: string): Promise<vo
 }
 
 export async function ensureSchema(db: D1Database): Promise<void> {
-  if (initializedDbs.has(db as unknown as object)) return;
+  const dbKey = db as unknown as object;
+  if (initializedDbs.has(dbKey)) return;
+
+  // Ensure older mcp_oauth_tokens tables have previous_refresh_token_hash before creating idx_mcp_oauth_tokens_prev_rt
+  const oauthInfo = await db.prepare('PRAGMA table_info(mcp_oauth_tokens)').all<{ name: string }>();
+  if (oauthInfo.results.length > 0 && !oauthInfo.results.some((r) => String(r.name) === 'previous_refresh_token_hash')) {
+    await db.prepare('ALTER TABLE mcp_oauth_tokens ADD COLUMN previous_refresh_token_hash TEXT').run();
+  }
+
   await db.batch(BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
+
+  let ftsOk = false;
+  try {
+    await db.batch(FTS_BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
+    ftsOk = true;
+    ftsAvailableDbs.add(dbKey);
+  } catch {
+    // Exotic SQLite shim lacking FTS5: fall back to escaped LIKE transparently
+    ftsOk = false;
+  }
+
   // Migrate older databases that created payment_links prior to 0004
   const { results } = await db.prepare('PRAGMA table_info(payment_links)').all<{ name: string }>();
   const cols = new Set(results.map((r) => String(r.name)));
@@ -280,7 +404,42 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   if (!cols.has('items_json')) {
     await db.prepare("ALTER TABLE payment_links ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'").run();
   }
-  initializedDbs.add(db as unknown as object);
+
+  const [ftsFlagRes, statsRowRes] = await db.batch([
+    db.prepare("SELECT value FROM settings WHERE key = 'fts_v1_ready'"),
+    db.prepare('SELECT id FROM tx_global_stats WHERE id = 1'),
+  ]);
+  const ftsReady = String((ftsFlagRes.results[0] as { value?: string } | undefined)?.value || '') === '1';
+  const hasStatsRow = statsRowRes.results.length > 0;
+
+  const initFollowups: D1PreparedStatement[] = [];
+  if (!hasStatsRow) {
+    initFollowups.push(
+      db.prepare(
+        `INSERT OR IGNORE INTO tx_global_stats (id, total_count, wh_success_count, wh_failed_count)
+         SELECT 1, COUNT(*),
+           COALESCE(SUM(CASE WHEN webhook_status = 'success' THEN 1 ELSE 0 END), 0),
+           COALESCE(SUM(CASE WHEN webhook_status IN ('failed', 'dead', 'partial') THEN 1 ELSE 0 END), 0)
+         FROM transactions`,
+      ),
+    );
+  }
+  if (ftsOk && !ftsReady) {
+    initFollowups.push(
+      db.prepare("INSERT INTO transactions_fts(transactions_fts) VALUES('rebuild')"),
+      db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES ('fts_v1_ready', '1', ?)
+           ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+        )
+        .bind(new Date().toISOString()),
+    );
+  }
+  if (initFollowups.length > 0) {
+    await db.batch(initFollowups);
+  }
+
+  initializedDbs.add(dbKey);
 }
 
 function parseOrderItems(raw: unknown): OrderLineItem[] {
@@ -484,17 +643,46 @@ export async function markGeneratedAdminPasswordClaimed(db: D1Database): Promise
     .prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
     .bind('generated_admin_password_claimed', 'true', new Date().toISOString())
     .run();
+  invalidateSettingsCache(db);
 }
 
 /** Admin password and session key: env -> custom PBKDF2 hash -> generated once in D1. */
 export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<RuntimeSecrets> {
   await ensureSchema(db);
+  const dbKey = db as unknown as object;
+  const envSig = getEnvSignature(env);
+  const nowMs = Date.now();
+  const cachedByEnv = secretsCache.get(dbKey);
+  const cachedEntry = cachedByEnv?.get(envSig);
+  if (cachedEntry && nowMs < cachedEntry.expiresAt) {
+    return cachedEntry.value;
+  }
+
   const envAdmin = env.ADMIN_PASSWORD?.trim() || '';
   const envSession = env.SESSION_SECRET?.trim() || '';
-  const baseSecret = envSession || (await getOrCreateInternalSessionSecret(db));
+
+  const { results } = await db
+    .prepare(
+      `SELECT key, value FROM settings WHERE key IN (
+        'internal_session_secret',
+        'admin_password_hash',
+        'generated_admin_password',
+        'generated_admin_password_claimed'
+      )`,
+    )
+    .all<{ key: string; value: string }>();
+  const map = new Map<string, string>();
+  for (const r of results) map.set(r.key, r.value);
+
+  let baseSecret = envSession || map.get('internal_session_secret')?.trim() || '';
+  if (!baseSecret) {
+    baseSecret = await getOrCreateInternalSessionSecret(db);
+  }
+
+  let resolved: RuntimeSecrets;
   if (envAdmin) {
     const passDigest = await sha256Hex(`admin-pass-bind:${envAdmin}`);
-    return {
+    resolved = {
       adminPassword: envAdmin,
       adminPasswordHash: null,
       passwordSource: 'env',
@@ -502,41 +690,45 @@ export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<R
       adminPasswordGenerated: false,
       adminPasswordClaimed: false,
     };
+  } else {
+    const customHash = map.get('admin_password_hash')?.trim() || '';
+    if (customHash) {
+      const passDigest = await sha256Hex(`admin-pass-bind:${customHash}`);
+      resolved = {
+        adminPassword: '__custom_hash__',
+        adminPasswordHash: customHash,
+        passwordSource: 'custom',
+        sessionSecret: `${baseSecret}:${passDigest}`,
+        adminPasswordGenerated: false,
+        adminPasswordClaimed: true,
+      };
+    } else {
+      let adminPassword = map.get('generated_admin_password')?.trim() || '';
+      if (!adminPassword) {
+        adminPassword = await readOrCreateSetting(db, 'generated_admin_password', () =>
+          generateRandomSecret('pp_', 12),
+        );
+      }
+      const claimedRow = map.get('generated_admin_password_claimed');
+      const passDigest = await sha256Hex(`admin-pass-bind:${adminPassword}`);
+      resolved = {
+        adminPassword,
+        adminPasswordHash: null,
+        passwordSource: 'generated',
+        sessionSecret: `${baseSecret}:${passDigest}`,
+        adminPasswordGenerated: true,
+        adminPasswordClaimed: claimedRow === 'true',
+      };
+    }
   }
 
-  const customHashRow = await db
-    .prepare('SELECT value FROM settings WHERE key = ?')
-    .bind('admin_password_hash')
-    .first<string>('value');
-  const customHash = customHashRow?.trim() || '';
-  if (customHash) {
-    const passDigest = await sha256Hex(`admin-pass-bind:${customHash}`);
-    return {
-      adminPassword: '__custom_hash__',
-      adminPasswordHash: customHash,
-      passwordSource: 'custom',
-      sessionSecret: `${baseSecret}:${passDigest}`,
-      adminPasswordGenerated: false,
-      adminPasswordClaimed: true,
-    };
+  let mapForDb = cachedByEnv;
+  if (!mapForDb) {
+    mapForDb = new Map();
+    secretsCache.set(dbKey, mapForDb);
   }
-
-  const adminPassword = await readOrCreateSetting(db, 'generated_admin_password', () =>
-    generateRandomSecret('pp_', 12),
-  );
-  const claimedRow = await db
-    .prepare('SELECT value FROM settings WHERE key = ?')
-    .bind('generated_admin_password_claimed')
-    .first<string>('value');
-  const passDigest = await sha256Hex(`admin-pass-bind:${adminPassword}`);
-  return {
-    adminPassword,
-    adminPasswordHash: null,
-    passwordSource: 'generated',
-    sessionSecret: `${baseSecret}:${passDigest}`,
-    adminPasswordGenerated: true,
-    adminPasswordClaimed: claimedRow === 'true',
-  };
+  mapForDb.set(envSig, { value: resolved, expiresAt: Date.now() + CACHE_TTL_MS });
+  return resolved;
 }
 
 export async function verifyAdminPasswordInput(
@@ -580,6 +772,7 @@ export async function updateCustomAdminPassword(
       .bind('generated_admin_password_claimed', 'true', now),
     db.prepare('DELETE FROM settings WHERE key = ?').bind('generated_admin_password'),
   ]);
+  invalidateSettingsCache(db);
 }
 
 export function resolveAllowedAdminEmails(settings: AppSettings, env: Env): string[] {
@@ -602,6 +795,15 @@ export function resolveGoogleClientId(settings: AppSettings, env: Env): string {
 
 export async function getSettings(db: D1Database, env: Env): Promise<AppSettings> {
   await ensureSchema(db);
+  const dbKey = db as unknown as object;
+  const envSig = getEnvSignature(env);
+  const nowMs = Date.now();
+  const cachedByEnv = settingsCache.get(dbKey);
+  const cachedEntry = cachedByEnv?.get(envSig);
+  if (cachedEntry && nowMs < cachedEntry.expiresAt) {
+    return cachedEntry.value;
+  }
+
   const { results } = await db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>();
   const map = new Map<string, string>();
   for (const r of results) map.set(r.key, r.value);
@@ -609,25 +811,44 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
   const now = new Date().toISOString();
   let apiKey = map.get('ingest_api_key');
   let hmacSecret = map.get('ingest_hmac_secret');
+  let staffToken = map.get('staff_viewer_token');
+  let mcpApiKey = map.get('mcp_api_key');
 
+  const missingDefaults: Array<[string, string]> = [];
   if (!apiKey) {
     apiKey = env.INGEST_SECRET?.trim() || generateRandomSecret('pp_live_', 16);
-    await db
-      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
-      .bind('ingest_api_key', apiKey, now)
-      .run();
-    const stored = await db.prepare('SELECT value FROM settings WHERE key = ?').bind('ingest_api_key').first<string>('value');
-    if (stored) apiKey = stored;
+    missingDefaults.push(['ingest_api_key', apiKey]);
   }
-
   if (!hmacSecret) {
     hmacSecret = env.INGEST_SECRET?.trim() || generateRandomSecret('whsec_', 16);
-    await db
-      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
-      .bind('ingest_hmac_secret', hmacSecret, now)
-      .run();
-    const stored = await db.prepare('SELECT value FROM settings WHERE key = ?').bind('ingest_hmac_secret').first<string>('value');
-    if (stored) hmacSecret = stored;
+    missingDefaults.push(['ingest_hmac_secret', hmacSecret]);
+  }
+  if (!staffToken) {
+    staffToken = generateRandomSecret('stf_', 16);
+    missingDefaults.push(['staff_viewer_token', staffToken]);
+  }
+  if (!mcpApiKey) {
+    mcpApiKey = generateRandomSecret('mcp_live_', 16);
+    missingDefaults.push(['mcp_api_key', mcpApiKey]);
+  }
+
+  if (missingDefaults.length > 0) {
+    await db.batch(
+      missingDefaults.map(([k, v]) =>
+        db.prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').bind(k, v, now),
+      ),
+    );
+    const keyList = missingDefaults.map(() => '?').join(', ');
+    const reread = await db
+      .prepare(`SELECT key, value FROM settings WHERE key IN (${keyList})`)
+      .bind(...missingDefaults.map(([k]) => k))
+      .all<{ key: string; value: string }>();
+    for (const r of reread.results) {
+      if (r.key === 'ingest_api_key' && r.value) apiKey = r.value;
+      if (r.key === 'ingest_hmac_secret' && r.value) hmacSecret = r.value;
+      if (r.key === 'staff_viewer_token' && r.value) staffToken = r.value;
+      if (r.key === 'mcp_api_key' && r.value) mcpApiKey = r.value;
+    }
   }
 
   const prefixes = map.has('order_prefixes')
@@ -638,37 +859,9 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     ? parseJsonArray(map.get('allowed_email_senders'))
     : [...DEFAULT_AUTHORIZED_EMAIL_SENDERS];
 
-  let staffToken = map.get('staff_viewer_token');
-  if (!staffToken) {
-    staffToken = generateRandomSecret('stf_', 16);
-    await db
-      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
-      .bind('staff_viewer_token', staffToken, now)
-      .run();
-    const storedStaff = await db
-      .prepare('SELECT value FROM settings WHERE key = ?')
-      .bind('staff_viewer_token')
-      .first<string>('value');
-    if (storedStaff) staffToken = storedStaff;
-  }
-
   const staffAllowedBanks = map.has('staff_allowed_banks')
     ? parseJsonArray(map.get('staff_allowed_banks')).map((s) => s.toUpperCase())
     : [];
-
-  let mcpApiKey = map.get('mcp_api_key');
-  if (!mcpApiKey) {
-    mcpApiKey = generateRandomSecret('mcp_live_', 16);
-    await db
-      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
-      .bind('mcp_api_key', mcpApiKey, now)
-      .run();
-    const storedMcp = await db
-      .prepare('SELECT value FROM settings WHERE key = ?')
-      .bind('mcp_api_key')
-      .first<string>('value');
-    if (storedMcp) mcpApiKey = storedMcp;
-  }
 
   const billPrefix = sanitizeBillPrefix(map.get('bill_prefix'), 'HD');
   const rawBillMode = map.get('bill_seq_mode');
@@ -722,7 +915,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     ? normalizeEmailItems(parseJsonArray(map.get('admin_allowed_emails'))).valid
     : [];
 
-  return {
+  const resolvedSettings: AppSettings = {
     ingest_api_key: apiKey,
     ingest_hmac_secret: hmacSecret,
     order_prefixes: prefixes.length > 0 ? prefixes : ['DH', billPrefix],
@@ -768,6 +961,14 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     inbound_email_address: map.get('inbound_email_address') ?? '',
     email_backup_forward_to: map.get('email_backup_forward_to') ?? '',
   };
+
+  let mapForDb = cachedByEnv;
+  if (!mapForDb) {
+    mapForDb = new Map();
+    settingsCache.set(dbKey, mapForDb);
+  }
+  mapForDb.set(envSig, { value: resolvedSettings, expiresAt: Date.now() + CACHE_TTL_MS });
+  return resolvedSettings;
 }
 
 export async function updateSettings(
@@ -1060,6 +1261,7 @@ export async function updateSettings(
           .bind(k, v, now),
       ),
     );
+    invalidateSettingsCache(db);
   }
 
   return getSettings(db, env);
@@ -1089,7 +1291,29 @@ function vnDateEndUtcIso(ymd: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-function buildTransactionWhere(filters: TransactionQueryFilters): { whereSql: string; params: unknown[] } {
+/** Extract safe FTS5 prefix-AND query tokens (length >= 2) or return null to fall back to LIKE. */
+export function buildFtsMatchQuery(rawSearch: string): string | null {
+  const trimmed = rawSearch.trim();
+  if (trimmed.length <= 1) return null;
+  // Short masked suffixes (e.g. ***1234, xxx8899, XX1234) need substring LIKE matching
+  if (/^[xX*_-]+\d{2,6}$/.test(trimmed)) return null;
+  const rawTokens = trimmed.match(/[\p{L}\p{N}_-]+/gu);
+  if (!rawTokens || rawTokens.length === 0) return null;
+  const tokens: string[] = [];
+  for (const tok of rawTokens) {
+    const core = tok.replace(/[_-]+/g, '');
+    if (core.length < 2) continue;
+    const clean = tok.replace(/"/g, '');
+    if (clean) tokens.push(`"${clean}"*`);
+    if (tokens.length >= 10) break;
+  }
+  return tokens.length > 0 ? tokens.join(' AND ') : null;
+}
+
+export function buildTransactionWhere(
+  filters: TransactionQueryFilters,
+  useFts = false,
+): { whereSql: string; params: unknown[] } {
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -1120,9 +1344,19 @@ function buildTransactionWhere(filters: TransactionQueryFilters): { whereSql: st
     params.push(endIso);
   }
   if (filters.search?.trim()) {
-    const like = `%${filters.search.trim()}%`;
-    clauses.push('(order_id LIKE ? OR description LIKE ? OR account_number LIKE ? OR reference_code LIKE ? OR sender_name LIKE ?)');
-    params.push(like, like, like, like, like);
+    const rawSearch = filters.search.trim();
+    const ftsQuery = useFts ? buildFtsMatchQuery(rawSearch) : null;
+    if (ftsQuery) {
+      clauses.push('id IN (SELECT rowid FROM transactions_fts WHERE transactions_fts MATCH ?)');
+      params.push(ftsQuery);
+    } else {
+      const escaped = rawSearch.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const like = `%${escaped}%`;
+      clauses.push(
+        "(order_id LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR account_number LIKE ? ESCAPE '\\' OR reference_code LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')",
+      );
+      params.push(like, like, like, like, like);
+    }
   }
 
   return {
@@ -1139,20 +1373,24 @@ export async function listTransactions(
   const page = Math.max(1, Number(filters.page || 1));
   const limit = Math.min(200, Math.max(1, Number(filters.limit || 30)));
   const offset = (page - 1) * limit;
-  const { whereSql, params } = buildTransactionWhere(filters);
+  const { whereSql, params } = buildTransactionWhere(filters, ftsAvailableDbs.has(db as unknown as object));
 
-  const countRow = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM transactions ${whereSql}`)
-    .bind(...params)
-    .first<{ cnt: number }>();
+  const countStmt =
+    whereSql === ''
+      ? db.prepare('SELECT total_count AS cnt FROM tx_global_stats WHERE id = 1')
+      : db.prepare(`SELECT COUNT(*) AS cnt FROM transactions ${whereSql}`).bind(...params);
 
-  const { results } = await db
-    .prepare(`SELECT * FROM transactions ${whereSql} ORDER BY transaction_date DESC, id DESC LIMIT ? OFFSET ?`)
-    .bind(...params, limit, offset)
-    .all<Record<string, unknown>>();
+  const dataStmt = db
+    .prepare(
+      `SELECT ${TX_SUMMARY_COLUMNS} FROM transactions ${whereSql} ORDER BY transaction_date DESC, id DESC LIMIT ? OFFSET ?`,
+    )
+    .bind(...params, limit, offset);
+
+  const [countRes, dataRes] = await db.batch([countStmt, dataStmt]);
+  const countRow = countRes.results[0] as { cnt?: number } | undefined;
 
   return {
-    data: results.map(mapTransactionRow),
+    data: (dataRes.results as Record<string, unknown>[]).map(mapTransactionRow),
     total: Number(countRow?.cnt || 0),
     page,
     limit,
@@ -1174,9 +1412,9 @@ export async function getTransactionDetail(db: D1Database, id: number): Promise<
 
 export async function exportTransactionsCsv(db: D1Database, filters: TransactionQueryFilters): Promise<string> {
   await ensureSchema(db);
-  const { whereSql, params } = buildTransactionWhere(filters);
+  const { whereSql, params } = buildTransactionWhere(filters, ftsAvailableDbs.has(db as unknown as object));
   const { results } = await db
-    .prepare(`SELECT * FROM transactions ${whereSql} ORDER BY transaction_date DESC, id DESC LIMIT 5000`)
+    .prepare(`SELECT ${TX_SUMMARY_COLUMNS} FROM transactions ${whereSql} ORDER BY transaction_date DESC, id DESC LIMIT 5000`)
     .bind(...params)
     .all<Record<string, unknown>>();
 
@@ -1237,6 +1475,65 @@ function getVietnamDateString(date: Date): string {
   return vn.toISOString().slice(0, 10);
 }
 
+function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
+  return {
+    id: Number(r.id),
+    bank_code: String(r.bank_code),
+    bank_bin: String(r.bank_bin),
+    bank_name: String(r.bank_name),
+    account_number: String(r.account_number),
+    account_holder: String(r.account_holder),
+    default_prefix: String(r.default_prefix || 'DH'),
+    is_default: Boolean(Number(r.is_default)),
+    created_at: String(r.created_at || ''),
+  };
+}
+
+function resolveAccountSummaryEntry(
+  accSummaryMap: Map<string, AccountBalanceSummary>,
+  rawBankCode: string,
+  rawAccountNumber: string | null | undefined,
+  fallbackBankName?: string | null,
+): { key: string; entry: AccountBalanceSummary } {
+  const code = String(rawBankCode || 'OTHER').toUpperCase();
+  const rawAcc = String(rawAccountNumber || '').trim();
+  const maskedSuffix = rawAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
+
+  let targetKey: string | undefined;
+  if (rawAcc) {
+    const exactKey = `${code}::${rawAcc}`;
+    if (accSummaryMap.has(exactKey)) {
+      targetKey = exactKey;
+    } else if (maskedSuffix) {
+      for (const [k, item] of accSummaryMap.entries()) {
+        if (item.bank_code.toUpperCase() === code && item.account_number.endsWith(maskedSuffix)) {
+          targetKey = k;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!targetKey) {
+    targetKey = `${code}::${rawAcc || 'DEFAULT'}`;
+    if (!accSummaryMap.has(targetKey)) {
+      accSummaryMap.set(targetKey, {
+        bank_code: code,
+        bank_name: fallbackBankName?.trim() || findBank(code)?.shortName || code,
+        account_number: rawAcc || 'Chưa rõ STK',
+        account_holder: null,
+        latest_balance: null,
+        today_credit: 0,
+        today_debit: 0,
+        today_count: 0,
+        last_tx_at: null,
+      });
+    }
+  }
+
+  return { key: targetKey, entry: accSummaryMap.get(targetKey)! };
+}
+
 export async function getDashboardSummary(db: D1Database): Promise<DashboardSummary> {
   await ensureSchema(db);
   const now = new Date();
@@ -1245,68 +1542,67 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
   const sevenDaysYmd = getVietnamDateString(sevenDaysAgo);
   const sevenDaysStartIso = vnDateStartUtcIso(sevenDaysYmd) || `${sevenDaysYmd}T00:00:00.000Z`;
 
-  const [totalRow, activeWhRow, recentRows, weekRows, confirmationRows, savedAccounts, txAccRows] = await Promise.all([
+  const [
+    statsRes,
+    activeWhRes,
+    recentRes,
+    weekAggRes,
+    confirmationRes,
+    savedAccountsRes,
+    lastTxRes,
+    rankedBalRes,
+  ] = await db.batch([
+    db.prepare('SELECT total_count, wh_success_count, wh_failed_count FROM tx_global_stats WHERE id = 1'),
+    db.prepare('SELECT COUNT(*) AS cnt FROM webhooks WHERE is_active = 1'),
+    db.prepare(`SELECT ${TX_SUMMARY_COLUMNS} FROM transactions ORDER BY transaction_date DESC, id DESC LIMIT 10`),
     db
       .prepare(
         `SELECT
-          COUNT(*) AS total_count,
-          SUM(CASE WHEN webhook_status = 'success' THEN 1 ELSE 0 END) AS wh_ok,
-          SUM(CASE WHEN webhook_status IN ('failed', 'dead', 'partial') THEN 1 ELSE 0 END) AS wh_fail
-         FROM transactions`,
+          substr(datetime(transaction_date, '+7 hours'), 1, 10) AS vn_day,
+          transaction_type,
+          bank_code,
+          COALESCE(account_number, '') AS acc_num,
+          SUM(amount) AS total_amt,
+          COUNT(*) AS tx_cnt
+         FROM transactions
+         WHERE transaction_date >= ?
+         GROUP BY vn_day, transaction_type, bank_code, acc_num`,
       )
-      .first<Record<string, unknown>>(),
-    db.prepare('SELECT COUNT(*) AS cnt FROM webhooks WHERE is_active = 1').first<{ cnt: number }>(),
-    db.prepare('SELECT * FROM transactions ORDER BY transaction_date DESC, id DESC LIMIT 10').all<Record<string, unknown>>(),
-    db
-      .prepare('SELECT amount, transaction_type, transaction_date FROM transactions WHERE transaction_date >= ?')
-      .bind(sevenDaysStartIso)
-      .all<{ amount: number; transaction_type: string; transaction_date: string }>(),
-    db
-      .prepare("SELECT * FROM inbound_events WHERE status = 'forward_confirmation' ORDER BY id DESC LIMIT 5")
-      .all<InboundEventRecord>(),
-    listBankAccounts(db),
-    db
-      .prepare(
-        'SELECT bank_code, bank_name, account_number, balance_after, transaction_date, transaction_type, amount FROM transactions ORDER BY transaction_date DESC, id DESC LIMIT 400',
+      .bind(sevenDaysStartIso),
+    db.prepare(
+      `SELECT id, channel, external_event_id, status, sender, recipient, subject, preview, payload_json, error_message, transaction_id, received_at, processed_at
+       FROM inbound_events
+       WHERE status = 'forward_confirmation'
+       ORDER BY id DESC LIMIT 5`,
+    ),
+    db.prepare('SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC'),
+    db.prepare(
+      'SELECT bank_code, account_number, MAX(transaction_date) AS last_tx_at FROM transactions GROUP BY bank_code, account_number',
+    ),
+    db.prepare(
+      `WITH ranked_bal AS (
+        SELECT bank_code, account_number, bank_name, balance_after, transaction_date,
+          ROW_NUMBER() OVER (PARTITION BY bank_code, account_number ORDER BY transaction_date DESC, id DESC) AS rn
+        FROM transactions
+        WHERE balance_after IS NOT NULL
       )
-      .all<{
-        bank_code: string;
-        bank_name: string;
-        account_number: string | null;
-        balance_after: number | null;
-        transaction_date: string;
-        transaction_type: string;
-        amount: number;
-      }>(),
+      SELECT bank_code, account_number, bank_name, balance_after, transaction_date
+      FROM ranked_bal
+      WHERE rn = 1`,
+    ),
   ]);
+
+  const totalRow = statsRes.results[0] as
+    | { total_count?: number; wh_success_count?: number; wh_failed_count?: number }
+    | undefined;
+  const activeWhRow = activeWhRes.results[0] as { cnt?: number } | undefined;
+  const savedAccounts = (savedAccountsRes.results as Record<string, unknown>[]).map(mapBankAccountRow);
+  const recentTxs = (recentRes.results as Record<string, unknown>[]).map(mapTransactionRow);
 
   const seriesMap = new Map<string, { date: string; credit: number; debit: number; count: number }>();
   for (let i = 6; i >= 0; i--) {
     const d = getVietnamDateString(new Date(now.getTime() - i * 24 * 3600 * 1000));
     seriesMap.set(d, { date: d, credit: 0, debit: 0, count: 0 });
-  }
-
-  let todayCredit = 0;
-  let todayDebit = 0;
-  let todayCount = 0;
-
-  for (const r of weekRows.results) {
-    const parsedDate = new Date(r.transaction_date);
-    const dayStr = Number.isNaN(parsedDate.getTime())
-      ? String(r.transaction_date).slice(0, 10)
-      : getVietnamDateString(parsedDate);
-    const bucket = seriesMap.get(dayStr);
-    const amt = Number(r.amount || 0);
-    if (bucket) {
-      if (r.transaction_type === 'debit') bucket.debit += amt;
-      else bucket.credit += amt;
-      bucket.count += 1;
-    }
-    if (dayStr === todayVn) {
-      if (r.transaction_type === 'debit') todayDebit += amt;
-      else todayCredit += amt;
-      todayCount += 1;
-    }
   }
 
   const accSummaryMap = new Map<string, AccountBalanceSummary>();
@@ -1325,65 +1621,85 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     });
   }
 
-  for (const r of txAccRows.results) {
-    const code = String(r.bank_code || 'OTHER').toUpperCase();
-    const rawAcc = (r.account_number || '').trim();
-    const maskedSuffix = rawAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
-
-    let targetKey: string | undefined;
-    if (rawAcc) {
-      const exactKey = `${code}::${rawAcc}`;
-      if (accSummaryMap.has(exactKey)) {
-        targetKey = exactKey;
-      } else if (maskedSuffix) {
-        for (const [k, item] of accSummaryMap.entries()) {
-          if (item.bank_code.toUpperCase() === code && item.account_number.endsWith(maskedSuffix)) {
-            targetKey = k;
-            break;
-          }
-        }
-      }
-    }
-
-    if (!targetKey) {
-      targetKey = `${code}::${rawAcc || 'DEFAULT'}`;
-      if (!accSummaryMap.has(targetKey)) {
-        accSummaryMap.set(targetKey, {
-          bank_code: code,
-          bank_name: r.bank_name || code,
-          account_number: rawAcc || 'Chưa rõ STK',
-          account_holder: null,
-          latest_balance: null,
-          today_credit: 0,
-          today_debit: 0,
-          today_count: 0,
-          last_tx_at: null,
-        });
-      }
-    }
-
-    const entry = accSummaryMap.get(targetKey)!;
-    if (entry.last_tx_at === null) {
-      entry.last_tx_at = r.transaction_date;
-    }
-    if (entry.latest_balance === null && r.balance_after !== null && r.balance_after !== undefined) {
-      entry.latest_balance = Number(r.balance_after);
-    }
-
-    const parsedDate = new Date(r.transaction_date);
-    const dayStr = Number.isNaN(parsedDate.getTime())
-      ? String(r.transaction_date).slice(0, 10)
-      : getVietnamDateString(parsedDate);
-    if (dayStr === todayVn) {
-      const amt = Number(r.amount || 0);
-      if (r.transaction_type === 'debit') entry.today_debit += amt;
-      else entry.today_credit += amt;
-      entry.today_count += 1;
+  // Fallback bank_name lookup from recent transactions
+  const recentBankNameByCode = new Map<string, string>();
+  for (const tx of recentTxs) {
+    const code = tx.bank_code.toUpperCase();
+    if (!recentBankNameByCode.has(code) && tx.bank_name) {
+      recentBankNameByCode.set(code, tx.bank_name);
     }
   }
 
-  const whOk = Number(totalRow?.wh_ok || 0);
-  const whFail = Number(totalRow?.wh_fail || 0);
+  for (const r of lastTxRes.results as Array<{ bank_code: string; account_number: string | null; last_tx_at: string }>) {
+    const code = String(r.bank_code || 'OTHER').toUpperCase();
+    const { entry } = resolveAccountSummaryEntry(
+      accSummaryMap,
+      code,
+      r.account_number,
+      recentBankNameByCode.get(code),
+    );
+    if (!entry.last_tx_at || (r.last_tx_at && r.last_tx_at > entry.last_tx_at)) {
+      entry.last_tx_at = r.last_tx_at;
+    }
+  }
+
+  const latestBalanceDates = new Map<string, string>();
+  for (const r of rankedBalRes.results as Array<{
+    bank_code: string;
+    account_number: string | null;
+    bank_name: string | null;
+    balance_after: number | null;
+    transaction_date: string;
+  }>) {
+    if (r.balance_after === null || r.balance_after === undefined) continue;
+    const { key, entry } = resolveAccountSummaryEntry(accSummaryMap, r.bank_code, r.account_number, r.bank_name);
+    const prevBalDate = latestBalanceDates.get(key);
+    if (!prevBalDate || r.transaction_date > prevBalDate) {
+      latestBalanceDates.set(key, r.transaction_date);
+      entry.latest_balance = Number(r.balance_after);
+    }
+  }
+
+  let todayCredit = 0;
+  let todayDebit = 0;
+  let todayCount = 0;
+
+  for (const r of weekAggRes.results as Array<{
+    vn_day: string;
+    transaction_type: string;
+    bank_code: string;
+    acc_num: string;
+    total_amt: number;
+    tx_cnt: number;
+  }>) {
+    const amt = Number(r.total_amt || 0);
+    const cnt = Number(r.tx_cnt || 0);
+    const bucket = seriesMap.get(r.vn_day);
+    if (bucket) {
+      if (r.transaction_type === 'debit') bucket.debit += amt;
+      else bucket.credit += amt;
+      bucket.count += cnt;
+    }
+    if (r.vn_day === todayVn) {
+      if (r.transaction_type === 'debit') todayDebit += amt;
+      else todayCredit += amt;
+      todayCount += cnt;
+
+      const code = String(r.bank_code || 'OTHER').toUpperCase();
+      const { entry } = resolveAccountSummaryEntry(
+        accSummaryMap,
+        code,
+        r.acc_num,
+        recentBankNameByCode.get(code),
+      );
+      if (r.transaction_type === 'debit') entry.today_debit += amt;
+      else entry.today_credit += amt;
+      entry.today_count += cnt;
+    }
+  }
+
+  const whOk = Number(totalRow?.wh_success_count || 0);
+  const whFail = Number(totalRow?.wh_failed_count || 0);
   const whDenom = whOk + whFail;
   const successRate = whDenom > 0 ? Math.round((whOk / whDenom) * 100) : 100;
 
@@ -1397,8 +1713,8 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     webhook_success_rate: successRate,
     active_webhooks_count: Number(activeWhRow?.cnt || 0),
     daily_series: Array.from(seriesMap.values()),
-    pending_confirmations: confirmationRows.results,
-    recent_transactions: recentRows.results.map(mapTransactionRow),
+    pending_confirmations: (confirmationRes.results as Record<string, unknown>[]).map((r) => mapInboundRow(r, true)),
+    recent_transactions: recentTxs,
     account_summaries: Array.from(accSummaryMap.values()),
   };
 }
@@ -1612,17 +1928,7 @@ export async function listBankAccounts(db: D1Database): Promise<BankAccountRecor
   const { results } = await db
     .prepare('SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC')
     .all<Record<string, unknown>>();
-  return results.map((r) => ({
-    id: Number(r.id),
-    bank_code: String(r.bank_code),
-    bank_bin: String(r.bank_bin),
-    bank_name: String(r.bank_name),
-    account_number: String(r.account_number),
-    account_holder: String(r.account_holder),
-    default_prefix: String(r.default_prefix || 'DH'),
-    is_default: Boolean(Number(r.is_default)),
-    created_at: String(r.created_at || ''),
-  }));
+  return results.map(mapBankAccountRow);
 }
 
 export function mapPaymentLinkRow(row: Record<string, unknown>): PaymentLinkRecord {
@@ -1775,13 +2081,21 @@ export async function getPublicPaymentLinkBySlug(
   settings?: AppSettings,
 ): Promise<PublicPaymentCheckout | null> {
   await ensureSchema(db);
-  await expireOverduePaymentLinks(db);
   const row = await db
     .prepare('SELECT * FROM payment_links WHERE slug = ?')
     .bind(slug.trim().toLowerCase())
     .first<Record<string, unknown>>();
   if (!row) return null;
   const link = mapPaymentLinkRow(row);
+  const nowIso = new Date().toISOString();
+  if (link.status === 'pending' && link.expires_at && link.expires_at < nowIso) {
+    await db
+      .prepare("UPDATE payment_links SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'")
+      .bind(nowIso, link.id)
+      .run();
+    link.status = 'expired';
+    link.updated_at = nowIso;
+  }
   const remaining =
     link.expected_amount > 0 ? Math.max(0, link.expected_amount - link.paid_amount) : 0;
   return {
@@ -1833,33 +2147,39 @@ export async function reconcilePaymentLinkForTransaction(
   if (tx.transaction_type !== 'credit' || tx.amount <= 0) return null;
   await ensureSchema(db);
 
-  let matchedRow: Record<string, unknown> | null = null;
+  let matchedLinkId: number | null = null;
   if (tx.order_id?.trim()) {
-    matchedRow = await db
+    const row = await db
       .prepare(
-        "SELECT * FROM payment_links WHERE UPPER(order_code) = UPPER(?) AND status IN ('pending', 'underpaid', 'expired') LIMIT 1",
+        "SELECT id, order_code FROM payment_links WHERE order_code = ? AND status IN ('pending', 'underpaid', 'expired') LIMIT 1",
       )
-      .bind(tx.order_id.trim())
-      .first<Record<string, unknown>>();
+      .bind(tx.order_id.trim().toUpperCase())
+      .first<{ id: number; order_code: string }>();
+    if (row) matchedLinkId = Number(row.id);
   }
 
-  if (!matchedRow && tx.description?.trim()) {
-    const { results } = await db
-      .prepare("SELECT * FROM payment_links WHERE status IN ('pending', 'underpaid', 'expired') ORDER BY id DESC LIMIT 100")
-      .all<Record<string, unknown>>();
-    for (const candidate of results) {
-      const code = String(candidate.order_code || '').trim();
-      if (!code) continue;
-      const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`\\b${escaped}\\b`, 'i').test(tx.description)) {
-        matchedRow = candidate;
-        break;
+  if (matchedLinkId === null && tx.description?.trim()) {
+    const upperDesc = tx.description.toUpperCase();
+    const tokenSet = new Set<string>();
+    for (const tok of upperDesc.match(/[A-Z0-9_-]+/g) || []) tokenSet.add(tok);
+    for (const tok of upperDesc.match(/[A-Z0-9_]+/g) || []) tokenSet.add(tok);
+
+    if (tokenSet.size > 0) {
+      const { results } = await db
+        .prepare("SELECT id, order_code FROM payment_links WHERE status IN ('pending', 'underpaid', 'expired') ORDER BY id DESC LIMIT 100")
+        .all<{ id: number; order_code: string }>();
+      for (const candidate of results) {
+        const code = String(candidate.order_code || '').trim().toUpperCase();
+        if (code && tokenSet.has(code)) {
+          matchedLinkId = Number(candidate.id);
+          break;
+        }
       }
     }
   }
 
-  if (!matchedRow) return null;
-  const linkId = Number(matchedRow.id);
+  if (matchedLinkId === null) return null;
+  const linkId = matchedLinkId;
   const roundedAmount = Math.round(tx.amount);
   const nowIso = new Date().toISOString();
 
@@ -1951,7 +2271,7 @@ export async function listSepayApiTransactions(
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const limit = Math.min(200, Math.max(1, Number(params.limit || 50)));
   const { results } = await db
-    .prepare(`SELECT * FROM transactions ${whereSql} ORDER BY id DESC LIMIT ?`)
+    .prepare(`SELECT ${TX_SUMMARY_COLUMNS} FROM transactions ${whereSql} ORDER BY id DESC LIMIT ?`)
     .bind(...bindings, limit)
     .all<Record<string, unknown>>();
   return results.map(mapTransactionRow);
@@ -1965,11 +2285,11 @@ export async function listStaffCreditTransactions(
   await ensureSchema(db);
   const capped = Math.min(100, Math.max(1, limit));
   const normalizedBanks = allowedBanks.map((b) => b.trim().toUpperCase()).filter(Boolean);
-  let sql = "SELECT * FROM transactions WHERE transaction_type = 'credit'";
+  let sql = `SELECT ${TX_SUMMARY_COLUMNS} FROM transactions WHERE transaction_type = 'credit'`;
   const bindings: unknown[] = [];
 
   if (normalizedBanks.length > 0) {
-    sql += ` AND UPPER(bank_code) IN (${normalizedBanks.map(() => '?').join(', ')})`;
+    sql += ` AND bank_code IN (${normalizedBanks.map(() => '?').join(', ')})`;
     bindings.push(...normalizedBanks);
   }
   sql += ' ORDER BY transaction_date DESC, id DESC LIMIT ?';
@@ -2113,25 +2433,38 @@ export async function createAdminSessionRecord(
   };
 }
 
+export async function validateTrackedAdminSessionWithTouch(
+  db: D1Database,
+  sessionId: string,
+  rawToken: string,
+): Promise<{ active: boolean; needsTouch: boolean }> {
+  await ensureSchema(db);
+  const cleanId = (sessionId || '').trim();
+  if (!cleanId || !rawToken) return { active: false, needsTouch: false };
+  const tokenHash = await sha256Hex(rawToken);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const row = await db
+    .prepare(
+      `SELECT id, last_used_at FROM admin_sessions
+       WHERE session_id = ? AND session_token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+       LIMIT 1`,
+    )
+    .bind(cleanId, tokenHash, nowIso)
+    .first<{ id: number; last_used_at: string | null }>();
+  if (!row) return { active: false, needsTouch: false };
+  const lastUsedMs = row.last_used_at ? Date.parse(row.last_used_at) : NaN;
+  const needsTouch = !Number.isFinite(lastUsedMs) || nowMs - lastUsedMs >= 60_000;
+  return { active: true, needsTouch };
+}
+
 export async function validateTrackedAdminSession(
   db: D1Database,
   sessionId: string,
   rawToken: string,
 ): Promise<boolean> {
-  await ensureSchema(db);
-  const cleanId = (sessionId || '').trim();
-  if (!cleanId || !rawToken) return false;
-  const tokenHash = await sha256Hex(rawToken);
-  const nowIso = new Date().toISOString();
-  const row = await db
-    .prepare(
-      `SELECT id FROM admin_sessions
-       WHERE session_id = ? AND session_token_hash = ? AND revoked_at IS NULL AND expires_at > ?
-       LIMIT 1`,
-    )
-    .bind(cleanId, tokenHash, nowIso)
-    .first<{ id: number }>();
-  return Boolean(row);
+  const { active } = await validateTrackedAdminSessionWithTouch(db, sessionId, rawToken);
+  return active;
 }
 
 export async function touchAdminSession(db: D1Database, sessionId: string): Promise<void> {
@@ -2162,15 +2495,87 @@ export async function listActiveAdminSessions(
   return results.map((row) => mapAdminSessionRow(row, currentSessionId));
 }
 
-export async function revokeAdminSessionById(db: D1Database, id: number): Promise<boolean> {
+export async function revokeAdminSessionByIdWithInfo(
+  db: D1Database,
+  id: number,
+): Promise<{ revoked: boolean; sessionId: string | null }> {
   await ensureSchema(db);
-  if (!Number.isInteger(id) || id <= 0) return false;
+  if (!Number.isInteger(id) || id <= 0) return { revoked: false, sessionId: null };
   const nowIso = new Date().toISOString();
-  const res = await db
-    .prepare('UPDATE admin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
-    .bind(nowIso, id)
-    .run();
-  return Number(res.meta.changes || 0) > 0;
+  const [selectRes, updateRes] = await db.batch([
+    db.prepare('SELECT session_id FROM admin_sessions WHERE id = ? AND revoked_at IS NULL').bind(id),
+    db.prepare('UPDATE admin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').bind(nowIso, id),
+  ]);
+  const revoked = Number(updateRes.meta.changes || 0) > 0;
+  const firstRow = selectRes.results[0] as { session_id?: string } | undefined;
+  const sessionId = revoked && firstRow?.session_id ? String(firstRow.session_id) : null;
+  return { revoked, sessionId };
+}
+
+export async function revokeAdminSessionById(db: D1Database, id: number): Promise<boolean> {
+  const { revoked } = await revokeAdminSessionByIdWithInfo(db, id);
+  return revoked;
+}
+
+/** Revoke active Google admin sessions globally or outside allowedEmails, returning revoked session_ids. */
+export async function revokeGoogleAdminSessions(
+  db: D1Database,
+  allowedEmails: string[] | null,
+): Promise<string[]> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  const cleanAllowed = Array.isArray(allowedEmails)
+    ? Array.from(new Set(allowedEmails.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)))
+    : [];
+
+  let selectSql = "SELECT session_id FROM admin_sessions WHERE auth_method = 'google' AND revoked_at IS NULL";
+  let updateSql = "UPDATE admin_sessions SET revoked_at = ? WHERE auth_method = 'google' AND revoked_at IS NULL";
+  const filterParams: unknown[] = [];
+
+  if (cleanAllowed.length > 0) {
+    const placeholders = cleanAllowed.map(() => '?').join(', ');
+    const emailClause = ` AND (user_email IS NULL OR LOWER(user_email) NOT IN (${placeholders}))`;
+    selectSql += emailClause;
+    updateSql += emailClause;
+    filterParams.push(...cleanAllowed);
+  }
+
+  const [selectRes, updateRes] = await db.batch([
+    db.prepare(selectSql).bind(...filterParams),
+    db.prepare(updateSql).bind(nowIso, ...filterParams),
+  ]);
+  if (Number(updateRes.meta.changes || 0) === 0) return [];
+  return (selectRes.results as Array<{ session_id?: string }>)
+    .map((r) => String(r.session_id || ''))
+    .filter(Boolean);
+}
+
+/** Clean up expired OAuth codes, stale login rate limits, and expired/revoked tokens/sessions older than 7 days. */
+export async function pruneExpiredAuthArtifacts(db: D1Database): Promise<void> {
+  await ensureSchema(db);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const nowSec = Math.floor(nowMs / 1000);
+  const cutoff7dIso = new Date(nowMs - 7 * 24 * 3600 * 1000).toISOString();
+
+  await db.batch([
+    db.prepare('DELETE FROM mcp_oauth_codes WHERE expires_at < ?').bind(nowIso),
+    db.prepare('DELETE FROM auth_rate_limits WHERE window_start < ?').bind(nowSec - LOGIN_WINDOW_SEC * 2),
+    db
+      .prepare(
+        `DELETE FROM mcp_oauth_tokens
+         WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
+            OR (expires_at < ? AND (refresh_expires_at IS NULL OR refresh_expires_at < ?))`,
+      )
+      .bind(cutoff7dIso, cutoff7dIso, cutoff7dIso),
+    db
+      .prepare(
+        `DELETE FROM admin_sessions
+         WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
+            OR expires_at < ?`,
+      )
+      .bind(cutoff7dIso, cutoff7dIso),
+  ]);
 }
 
 export async function revokeAdminSessionBySessionId(db: D1Database, sessionId: string): Promise<boolean> {

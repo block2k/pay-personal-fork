@@ -15,6 +15,7 @@ import {
   getTransactionDetail,
   mapTransactionRow,
   reconcilePaymentLinkForTransaction,
+  TX_SUMMARY_COLUMNS,
 } from './db';
 import { dispatchWebhooksForTransaction } from './dispatcher';
 import type { Env } from './env';
@@ -345,12 +346,14 @@ async function commitParsedTransaction(params: {
   }
 
   const txId = Number(txInsert.meta.last_row_id);
-  await db
-    .prepare("UPDATE inbound_events SET status = 'processed', transaction_id = ?, processed_at = ? WHERE id = ?")
-    .bind(txId, nowIso, eventRowId)
-    .run();
+  const [, createdTxRes] = await db.batch([
+    db
+      .prepare("UPDATE inbound_events SET status = 'processed', transaction_id = ?, processed_at = ? WHERE id = ?")
+      .bind(txId, nowIso, eventRowId),
+    db.prepare(`SELECT ${TX_SUMMARY_COLUMNS} FROM transactions WHERE id = ?`).bind(txId),
+  ]);
 
-  const createdRow = await db.prepare('SELECT * FROM transactions WHERE id = ?').bind(txId).first<Record<string, unknown>>();
+  const createdRow = createdTxRes.results[0] as Record<string, unknown> | undefined;
   const createdTx = createdRow ? mapTransactionRow(createdRow) : null;
 
   if (createdTx) {
@@ -361,24 +364,35 @@ async function commitParsedTransaction(params: {
     const dispatchPromise = dispatchWebhooksForTransaction(db, createdTx, settings, allowLocal);
     if (waitUntil) {
       waitUntil(dispatchPromise);
-    } else {
-      await dispatchPromise;
+      const fastTx: TransactionRecord = { ...createdTx, deliveries: [] };
+      waitUntil(
+        broadcastRealtimeTransaction(
+          env,
+          fastTx,
+          settings.staff_allowed_banks,
+          settings.staff_viewer_enabled,
+        ),
+      );
+      return {
+        status: 'processed',
+        message: 'Đã ghi nhận giao dịch và kích hoạt webhook',
+        duplicate: false,
+        event_id: eventRowId,
+        transaction: fastTx,
+        parsed,
+      };
     }
+    await dispatchPromise;
   }
 
   const refreshedTx = await getTransactionDetail(db, txId);
   if (refreshedTx) {
-    const rtPromise = broadcastRealtimeTransaction(
+    await broadcastRealtimeTransaction(
       env,
       refreshedTx,
       settings.staff_allowed_banks,
       settings.staff_viewer_enabled,
     );
-    if (waitUntil) {
-      waitUntil(rtPromise);
-    } else {
-      await rtPromise;
-    }
   }
   return {
     status: 'processed',
