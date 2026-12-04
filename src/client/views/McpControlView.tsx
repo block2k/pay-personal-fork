@@ -6,6 +6,8 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -362,6 +364,7 @@ export function McpControlView({
     DEFAULT_CHATGPT_REDIRECT_URIS.join('\n'),
   );
   const [creatingClient, setCreatingClient] = useState(false);
+  const [showManualOauthClients, setShowManualOauthClients] = useState(false);
   const [createdClientSecretInfo, setCreatedClientSecretInfo] = useState<{
     client_id: string;
     client_name: string;
@@ -1214,7 +1217,7 @@ export function McpControlView({
                       <strong>ChatGPT Desktop App:</strong> Vào <strong>Settings &rarr; MCP servers &rarr; Add server</strong> &rarr; chọn <strong>Streamable HTTP</strong> &rarr; dán <code className="mono">{mcpUrl}</code> &rarr; bấm <strong>Authenticate</strong>.
                     </li>
                     <li>
-                      Đăng nhập bằng mật khẩu quản trị trên màn hình OAuth 2.1 và chọn quyền <strong>Chỉ đọc</strong> hoặc <strong>Đọc &amp; Cấu hình</strong>.
+                      ChatGPT tự động đăng ký client qua OAuth 2.1 (DCR) &mdash; <strong>không cần tạo Client ID / Client Secret thủ công</strong>. Khi màn hình xác nhận (<code className="mono">/oauth/authorize</code>) mở lên, chỉ cần nhập mật khẩu quản trị và chọn quyền <strong>Chỉ đọc</strong> hoặc <strong>Đọc &amp; Cấu hình</strong>, phiên kết nối sẽ tự hiện ở mục <strong>Phiên OAuth 2.1 đang kết nối</strong> bên dưới.
                     </li>
                   </ol>
                 </div>
@@ -1311,6 +1314,93 @@ export function McpControlView({
           </div>
         </section>
       </div>
+
+      {/* Connected OAuth 2.1 Sessions Manager */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Phiên OAuth 2.1 đang kết nối ({oauthSessions.length})</h2>
+            <p className="panel-sub">
+              Danh sách ứng dụng ChatGPT / Codex đã đăng nhập qua OAuth 2.1 + PKCE. Thu hồi ngay nếu ngừng sử dụng thiết bị.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void loadOauthSessions()}
+            disabled={loadingSessions}
+          >
+            <RefreshCw size={13} className={loadingSessions ? 'spin-icon' : ''} aria-hidden="true" />
+            <span>Làm mới phiên</span>
+          </button>
+        </div>
+
+        <div className="panel-body">
+          {oauthSessions.length === 0 ? (
+            <div className="empty-state" style={{ padding: '24px 16px' }}>
+              <div className="empty-state-icon" aria-hidden="true">
+                <KeyRound size={18} />
+              </div>
+              <h3>Chưa có ứng dụng OAuth 2.1 nào kết nối</h3>
+              <p style={{ marginBottom: 0 }}>
+                Khi bạn kết nối qua ChatGPT Web, ChatGPT App hoặc Codex CLI bằng OAuth 2.1, phiên đang hoạt động sẽ hiển thị tại đây để bạn kiểm soát và thu hồi 1 chạm.
+              </p>
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Ứng dụng / Client</th>
+                    <th>Phạm vi quyền</th>
+                    <th>Kết nối lúc</th>
+                    <th>Dùng gần nhất</th>
+                    <th className="align-right">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {oauthSessions.map((session) => {
+                    const canWrite = hasWriteScope(session.scope);
+                    const isRevoking = revokingSessionId === session.id;
+                    return (
+                      <tr key={session.id}>
+                        <td>
+                          <div style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>{session.client_name}</div>
+                          <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
+                            {session.client_id}
+                          </div>
+                        </td>
+                        <td>
+                          <span className={canWrite ? 'badge badge-brand' : 'badge badge-success'}>
+                            {canWrite ? 'Đọc & Ghi' : 'Chỉ đọc'}
+                          </span>
+                        </td>
+                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                          {formatSessionDate(session.created_at)}
+                        </td>
+                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                          {formatSessionDate(session.last_used_at)}
+                        </td>
+                        <td className="align-right">
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={isRevoking}
+                            onClick={() => void handleRevokeOauthSession(session.id)}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            <span>{isRevoking ? 'Đang thu hồi...' : 'Thu hồi'}</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Tool Groups (Context & Token Optimization) */}
       <section className="panel">
@@ -1412,24 +1502,51 @@ export function McpControlView({
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2>Custom GPT Actions (/openapi.json) &amp; Quản lý OAuth Clients</h2>
+            <h2>Tích hợp nâng cao: Custom GPT Actions (/openapi.json) &amp; OAuth Clients thủ công</h2>
             <p className="panel-sub">
-              Tạo OpenAPI Action cho Custom GPT hoặc các hệ thống tích hợp OAuth 2.1 không hỗ trợ Dynamic Client Registration.
+              Chỉ dùng cho OpenAPI Actions hoặc ứng dụng không hỗ trợ OAuth 2.1 tự động. Kết nối ChatGPT MCP tự động không cần tạo Client tại đây.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={loadingClients}
-            onClick={() => void loadOauthClients()}
-          >
-            <RefreshCw size={13} className={loadingClients ? 'spin-icon' : ''} aria-hidden="true" />
-            <span>Làm mới Clients</span>
-          </button>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="badge badge-neutral">{oauthClients.length} client</span>
+            {showManualOauthClients && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={loadingClients}
+                onClick={() => void loadOauthClients()}
+              >
+                <RefreshCw size={13} className={loadingClients ? 'spin-icon' : ''} aria-hidden="true" />
+                <span>Làm mới Clients</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={showManualOauthClients}
+              onClick={() => setShowManualOauthClients((v) => !v)}
+            >
+              {showManualOauthClients ? (
+                <>
+                  <ChevronUp size={13} aria-hidden="true" />
+                  <span>Thu gọn</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown size={13} aria-hidden="true" />
+                  <span>Mở cấu hình nâng cao</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
-        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="form-grid">
+        {showManualOauthClients && (
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="flat-well" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', padding: '10px 12px', lineHeight: 1.55 }}>
+              Lưu ý: ChatGPT Web / App (MCP) tự đăng ký client qua <code className="mono">/oauth/register</code> và xác nhận trực tiếp trên <code className="mono">/oauth/authorize</code> — bạn không cần tạo Client thủ công ở khung này. Nếu đã lỡ tạo Client thử nghiệm, bạn có thể xoá ở bảng bên dưới.
+            </div>
+            <div className="form-grid">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="field">
                 <span className="field-label">OpenAPI Schema URL (dán vào Import from URL trong GPT Actions)</span>
@@ -1637,94 +1754,8 @@ export function McpControlView({
               </div>
             )}
           </div>
-        </div>
-      </section>
-
-      {/* Connected OAuth 2.1 Sessions Manager */}
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Phiên OAuth 2.1 đang kết nối ({oauthSessions.length})</h2>
-            <p className="panel-sub">
-              Danh sách ứng dụng ChatGPT / Codex đã đăng nhập qua OAuth 2.1 + PKCE. Thu hồi ngay nếu ngừng sử dụng thiết bị.
-            </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void loadOauthSessions()}
-            disabled={loadingSessions}
-          >
-            <RefreshCw size={13} className={loadingSessions ? 'spin-icon' : ''} aria-hidden="true" />
-            <span>Làm mới phiên</span>
-          </button>
-        </div>
-
-        <div className="panel-body">
-          {oauthSessions.length === 0 ? (
-            <div className="empty-state" style={{ padding: '24px 16px' }}>
-              <div className="empty-state-icon" aria-hidden="true">
-                <KeyRound size={18} />
-              </div>
-              <h3>Chưa có ứng dụng OAuth 2.1 nào kết nối</h3>
-              <p style={{ marginBottom: 0 }}>
-                Khi bạn kết nối qua ChatGPT Web, ChatGPT App hoặc Codex CLI bằng OAuth 2.1, phiên đang hoạt động sẽ hiển thị tại đây để bạn kiểm soát và thu hồi 1 chạm.
-              </p>
-            </div>
-          ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Ứng dụng / Client</th>
-                    <th>Phạm vi quyền</th>
-                    <th>Kết nối lúc</th>
-                    <th>Dùng gần nhất</th>
-                    <th className="align-right">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {oauthSessions.map((session) => {
-                    const canWrite = hasWriteScope(session.scope);
-                    const isRevoking = revokingSessionId === session.id;
-                    return (
-                      <tr key={session.id}>
-                        <td>
-                          <div style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>{session.client_name}</div>
-                          <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                            {session.client_id}
-                          </div>
-                        </td>
-                        <td>
-                          <span className={canWrite ? 'badge badge-brand' : 'badge badge-success'}>
-                            {canWrite ? 'Đọc & Ghi' : 'Chỉ đọc'}
-                          </span>
-                        </td>
-                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
-                          {formatSessionDate(session.created_at)}
-                        </td>
-                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
-                          {formatSessionDate(session.last_used_at)}
-                        </td>
-                        <td className="align-right">
-                          <button
-                            type="button"
-                            className="btn btn-danger btn-sm"
-                            disabled={isRevoking}
-                            onClick={() => void handleRevokeOauthSession(session.id)}
-                          >
-                            <Trash2 size={13} aria-hidden="true" />
-                            <span>{isRevoking ? 'Đang thu hồi...' : 'Thu hồi'}</span>
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+        )}
       </section>
 
       {/* Live 3-Widget MCP Apps Previewer */}
