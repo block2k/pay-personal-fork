@@ -9,7 +9,9 @@ function isNeverCachedPath(pathname) {
     pathname.startsWith('/userapi/') ||
     pathname.startsWith('/mcp') ||
     pathname.startsWith('/cdn-cgi/') ||
-    pathname.startsWith('/pay/')
+    pathname.startsWith('/pay/') ||
+    pathname === '/img' ||
+    pathname === '/qr.png'
   );
 }
 

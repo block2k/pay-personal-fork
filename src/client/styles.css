@@ -4096,3 +4096,278 @@ dialog.modal-box {
     max-height: 460px;
   }
 }
+
+/* ─── Public Checkout: Itemized Breakdown & Bank App Deeplinks ───────────── */
+.checkout-items-card {
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.checkout-items-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ink-secondary);
+  margin-bottom: 8px;
+}
+
+.checkout-items-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.checkout-items-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-align: left;
+  padding: 0 0 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.checkout-items-table td {
+  padding: 7px 0;
+  border-bottom: 1px dashed var(--border-subtle);
+  vertical-align: top;
+}
+
+.checkout-items-table tr:last-child td {
+  border-bottom: none;
+}
+
+.checkout-item-unit {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.checkout-items-summary {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.checkout-items-summary > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.checkout-pinned-app {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border-subtle));
+  margin-bottom: 14px;
+}
+
+.checkout-tip-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.checkout-deeplinks {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+}
+
+.checkout-deeplinks-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 700;
+  margin-bottom: 10px;
+}
+
+.deeplink-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.deeplink-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.deeplink-btn:hover {
+  border-color: var(--accent);
+}
+
+.deeplink-btn.is-pinned {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+}
+
+.deeplink-btn img {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.deeplink-btn-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deeplink-autofill-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.deeplink-drawer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.input-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.input-search-wrap svg {
+  position: absolute;
+  left: 11px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.input-search-wrap .input {
+  padding-left: 32px;
+}
+
+/* ─── VietQR Studio Template Picker & Halftone Controls ─────────────────── */
+.qr-studio-tpl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.qr-studio-tpl-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.qr-studio-tpl-btn strong {
+  font-size: 13px;
+}
+
+.qr-studio-tpl-btn span {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.qr-studio-tpl-btn.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+}
+
+.halftone-panel {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+}
+
+.preset-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.preset-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.preset-del-btn:hover {
+  color: var(--danger);
+}
+
+.studio-png-frame {
+  padding: 12px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+
+@media (min-width: 960px) {
+  .studio-preview-sticky {
+    position: sticky;
+    top: 76px;
+    align-self: start;
+  }
+}
+
+@media (max-width: 480px) {
+  .deeplink-grid {
+    grid-template-columns: 1fr;
+  }
+}

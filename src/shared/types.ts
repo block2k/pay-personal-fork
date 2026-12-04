@@ -122,6 +122,12 @@ export interface BankAccountRecord {
 
 export type PaymentLinkStatus = 'pending' | 'underpaid' | 'paid' | 'overpaid' | 'expired' | 'cancelled';
 
+export interface OrderLineItem {
+  name: string;
+  qty: number;
+  price: number;
+}
+
 export interface PaymentLinkRecord {
   id: number;
   slug: string;
@@ -130,6 +136,8 @@ export interface PaymentLinkRecord {
   customer_name: string | null;
   expected_amount: number;
   paid_amount: number;
+  discount: number;
+  items: OrderLineItem[];
   status: PaymentLinkStatus;
   bank_code: string;
   bank_bin: string;
@@ -151,6 +159,8 @@ export interface PublicPaymentCheckout {
   expected_amount: number;
   paid_amount: number;
   remaining_amount: number;
+  discount: number;
+  items: OrderLineItem[];
   status: PaymentLinkStatus;
   bank_code: string;
   bank_bin: string;
@@ -160,6 +170,42 @@ export interface PublicPaymentCheckout {
   expires_at: string | null;
   paid_at: string | null;
   app_title: string;
+  shop_phone?: string;
+  shop_address?: string;
+  receipt_footer?: string;
+  receipt_logo?: string;
+  receipt_style?: ReceiptStyleConfig;
+}
+
+export type QrStudioTemplate = 'sepay' | 'standee' | 'compact' | 'qronly' | 'halftone';
+export type HalftoneDitherMethod = 'floyd' | 'atkinson' | 'bayer' | 'threshold';
+export type HalftoneColorMode = 'custom' | 'bank' | 'photo';
+
+export interface HalftonePreset {
+  preset_id: string;
+  name: string;
+  grid_w: number;
+  dither: HalftoneDitherMethod;
+  contrast: number;
+  brightness: number;
+  color_mode: HalftoneColorMode;
+  fg: string;
+  bg: string;
+  bits_pack: string;
+  rgb_pack?: string;
+  created_at: string;
+}
+
+export interface CounterOrderDraft {
+  order_code: string;
+  title: string;
+  customer_name?: string;
+  bank_code: string;
+  account_number: string;
+  account_holder: string;
+  amount: number;
+  discount?: number;
+  items?: OrderLineItem[];
 }
 
 export interface AccountBalanceSummary {
@@ -256,6 +302,7 @@ export interface AppSettings {
   catalog_preset_items: CatalogItem[];
   receipt_logo: string;
   receipt_style: ReceiptStyleConfig;
+  halftone_presets: HalftonePreset[];
   mcp_enabled: boolean;
   mcp_allow_write: boolean;
   mcp_api_key: string;

@@ -25,7 +25,7 @@ import {
   Download,
   WifiOff,
 } from 'lucide-react';
-import type { EdgeCapabilities, TransactionRecord } from '../shared/types';
+import type { CounterOrderDraft, EdgeCapabilities, TransactionRecord } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../shared/vn-speech';
 import { api, setOnUnauthorized } from './api';
@@ -182,6 +182,7 @@ function WorkspaceShell() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inspectTxId, setInspectTxId] = useState<number | null>(null);
   const [printTx, setPrintTx] = useState<TransactionRecord | null>(null);
+  const [counterDraft, setCounterDraft] = useState<CounterOrderDraft | null>(null);
   const [lastRealtimeTx, setLastRealtimeTx] = useState<TransactionRecord | null>(null);
   const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
   const [refreshTick, setRefreshTick] = useState(0);
@@ -643,6 +644,8 @@ function WorkspaceShell() {
                 refreshTrigger={refreshTick}
                 realtimeStatus={realtimeStatus}
                 lastRealtimeTx={lastRealtimeTx}
+                initialOrder={counterDraft}
+                onConsumeInitialOrder={() => setCounterDraft(null)}
                 onPrintTransaction={openPrintForTransaction}
                 onOpenSettings={openSettings}
               />
@@ -662,7 +665,13 @@ function WorkspaceShell() {
                 appTitle={appTitle}
                 refreshTrigger={refreshTick}
                 initialTransaction={printTx}
+                lastRealtimeTx={lastRealtimeTx}
                 onClearInitialTransaction={() => setPrintTx(null)}
+                onPushToCounterQr={(draft) => {
+                  setCounterDraft(draft);
+                  navigate('qrdisplay');
+                }}
+                onNavigateToOrders={() => navigate('orders')}
                 onOpenSettings={openSettings}
               />
             )}

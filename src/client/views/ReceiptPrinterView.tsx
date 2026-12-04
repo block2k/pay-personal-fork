@@ -2,15 +2,20 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode';
 import {
   Check,
+  CheckCircle2,
   Copy,
   Download,
+  ExternalLink,
   FileText,
+  Link2,
+  Monitor,
   Palette,
   Plus,
   Printer,
   Receipt,
   RefreshCw,
   Search,
+  Send,
   Settings,
   ShoppingBag,
   Sparkles,
@@ -20,6 +25,8 @@ import type {
   BankAccountRecord,
   BillSeqMode,
   CatalogItem,
+  CounterOrderDraft,
+  OrderLineItem,
   ReceiptStyleConfig,
   TransactionRecord,
 } from '../../shared/types';
@@ -45,6 +52,10 @@ function normalizeSearchText(raw: string): string {
     .trim();
 }
 
+function normalizeMatchToken(raw: string): string {
+  return normalizeSearchText(raw).replace(/[^a-z0-9]/g, '');
+}
+
 interface BillItem {
   id: string;
   name: string;
@@ -63,13 +74,19 @@ export function ReceiptPrinterView({
   appTitle = 'Pay Personal',
   refreshTrigger = 0,
   initialTransaction,
+  lastRealtimeTx = null,
   onClearInitialTransaction,
+  onPushToCounterQr,
+  onNavigateToOrders,
   onOpenSettings,
 }: {
   appTitle?: string;
   refreshTrigger?: number;
   initialTransaction: TransactionRecord | null;
+  lastRealtimeTx?: TransactionRecord | null;
   onClearInitialTransaction: () => void;
+  onPushToCounterQr?: (draft: CounterOrderDraft) => void;
+  onNavigateToOrders?: () => void;
   onOpenSettings?: (section?: SettingsSection) => void;
 }) {
   const [mode, setMode] = useState<'transaction' | 'custom'>(initialTransaction ? 'transaction' : 'custom');
@@ -93,6 +110,14 @@ export function ReceiptPrinterView({
   }>({ prefix: 'HD', mode: 'date_random', nextSeq: 1 });
   const billInitializedRef = useRef(false);
   const [billNumber, setBillNumber] = useState(() => formatBillCode('HD', 'date_random', 1));
+  const [creatingLink, setCreatingLink] = useState(false);
+  const [createdPayLink, setCreatedPayLink] = useState<{
+    slug: string;
+    order_code: string;
+    url: string;
+    amount: number;
+  } | null>(null);
+  const [realtimeMatchedTx, setRealtimeMatchedTx] = useState<TransactionRecord | null>(null);
   const [customerName, setCustomerName] = useState('Khách lẻ');
   const [items, setItems] = useState<BillItem[]>([
     { id: '1', name: 'Sản phẩm / Dịch vụ 1', qty: 1, price: 150_000 },
@@ -346,13 +371,43 @@ export function ReceiptPrinterView({
     [receiptStyle],
   );
 
+  useEffect(() => {
+    setRealtimeMatchedTx(null);
+    setCreatedPayLink(null);
+  }, [billNumber]);
+
+  useEffect(() => {
+    if (mode !== 'custom' || !lastRealtimeTx || lastRealtimeTx.transaction_type !== 'credit') return;
+    const targetCode = normalizeMatchToken(billNumber);
+    const haystack = normalizeMatchToken(`${lastRealtimeTx.order_id || ''} ${lastRealtimeTx.description || ''}`);
+    const codeHit = targetCode.length >= 3 && haystack.includes(targetCode);
+    const accMatched =
+      !chosenAccount ||
+      !lastRealtimeTx.account_number ||
+      lastRealtimeTx.account_number.includes(chosenAccount.account_number.trim()) ||
+      chosenAccount.account_number.trim().endsWith(lastRealtimeTx.account_number.replace(/^[xX*]+/, ''));
+    const exactAmountHit = grandTotal > 0 && lastRealtimeTx.amount === grandTotal && accMatched;
+    if (codeHit || exactAmountHit) {
+      setRealtimeMatchedTx(lastRealtimeTx);
+      notify(`Đã nhận thanh toán ${formatVND(lastRealtimeTx.amount)} cho đơn ${billNumber}!`);
+    }
+  }, [lastRealtimeTx, mode, billNumber, chosenAccount, grandTotal, notify]);
+
+  const effectiveReceiptStyle = useMemo<ReceiptStyleConfig>(
+    () =>
+      mode === 'custom' && realtimeMatchedTx
+        ? { ...receiptStyle, stamp_label: 'ĐÃ THANH TOÁN' }
+        : receiptStyle,
+    [mode, realtimeMatchedTx, receiptStyle],
+  );
+
   const renderReceiptImageBlob = async (): Promise<Blob> =>
     renderStyledReceiptBlob({
       mode,
       paperSize,
       appTitle,
       shop,
-      style: receiptStyle,
+      style: effectiveReceiptStyle,
       logoDataUrl: receiptLogo,
       activeTx,
       txFormattedDt: txDt,
@@ -367,6 +422,103 @@ export function ReceiptPrinterView({
       chosenAccount,
       billQrDataUrl,
     });
+
+  const handleCreateAndCopyPayLink = async () => {
+    if (!chosenAccount) {
+      notify('Vui lòng thêm tài khoản ngân hàng trong Cài đặt trước khi tạo link', 'error');
+      return;
+    }
+    const cleanItems: OrderLineItem[] = items
+      .filter((it) => it.name.trim())
+      .map((it) => ({
+        name: it.name.trim(),
+        qty: Math.max(1, Math.round(it.qty)),
+        price: Math.max(0, Math.round(it.price)),
+      }));
+    if (grandTotal <= 0 && cleanItems.length === 0) {
+      notify('Vui lòng nhập ít nhất 1 món hoặc số tiền > 0đ', 'error');
+      return;
+    }
+    setCreatingLink(true);
+    try {
+      const summaryTitle =
+        cleanItems.length === 1
+          ? `${cleanItems[0].name}${cleanItems[0].qty > 1 ? ` x${cleanItems[0].qty}` : ''}`
+          : cleanItems.length > 1
+            ? `${cleanItems[0].name} + ${cleanItems.length - 1} món khác`
+            : `Thanh toán hoá đơn ${billNumber}`;
+      const res = await api.createPaymentLink({
+        title: summaryTitle,
+        order_code: billNumber.trim(),
+        customer_name: customerName.trim() || undefined,
+        expected_amount: grandTotal,
+        discount: Math.max(0, Math.round(discount)),
+        items: cleanItems,
+        bank_code: chosenAccount.bank_code,
+        account_number: chosenAccount.account_number,
+        account_holder: chosenAccount.account_holder,
+        expires_in_minutes: 60,
+      });
+      const linkUrl = `${window.location.origin}/pay/${res.data.slug}`;
+      setCreatedPayLink({
+        slug: res.data.slug,
+        order_code: res.data.order_code,
+        url: linkUrl,
+        amount: res.data.expected_amount,
+      });
+      try {
+        await navigator.clipboard.writeText(linkUrl);
+        notify(`Đã tạo Link thu tiền ${res.data.order_code} & sao chép sẵn để gửi Zalo!`);
+      } catch {
+        notify(`Đã tạo Link thu tiền ${res.data.order_code}`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể tạo Link thu tiền', 'error');
+    } finally {
+      setCreatingLink(false);
+    }
+  };
+
+  const handlePushToCounterQr = () => {
+    if (!chosenAccount || !onPushToCounterQr) {
+      notify('Vui lòng chọn tài khoản ngân hàng nhận tiền', 'error');
+      return;
+    }
+    const cleanItems: OrderLineItem[] = items
+      .filter((it) => it.name.trim())
+      .map((it) => ({
+        name: it.name.trim(),
+        qty: Math.max(1, Math.round(it.qty)),
+        price: Math.max(0, Math.round(it.price)),
+      }));
+    onPushToCounterQr({
+      order_code: billNumber.trim() || 'DH01',
+      title: cleanItems[0]?.name || `Hoá đơn ${billNumber}`,
+      customer_name: customerName.trim() || undefined,
+      bank_code: chosenAccount.bank_code,
+      account_number: chosenAccount.account_number,
+      account_holder: chosenAccount.account_holder,
+      amount: grandTotal,
+      discount: Math.max(0, Math.round(discount)),
+      items: cleanItems,
+    });
+  };
+
+  const handleSharePayLinkToZalo = () => {
+    if (!createdPayLink) return;
+    const shareText = `Đơn ${createdPayLink.order_code} - Số tiền ${formatVND(createdPayLink.amount)}. Quý khách mở link sau để quét QR hoặc mở app ngân hàng chuyển khoản tự động:\n${createdPayLink.url}`;
+    if (navigator.share) {
+      void navigator.share({
+        title: `Thanh toán đơn ${createdPayLink.order_code}`,
+        text: shareText,
+        url: createdPayLink.url,
+      }).catch(() => {});
+      return;
+    }
+    void navigator.clipboard?.writeText(shareText).catch(() => {});
+    notify('Đã chép tin nhắn kèm link thanh toán — mở Zalo và dán (Ctrl+V) để gửi khách');
+    window.open('https://chat.zalo.me/', '_blank', 'noopener,noreferrer');
+  };
 
   const handleDownloadReceiptImage = async () => {
     setExportBusy('download');
@@ -753,6 +905,116 @@ export function ReceiptPrinterView({
             </div>
           </section>
 
+          {mode === 'custom' && (
+            <section className="panel" style={{ borderColor: 'color-mix(in srgb, var(--accent) 30%, var(--line))' }}>
+              <div className="panel-header">
+                <div>
+                  <h2>Thu tiền từ xa &amp; QR Quầy</h2>
+                  <p className="panel-sub">
+                    Đồng bộ nguyên danh sách món, giảm giá và mã đơn này sang Link thu tiền cho khách ở xa hoặc lên Màn hình QR Quầy.
+                  </p>
+                </div>
+              </div>
+              <div className="panel-body">
+                {!chosenAccount && (
+                  <div
+                    className="flat-well"
+                    style={{
+                      marginBottom: 10,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      fontSize: 12.5,
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    <span>Cần cấu hình ít nhất 1 tài khoản ngân hàng nhận tiền để tạo Link thu tiền hoặc đẩy QR Quầy.</span>
+                    {onOpenSettings && (
+                      <button type="button" className="btn btn-sm" onClick={() => onOpenSettings('accounts')}>
+                        <Settings size={13} aria-hidden="true" />
+                        <span>Thêm tài khoản →</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={creatingLink || !chosenAccount}
+                    onClick={() => void handleCreateAndCopyPayLink()}
+                  >
+                    <Link2 size={15} aria-hidden="true" />
+                    <span>{creatingLink ? 'Đang tạo Link...' : 'Tạo & Chép Link thu tiền'}</span>
+                  </button>
+                  {onPushToCounterQr && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!chosenAccount}
+                      onClick={handlePushToCounterQr}
+                    >
+                      <Monitor size={15} aria-hidden="true" />
+                      <span>Đẩy ra QR Quầy</span>
+                    </button>
+                  )}
+                </div>
+
+                {createdPayLink && (
+                  <div
+                    className="flat-well"
+                    style={{
+                      marginTop: 12,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="mono" style={{ fontSize: 12.5, fontWeight: 700, wordBreak: 'break-all' }}>
+                        {createdPayLink.url}
+                      </span>
+                      <span className="pill is-ok">{formatVND(createdPayLink.amount)}</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(createdPayLink.url);
+                          notify('Đã chép lại link thanh toán');
+                        }}
+                      >
+                        <Copy size={13} aria-hidden="true" />
+                        <span>Chép Link</span>
+                      </button>
+                      <a
+                        href={createdPayLink.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-sm"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" />
+                        <span>Mở trang khách</span>
+                      </a>
+                      <button type="button" className="btn btn-sm btn-primary" onClick={handleSharePayLinkToZalo}>
+                        <Send size={13} aria-hidden="true" />
+                        <span>Gửi Zalo</span>
+                      </button>
+                      {onNavigateToOrders && (
+                        <button type="button" className="link-btn" onClick={onNavigateToOrders}>
+                          Quản lý Link thu tiền →
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
           <section className="panel">
             <div className="panel-header">
               <div>
@@ -824,6 +1086,12 @@ export function ReceiptPrinterView({
               </p>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              {mode === 'custom' && realtimeMatchedTx && (
+                <span className="pill is-ok" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <CheckCircle2 size={13} aria-hidden="true" />
+                  <span>ĐÃ NHẬN {formatVND(realtimeMatchedTx.amount)}</span>
+                </span>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -839,6 +1107,43 @@ export function ReceiptPrinterView({
               </button>
             </div>
           </div>
+
+          {mode === 'custom' && realtimeMatchedTx && (
+            <div
+              className="no-print"
+              style={{
+                margin: '0 20px 12px',
+                padding: '10px 14px',
+                borderRadius: 12,
+                background: 'color-mix(in srgb, var(--accent) 12%, var(--surface))',
+                border: '1px solid color-mix(in srgb, var(--accent) 45%, var(--border-subtle))',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13.5, color: 'var(--accent)' }}>
+                <CheckCircle2 size={18} aria-hidden="true" />
+                <span>
+                  Tiền vừa về {formatVND(realtimeMatchedTx.amount)} · Hoá đơn đã tự động đóng dấu ĐÃ THANH TOÁN!
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSelectedTx(realtimeMatchedTx);
+                  setSelectedTxId(realtimeMatchedTx.id);
+                  setMode('transaction');
+                }}
+              >
+                <Receipt size={13} aria-hidden="true" />
+                <span>Xem Phiếu thu #{realtimeMatchedTx.id}</span>
+              </button>
+            </div>
+          )}
 
           <div className="receipt-canvas">
             <article
@@ -1004,9 +1309,9 @@ export function ReceiptPrinterView({
                     <div className="r-total-label">TỔNG CỘNG</div>
                     <div className="r-total-val mono">{formatVND(grandTotal)}</div>
                     <div className="r-words">({amountToVietnameseWords(grandTotal)})</div>
-                    {receiptStyle.stamp_label && (
+                    {effectiveReceiptStyle.stamp_label && (
                       <div className="r-stamp-wrap">
-                        <span className="r-stamp-badge">{receiptStyle.stamp_label}</span>
+                        <span className="r-stamp-badge">{effectiveReceiptStyle.stamp_label}</span>
                       </div>
                     )}
                   </div>

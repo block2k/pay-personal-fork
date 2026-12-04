@@ -1,8 +1,45 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { Sparkles, Download, ShieldCheck, QrCode, Copy, Share2, Check, Monitor, Settings } from 'lucide-react';
-import type { BankAccountRecord } from '../../shared/types';
+import {
+  Check,
+  Copy,
+  Download,
+  Image as ImageIcon,
+  Monitor,
+  Palette,
+  QrCode,
+  Save,
+  Send,
+  Settings,
+  Share2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { findBank, VIETQR_BANKS } from '../../shared/banks';
+import {
+  alignmentPatternCenters,
+  buildDefaultHalftoneArtGrid,
+  CANONICAL_HALFTONE_GRID_W,
+  clampDarkRgb,
+  ditherRgbaToHalftone,
+  extractPhotoRgbGrid,
+  getBankBrandRgb,
+  isProtectedQrModule,
+  packDarkBits,
+  packRgbGrid,
+  parseHexRgb,
+  type RgbColor,
+  unpackDarkBits,
+  unpackRgbGrid,
+} from '../../shared/halftone';
+import type {
+  BankAccountRecord,
+  HalftoneColorMode,
+  HalftoneDitherMethod,
+  HalftonePreset,
+  QrStudioTemplate,
+} from '../../shared/types';
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../../shared/vietqr';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
@@ -19,6 +56,18 @@ const QUICK_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
 ];
 
 const POPULAR_BANK_CODES = ['TPB', 'VBA', 'VCB', 'MB', 'ACB', 'TCB', 'BIDV', 'VPB', 'CAKE', 'ICB'] as const;
+
+const STUDIO_TEMPLATES: ReadonlyArray<{
+  id: QrStudioTemplate;
+  name: string;
+  desc: string;
+}> = [
+  { id: 'sepay', name: 'Thẻ SePay', desc: 'Khung ngân hàng chuẩn gửi khách' },
+  { id: 'standee', name: 'Standee Quầy', desc: 'Poster thu ngân rõ nét' },
+  { id: 'compact', name: 'Nhỏ gọn', desc: 'Gọn nhẹ nhúng app & web' },
+  { id: 'qronly', name: 'Chỉ mã QR', desc: 'Tối giản nền trắng sắc nét' },
+  { id: 'halftone', name: 'Halftone Art', desc: 'Nhúng ảnh nghệ thuật chấm hạt' },
+];
 
 export function VietQrView({
   appTitle = 'Pay Personal',
@@ -38,18 +87,39 @@ export function VietQrView({
   const [activePrefix, setActivePrefix] = useState('DH');
   const [amount, setAmount] = useState<number>(100_000);
   const [orderCode, setOrderCode] = useState('DH1024');
+  const [studioTemplate, setStudioTemplate] = useState<QrStudioTemplate>('sepay');
+  const [badgeMode, setBadgeMode] = useState<'vietqr' | 'bank' | 'none' | 'custom'>('vietqr');
+  const [customBadge, setCustomBadge] = useState('PAY');
+
+  // Halftone builder state
+  const [savedPresets, setSavedPresets] = useState<HalftonePreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('');
+  const [dither, setDither] = useState<HalftoneDitherMethod>('floyd');
+  const [contrast, setContrast] = useState<number>(1.25);
+  const [brightness, setBrightness] = useState<number>(0);
+  const [colorMode, setColorMode] = useState<HalftoneColorMode>('custom');
+  const [fgColor, setFgColor] = useState<string>('#0f172a');
+  const [bgColor, setBgColor] = useState<string>('#ffffff');
+  const [uploadedRgba, setUploadedRgba] = useState<Uint8ClampedArray | null>(null);
+  const [presetName, setPresetName] = useState<string>('');
+  const [savingPreset, setSavingPreset] = useState(false);
+
   const [qrPreviewDataUrl, setQrPreviewDataUrl] = useState('');
+  const [halftonePreviewUrl, setHalftonePreviewUrl] = useState('');
+  const [serverImgBust, setServerImgBust] = useState(0);
+  const [serverImgError, setServerImgError] = useState(false);
   const [busyAction, setBusyAction] = useState<'download' | 'copy' | 'share' | null>(null);
   const [copiedImg, setCopiedImg] = useState(false);
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const { notify } = useToast();
 
   const canWebShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
-  const loadAccounts = useCallback(async () => {
+  const loadConfig = useCallback(async () => {
     try {
-      const res = await api.listBankAccounts();
-      const list = Array.isArray(res?.data) ? res.data : [];
+      const [accRes, setRes] = await Promise.all([api.listBankAccounts(), api.getSettings()]);
+      const list = Array.isArray(accRes?.data) ? accRes.data : [];
       setAccounts(list);
       if (list.length > 0 && (!accountNumber || !list.some((a) => a.account_number === accountNumber))) {
         const def = list.find((a) => a.is_default) || list[0];
@@ -59,14 +129,17 @@ export function VietQrView({
         setActivePrefix(def.default_prefix || 'DH');
         setOrderCode(`${def.default_prefix || 'DH'}${Math.floor(1000 + Math.random() * 9000)}`);
       }
+      if (setRes?.data?.halftone_presets) {
+        setSavedPresets(setRes.data.halftone_presets);
+      }
     } catch {
       // non-fatal
     }
   }, [accountNumber]);
 
   useEffect(() => {
-    void loadAccounts();
-  }, [loadAccounts, refreshTrigger]);
+    void loadConfig();
+  }, [loadConfig, refreshTrigger]);
 
   const activeBank = useMemo(
     () => findBank(selectedBankCode) || VIETQR_BANKS[0],
@@ -77,6 +150,23 @@ export function VietQrView({
     () => POPULAR_BANK_CODES.map((c) => findBank(c)).filter((b): b is NonNullable<typeof b> => Boolean(b)),
     [],
   );
+
+  const isOwnedShopAccount = useMemo(
+    () =>
+      accounts.some(
+        (a) =>
+          a.account_number.trim() === accountNumber.trim() &&
+          (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === activeBank.code,
+      ),
+    [accounts, accountNumber, activeBank.code],
+  );
+
+  const resolvedBadgeParam = useMemo(() => {
+    if (badgeMode === 'none') return 'none';
+    if (badgeMode === 'bank') return activeBank.code;
+    if (badgeMode === 'custom') return customBadge.trim().slice(0, 10) || 'VIETQR';
+    return 'VIETQR';
+  }, [badgeMode, activeBank.code, customBadge]);
 
   const emvPayload = useMemo(() => {
     if (!accountNumber.trim()) return '';
@@ -100,7 +190,7 @@ export function VietQrView({
     let cancelled = false;
     void QRCode.toDataURL(emvPayload, {
       margin: 1,
-      width: 224,
+      width: 240,
       color: { dark: '#0b1426', light: '#ffffff' },
     }).then((url) => {
       if (!cancelled) setQrPreviewDataUrl(url);
@@ -109,6 +199,133 @@ export function VietQrView({
       cancelled = true;
     };
   }, [emvPayload]);
+
+  // Compute live local Halftone draft (either from uploaded photo or selected saved preset)
+  const localHalftoneResult = useMemo(() => {
+    const preset = savedPresets.find((p) => p.preset_id === selectedPresetId) || null;
+    if (uploadedRgba) {
+      const darkGrid = ditherRgbaToHalftone(uploadedRgba, CANONICAL_HALFTONE_GRID_W, {
+        dither,
+        contrast,
+        brightness,
+      });
+      const rgbGrid = colorMode === 'photo' ? extractPhotoRgbGrid(uploadedRgba, CANONICAL_HALFTONE_GRID_W) : undefined;
+      return { gridW: CANONICAL_HALFTONE_GRID_W, darkGrid, rgbGrid, preset };
+    }
+    if (preset) {
+      return {
+        gridW: preset.grid_w,
+        darkGrid: unpackDarkBits(preset.bits_pack, preset.grid_w * preset.grid_w),
+        rgbGrid: colorMode === 'photo' ? unpackRgbGrid(preset.rgb_pack, preset.grid_w * preset.grid_w) : undefined,
+        preset,
+      };
+    }
+    return {
+      gridW: CANONICAL_HALFTONE_GRID_W,
+      darkGrid: buildDefaultHalftoneArtGrid(CANONICAL_HALFTONE_GRID_W, { dither, contrast, brightness }),
+      rgbGrid: undefined,
+      preset: null,
+    };
+  }, [uploadedRgba, selectedPresetId, savedPresets, dither, contrast, brightness, colorMode]);
+
+  // Render crisp client Halftone QR dataURL whenever Halftone template + custom photo is active
+  useEffect(() => {
+    if (studioTemplate !== 'halftone' || !emvPayload) {
+      setHalftonePreviewUrl('');
+      return;
+    }
+    try {
+      const qr = QRCode.create(emvPayload, { errorCorrectionLevel: 'H' });
+      const n = qr.modules.size;
+      const modData = qr.modules.data;
+      const sub = 3;
+      const subW = n * sub;
+      const subPx = 4;
+      const modPx = sub * subPx;
+      const quiet = 3 * modPx;
+      const canvasSize = n * modPx + quiet * 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvasSize;
+      canvas.height = canvasSize;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const bgRgb = parseHexRgb(bgColor) ?? ([255, 255, 255] as RgbColor);
+      const fgBase = clampDarkRgb(
+        colorMode === 'bank' ? getBankBrandRgb(activeBank.code) : parseHexRgb(fgColor) ?? [15, 23, 42],
+      );
+      ctx.fillStyle = `rgb(${bgRgb[0]},${bgRgb[1]},${bgRgb[2]})`;
+      ctx.fillRect(0, 0, canvasSize, canvasSize);
+
+      const centers = alignmentPatternCenters(Math.floor(Math.max(0, n - 17) / 4));
+      const { gridW, darkGrid, rgbGrid } = localHalftoneResult;
+
+      for (let my = 0; my < n; my++) {
+        for (let mx = 0; mx < n; mx++) {
+          const qrDark = Boolean(modData[my * n + mx]);
+          const prot = isProtectedQrModule(mx, my, n, centers);
+          for (let sy = 0; sy < sub; sy++) {
+            const gy = my * sub + sy;
+            const srcY = gridW === subW ? gy : Math.min(gridW - 1, Math.floor((gy * gridW) / subW));
+            for (let sx = 0; sx < sub; sx++) {
+              const gx = mx * sub + sx;
+              const srcX = gridW === subW ? gx : Math.min(gridW - 1, Math.floor((gx * gridW) / subW));
+              const srcIdx = srcY * gridW + srcX;
+              const isDark = prot || (sx === 1 && sy === 1) ? qrDark : Boolean(darkGrid[srcIdx]);
+              if (isDark) {
+                const rgb = prot ? fgBase : rgbGrid?.[srcIdx] ?? fgBase;
+                ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+                ctx.fillRect(quiet + mx * modPx + sx * subPx, quiet + my * modPx + sy * subPx, subPx, subPx);
+              }
+            }
+          }
+        }
+      }
+      setHalftonePreviewUrl(canvas.toDataURL('image/png'));
+    } catch {
+      setHalftonePreviewUrl('');
+    }
+  }, [studioTemplate, emvPayload, localHalftoneResult, fgColor, bgColor, colorMode, activeBank.code]);
+
+  const studioImgUrl = useMemo(() => {
+    if (!accountNumber.trim()) return '';
+    const qs = new URLSearchParams();
+    qs.set('bank', activeBank.code);
+    qs.set('acc', accountNumber.trim());
+    if (amount > 0) qs.set('amount', String(Math.round(amount)));
+    if (orderCode.trim()) qs.set('des', orderCode.trim());
+    qs.set('template', studioTemplate);
+    qs.set('badge', resolvedBadgeParam);
+    if (studioTemplate === 'halftone') {
+      qs.set('dither', dither);
+      qs.set('contrast', contrast.toFixed(2));
+      qs.set('brightness', brightness.toFixed(2));
+      qs.set('colormode', colorMode);
+      qs.set('fg', fgColor.replace('#', ''));
+      qs.set('bg', bgColor.replace('#', ''));
+      if (selectedPresetId) qs.set('preset', selectedPresetId);
+    }
+    return `/img?${qs.toString()}`;
+  }, [
+    accountNumber,
+    activeBank.code,
+    amount,
+    orderCode,
+    studioTemplate,
+    resolvedBadgeParam,
+    dither,
+    contrast,
+    brightness,
+    colorMode,
+    fgColor,
+    bgColor,
+    selectedPresetId,
+  ]);
+
+  const fullStudioImgUrl = useMemo(
+    () => (studioImgUrl ? `${window.location.origin}${studioImgUrl}` : ''),
+    [studioImgUrl],
+  );
 
   const vietQrImgUrl = useMemo(() => {
     if (!accountNumber.trim()) return '';
@@ -121,116 +338,123 @@ export function VietQrView({
     });
   }, [activeBank, accountNumber, accountHolder, amount, orderCode]);
 
-  const renderQrCardBlob = async (): Promise<Blob> => {
-    const qrDataUrl = await QRCode.toDataURL(emvPayload, {
-      margin: 1,
-      width: 440,
-      color: { dark: '#0b1426', light: '#ffffff' },
-    });
+  useEffect(() => {
+    setServerImgError(false);
+  }, [studioImgUrl]);
 
-    const qrImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
       const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = reject;
-      img.src = qrDataUrl;
-    });
+      img.onload = () => {
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        const sx = Math.floor((img.naturalWidth - side) / 2);
+        const sy = Math.floor((img.naturalHeight - side) / 2);
+        const c = document.createElement('canvas');
+        c.width = CANONICAL_HALFTONE_GRID_W;
+        c.height = CANONICAL_HALFTONE_GRID_W;
+        const ctx = c.getContext('2d');
+        if (!ctx) return;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, c.width, c.height);
+        const imageData = ctx.getImageData(0, 0, c.width, c.height);
+        setUploadedRgba(imageData.data);
+        setSelectedPresetId('');
+        if (!presetName) {
+          setPresetName(file.name.replace(/\.[^.]+$/, '').slice(0, 32));
+        }
+        notify('Đã chuyển ảnh thành lưới chấm Halftone QR 135x135');
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  };
 
-    const width = 720;
-    const height = 900;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Trình duyệt không hỗ trợ tạo ảnh');
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, width, height);
-
-    ctx.fillStyle = '#0b1426';
-    ctx.fillRect(0, 0, width, 112);
-    ctx.fillStyle = '#1d70e8';
-    ctx.fillRect(0, 108, width, 4);
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '700 28px "Be Vietnam Pro", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(appTitle, 42, 56);
-
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '500 17px "Be Vietnam Pro", sans-serif';
-    ctx.fillText('Quét mã chuyển khoản nhanh 24/7', 42, 84);
-
-    ctx.fillStyle = '#60a5fa';
-    ctx.font = '700 18px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText('VIETQR · NAPAS 247', width - 42, 66);
-
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#0f172a';
-    ctx.font = '700 26px "Be Vietnam Pro", sans-serif';
-    ctx.fillText(activeBank.shortName, width / 2, 168);
-
-    const qrSize = 420;
-    const qrX = (width - qrSize) / 2;
-    const qrY = 196;
-    ctx.strokeStyle = '#cbd5e1';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(qrX - 16, qrY - 16, qrSize + 32, qrSize + 32);
-    ctx.drawImage(qrImg, qrX, qrY, qrSize, qrSize);
-
-    if (amount > 0) {
-      ctx.fillStyle = '#0b6b43';
-      ctx.font = '700 36px "JetBrains Mono", monospace';
-      ctx.fillText(formatVND(amount), width / 2, 684);
-    } else {
-      ctx.fillStyle = '#334155';
-      ctx.font = '600 24px "Be Vietnam Pro", sans-serif';
-      ctx.fillText('Quét mã & nhập số tiền thanh toán', width / 2, 684);
+  const handleSavePreset = async () => {
+    if (!localHalftoneResult.darkGrid.length) return;
+    setSavingPreset(true);
+    try {
+      const cleanName = presetName.trim() || `Art ${savedPresets.length + 1}`;
+      const idBase = cleanName
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 24);
+      const presetId = `${idBase || 'art'}-${Date.now().toString(36).slice(-4)}`;
+      const preset: HalftonePreset = {
+        preset_id: presetId,
+        name: cleanName,
+        grid_w: localHalftoneResult.gridW,
+        dither,
+        contrast,
+        brightness,
+        color_mode: colorMode,
+        fg: fgColor,
+        bg: bgColor,
+        bits_pack: packDarkBits(localHalftoneResult.darkGrid),
+        ...(localHalftoneResult.rgbGrid ? { rgb_pack: packRgbGrid(localHalftoneResult.rgbGrid) } : {}),
+        created_at: new Date().toISOString(),
+      };
+      const res = await api.saveHalftonePreset(preset);
+      setSavedPresets(res.presets);
+      setSelectedPresetId(preset.preset_id);
+      setUploadedRgba(null);
+      setServerImgBust((n) => n + 1);
+      notify(`Đã lưu mẫu Halftone "${cleanName}" lên Server`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể lưu Halftone Preset', 'error');
+    } finally {
+      setSavingPreset(false);
     }
+  };
 
-    ctx.fillStyle = '#0f172a';
-    ctx.font = '700 24px "JetBrains Mono", monospace';
-    ctx.fillText(`STK: ${accountNumber.trim()}`, width / 2, 734);
-
-    if (accountHolder.trim()) {
-      ctx.fillStyle = '#334155';
-      ctx.font = '600 20px "Be Vietnam Pro", sans-serif';
-      ctx.fillText(accountHolder.trim().toUpperCase(), width / 2, 768);
+  const handleDeletePreset = async (id: string) => {
+    try {
+      const res = await api.deleteHalftonePreset(id);
+      setSavedPresets(res.presets);
+      if (selectedPresetId === id) setSelectedPresetId('');
+      notify('Đã xoá mẫu Halftone');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể xoá preset', 'error');
     }
+  };
 
-    if (orderCode.trim()) {
-      ctx.fillStyle = '#155dcc';
-      ctx.font = '700 21px "JetBrains Mono", monospace';
-      ctx.fillText(`Nội dung CK: ${orderCode.trim()}`, width / 2, 808);
+  const fetchActivePngBlob = async (): Promise<Blob> => {
+    // If editing an unsaved local photo halftone, export the live Halftone canvas
+    if (studioTemplate === 'halftone' && uploadedRgba && halftonePreviewUrl) {
+      const res = await fetch(halftonePreviewUrl);
+      return await res.blob();
     }
-
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillRect(0, height - 56, width, 56);
-    ctx.fillStyle = '#e2e8f0';
-    ctx.fillRect(0, height - 56, width, 1);
-    ctx.fillStyle = '#526071';
-    ctx.font = '500 15px "JetBrains Mono", monospace';
-    ctx.fillText('VietQR NAPAS 247 · Chuyển khoản trực tiếp vào tài khoản', width / 2, height - 22);
-
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-    if (!blob) throw new Error('Không thể xuất dữ liệu ảnh PNG');
-    return blob;
+    if (studioImgUrl) {
+      const res = await fetch(`${studioImgUrl}${serverImgBust ? `&_v=${serverImgBust}` : ''}`, {
+        credentials: 'same-origin',
+      });
+      if (res.ok) return await res.blob();
+    }
+    if (!qrPreviewDataUrl) throw new Error('Chưa có mã QR để xuất ảnh');
+    const res = await fetch(qrPreviewDataUrl);
+    return await res.blob();
   };
 
   const handleDownloadPng = async () => {
     if (!emvPayload) return;
     setBusyAction('download');
     try {
-      const blob = await renderQrCardBlob();
+      const blob = await fetchActivePngBlob();
       const pngUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = pngUrl;
-      a.download = `vietqr-${activeBank.code.toLowerCase()}-${(orderCode || accountNumber).trim().toLowerCase()}.png`;
+      a.download = `vietqr-${studioTemplate}-${activeBank.code.toLowerCase()}-${(orderCode || accountNumber).trim().toLowerCase()}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(pngUrl);
-      notify('Đã tải ảnh mã QR về máy');
+      notify('Đã tải ảnh PNG mã QR về máy');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không thể tải ảnh mã QR', 'error');
     } finally {
@@ -242,7 +466,7 @@ export function VietQrView({
     if (!emvPayload) return;
     setBusyAction('copy');
     try {
-      const blob = await renderQrCardBlob();
+      const blob = await fetchActivePngBlob();
       if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
         setCopiedImg(true);
@@ -258,31 +482,42 @@ export function VietQrView({
     }
   };
 
-  const handleSharePng = async () => {
-    if (!emvPayload || !canWebShare) return;
+  const handleShareZalo = async () => {
+    if (!emvPayload) return;
     setBusyAction('share');
     try {
-      const blob = await renderQrCardBlob();
-      const file = new File([blob], `vietqr-${activeBank.code.toLowerCase()}.png`, { type: 'image/png' });
-      await navigator.share({
-        title: `Mã QR thanh toán ${activeBank.shortName}`,
-        text: `${activeBank.shortName} - STK ${accountNumber.trim()}${amount > 0 ? ` - ${formatVND(amount)}` : ''}${orderCode.trim() ? ` - ND: ${orderCode.trim()}` : ''}`,
-        files: navigator.canShare?.({ files: [file] }) ? [file] : undefined,
-      });
+      const blob = await fetchActivePngBlob();
+      const text = `${activeBank.shortName} - STK ${accountNumber.trim()}${amount > 0 ? ` - ${formatVND(amount)}` : ''}${orderCode.trim() ? ` - ND: ${orderCode.trim()}` : ''}`;
+      if (canWebShare) {
+        const file = new File([blob], `vietqr-${activeBank.code.toLowerCase()}.png`, { type: 'image/png' });
+        await navigator.share({
+          title: `Mã QR thanh toán ${activeBank.shortName}`,
+          text,
+          files: navigator.canShare?.({ files: [file] }) ? [file] : undefined,
+        });
+      } else if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        notify('Đã chép ảnh QR — đang mở Zalo để bạn dán (Ctrl+V) gửi khách');
+        window.open('https://chat.zalo.me/', '_blank', 'noopener,noreferrer');
+      } else {
+        await handleDownloadPng();
+      }
     } catch {
-      // user cancelled share sheet
+      // cancelled share
     } finally {
       setBusyAction(null);
     }
   };
 
+  const showLiveCanvasHalftone = studioTemplate === 'halftone' && Boolean(uploadedRgba) && Boolean(halftonePreviewUrl);
+
   return (
     <div>
       <header className="page-header">
         <div>
-          <h1>Tạo mã QR nhận tiền</h1>
+          <h1>VietQR Studio — Tạo mã QR nhận tiền</h1>
           <p>
-            Tạo thẻ VietQR điền sẵn số tiền và mã đơn hàng để sao chép hoặc chia sẻ ngay cho người chuyển.
+            Tuỳ biến 5 mẫu thẻ QR (SePay, Standee, Nhỏ gọn, Tối giản, Nghệ thuật Halftone), sinh ảnh PNG trực tiếp từ `/img` và gửi nhanh sang Zalo.
           </p>
         </div>
         {onNavigate && (
@@ -296,13 +531,13 @@ export function VietQrView({
       </header>
 
       <div className="vietqr-layout">
-        {/* Left: Generator Controls & Saved Beneficiary Accounts */}
+        {/* Left: Generator & Studio Controls */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <section className="panel">
             <div className="panel-header">
               <div>
                 <h2>Thông tin nhận chuyển khoản</h2>
-                <p className="panel-sub">Mã QR bên phải sẽ tự động cập nhật ngay khi bạn nhập.</p>
+                <p className="panel-sub">Chỉ các tài khoản đã khai báo trong shop mới cho phép truy cập `/img` công khai.</p>
               </div>
             </div>
             <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 15 }}>
@@ -317,7 +552,7 @@ export function VietQrView({
                         onClick={() => onOpenSettings('accounts')}
                       >
                         <Settings size={12} aria-hidden="true" />
-                        <span>Quản lý tài khoản tại Cài đặt →</span>
+                        <span>Quản lý tài khoản →</span>
                       </button>
                     )}
                   </div>
@@ -360,66 +595,69 @@ export function VietQrView({
                       onClick={() => onOpenSettings('accounts')}
                     >
                       <Settings size={13} aria-hidden="true" />
-                      <span>Cấu hình tài khoản ngay →</span>
+                      <span>Cấu hình tài khoản →</span>
                     </button>
                   )}
                 </div>
               )}
 
-              <div className="field">
-                <span className="field-label">Nội dung chuyển khoản / Mã đơn</span>
-                <div className="copy-row">
+              <div className="form-grid">
+                <div className="field">
+                  <span className="field-label">Nội dung chuyển khoản / Mã đơn</span>
+                  <div className="copy-row">
+                    <input
+                      className="input mono"
+                      value={orderCode}
+                      onChange={(e) => setOrderCode(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      title="Đổi mã đơn ngẫu nhiên mới"
+                      onClick={() =>
+                        setOrderCode(`${activePrefix}${Math.floor(10000 + Math.random() * 90000)}`)
+                      }
+                    >
+                      <Sparkles size={14} aria-hidden="true" />
+                      <span>Mã mới</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="field-label">Số tiền cần thu (VND)</span>
+                    <strong className="amount-credit" style={{ fontSize: '13px' }}>
+                      {amount > 0 ? formatVND(amount) : 'Khách tự nhập'}
+                    </strong>
+                  </div>
                   <input
+                    type="number"
+                    min={0}
+                    step={1000}
                     className="input mono"
-                    value={orderCode}
-                    onChange={(e) => setOrderCode(e.target.value)}
+                    value={amount}
+                    onChange={(e) => setAmount(Math.max(0, Number(e.target.value)))}
                   />
-                  <button
-                    type="button"
-                    className="btn"
-                    title="Đổi mã đơn ngẫu nhiên mới"
-                    onClick={() =>
-                      setOrderCode(`${activePrefix}${Math.floor(10000 + Math.random() * 90000)}`)
-                    }
-                  >
-                    <Sparkles size={14} aria-hidden="true" />
-                    <span>Mã mới</span>
-                  </button>
                 </div>
               </div>
 
-              <div className="field">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span className="field-label">Số tiền cần thu (VND)</span>
-                  <strong className="amount-credit" style={{ fontSize: '13.5px' }}>
-                    {amount > 0 ? formatVND(amount) : 'Khách tự nhập tiền'}
-                  </strong>
-                </div>
-                <input
-                  type="number"
-                  min={0}
-                  step={1000}
-                  className="input mono"
-                  value={amount}
-                  onChange={(e) => setAmount(Math.max(0, Number(e.target.value)))}
-                />
-                <div className="chip-group" style={{ marginTop: 4 }} role="group" aria-label="Chọn nhanh số tiền">
-                  {QUICK_AMOUNTS.map((item) => (
-                    <button
-                      key={item.value}
-                      type="button"
-                      className={`filter-chip${amount === item.value ? ' is-active' : ''}`}
-                      onClick={() => setAmount(item.value)}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="chip-group" role="group" aria-label="Chọn nhanh số tiền">
+                {QUICK_AMOUNTS.map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`filter-chip${amount === item.value ? ' is-active' : ''}`}
+                    onClick={() => setAmount(item.value)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
 
               <details className="flat-well" open={accounts.length === 0}>
                 <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                  {accounts.length > 0 ? 'Hoặc nhập nhanh số tài khoản khác (tạm thời)' : 'Hoặc nhập nhanh số tài khoản tạm thời'}
+                  {accounts.length > 0 ? 'Hoặc nhập nhanh số tài khoản khác' : 'Hoặc nhập nhanh số tài khoản'}
                 </summary>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
                   <div className="bank-quick-grid" role="group" aria-label="Chọn nhanh ngân hàng phổ biến">
@@ -448,7 +686,7 @@ export function VietQrView({
 
                   <div className="form-grid">
                     <label className="field">
-                      <span className="field-label">Hoặc chọn trong 40+ ngân hàng VN</span>
+                      <span className="field-label">Chọn trong 40+ ngân hàng VN</span>
                       <select
                         className="select"
                         value={selectedBankCode}
@@ -486,15 +724,249 @@ export function VietQrView({
               </details>
             </div>
           </section>
+
+          {/* Studio Appearance & Halftone Art QR Builder */}
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2><Palette size={16} aria-hidden="true" style={{ verticalAlign: 'middle', marginRight: 6 }} />Giao diện thẻ QR &amp; Nghệ thuật Halftone</h2>
+                <p className="panel-sub">Đổi mẫu thẻ PNG sinh ra từ `/img`, huy hiệu tâm QR hoặc nhúng ảnh logo thành QR Halftone.</p>
+              </div>
+            </div>
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="field">
+                <span className="field-label">Mẫu bố cục PNG</span>
+                <div className="qr-studio-tpl-grid">
+                  {STUDIO_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className={`qr-studio-tpl-btn${studioTemplate === tpl.id ? ' is-active' : ''}`}
+                      onClick={() => setStudioTemplate(tpl.id)}
+                    >
+                      <strong>{tpl.name}</strong>
+                      <span>{tpl.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="field">
+                <span className="field-label">Huy hiệu ở tâm mã QR</span>
+                <div className="chip-group">
+                  {(
+                    [
+                      ['vietqr', 'VIETQR (Mặc định)'],
+                      ['bank', `Mã ${activeBank.code}`],
+                      ['none', 'Ẩn huy hiệu'],
+                      ['custom', 'Chữ tuỳ chọn'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`filter-chip${badgeMode === val ? ' is-active' : ''}`}
+                      onClick={() => setBadgeMode(val)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                {badgeMode === 'custom' && (
+                  <input
+                    className="input mono"
+                    style={{ marginTop: 8, maxWidth: 200 }}
+                    maxLength={10}
+                    placeholder="VD: PAY24"
+                    value={customBadge}
+                    onChange={(e) => setCustomBadge(e.target.value.toUpperCase())}
+                  />
+                )}
+              </div>
+
+              {studioTemplate === 'halftone' && (
+                <div className="halftone-panel">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13.5 }}>Xưởng tạo Halftone QR (3×3 sub-pixel chuẩn ECC Level H)</strong>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/*"
+                        hidden
+                        onChange={handlePhotoUpload}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <ImageIcon size={14} aria-hidden="true" />
+                        <span>{uploadedRgba ? 'Đổi ảnh khác' : 'Tải ảnh / Logo lên'}</span>
+                      </button>
+                      {uploadedRgba && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => setUploadedRgba(null)}
+                        >
+                          Dùng hoạ tiết mặc định
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="form-grid" style={{ marginTop: 10 }}>
+                    <label className="field">
+                      <span className="field-label">Thuật toán chấm hạt (Dither)</span>
+                      <select
+                        className="select"
+                        value={dither}
+                        onChange={(e) => {
+                          setDither(e.target.value as HalftoneDitherMethod);
+                          setSelectedPresetId('');
+                        }}
+                      >
+                        <option value="floyd">Floyd-Steinberg (Mịn tự nhiên)</option>
+                        <option value="atkinson">Atkinson (Tương phản cổ điển)</option>
+                        <option value="bayer">Bayer 4×4 (Lưới retro)</option>
+                        <option value="threshold">Threshold (Đen trắng gắt)</option>
+                      </select>
+                    </label>
+
+                    <label className="field">
+                      <span className="field-label">Chế độ màu QR</span>
+                      <select
+                        className="select"
+                        value={colorMode}
+                        onChange={(e) => setColorMode(e.target.value as HalftoneColorMode)}
+                      >
+                        <option value="custom">Màu tự chọn (An toàn Y ≤ 120)</option>
+                        <option value="bank">Theo màu thương hiệu {activeBank.shortName}</option>
+                        <option value="photo">Theo màu ảnh gốc (tối an toàn)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="form-grid" style={{ marginTop: 10 }}>
+                    <label className="field">
+                      <span className="field-label">Tương phản ({contrast.toFixed(2)})</span>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={2.4}
+                        step={0.05}
+                        value={contrast}
+                        onChange={(e) => setContrast(Number(e.target.value))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Độ sáng ({brightness > 0 ? `+${brightness.toFixed(2)}` : brightness.toFixed(2)})</span>
+                      <input
+                        type="range"
+                        min={-0.4}
+                        max={0.4}
+                        step={0.05}
+                        value={brightness}
+                        onChange={(e) => setBrightness(Number(e.target.value))}
+                      />
+                    </label>
+                  </div>
+
+                  {colorMode === 'custom' && (
+                    <div className="form-grid" style={{ marginTop: 10 }}>
+                      <label className="field">
+                        <span className="field-label">Màu mực QR</span>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <input type="color" value={fgColor} onChange={(e) => setFgColor(e.target.value)} />
+                          <input className="input mono" value={fgColor} onChange={(e) => setFgColor(e.target.value)} />
+                        </div>
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Màu nền QR</span>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <input type="color" value={bgColor} onChange={(e) => setBgColor(e.target.value)} />
+                          <input className="input mono" value={bgColor} onChange={(e) => setBgColor(e.target.value)} />
+                        </div>
+                      </label>
+                    </div>
+                  )}
+
+                  <div className="copy-row" style={{ marginTop: 12 }}>
+                    <input
+                      className="input"
+                      placeholder="Tên mẫu để lưu lên server (VD: Logo Quán Cà Phê)"
+                      value={presetName}
+                      onChange={(e) => setPresetName(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={savingPreset}
+                      onClick={() => void handleSavePreset()}
+                    >
+                      <Save size={14} aria-hidden="true" />
+                      <span>{savingPreset ? 'Đang lưu...' : 'Lưu Preset lên Server'}</span>
+                    </button>
+                  </div>
+
+                  {savedPresets.length > 0 && (
+                    <div style={{ marginTop: 10 }}>
+                      <div className="field-label" style={{ marginBottom: 6 }}>
+                        Mẫu Halftone đã lưu trên Server ({savedPresets.length}/20)
+                      </div>
+                      <div className="chip-group">
+                        {savedPresets.map((p) => (
+                          <div key={p.preset_id} className="preset-chip-wrap">
+                            <button
+                              type="button"
+                              className={`filter-chip${selectedPresetId === p.preset_id && !uploadedRgba ? ' is-active' : ''}`}
+                              onClick={() => {
+                                setUploadedRgba(null);
+                                setSelectedPresetId(p.preset_id);
+                                setDither(p.dither);
+                                setContrast(p.contrast);
+                                setBrightness(p.brightness);
+                                setColorMode(p.color_mode);
+                                setFgColor(p.fg);
+                                setBgColor(p.bg);
+                              }}
+                            >
+                              {p.name}
+                            </button>
+                            <button
+                              type="button"
+                              className="preset-del-btn"
+                              aria-label={`Xoá mẫu ${p.name}`}
+                              onClick={() => void handleDeletePreset(p.preset_id)}
+                            >
+                              <Trash2 size={12} aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
 
-        {/* Right: Branded VietQR Card Preview with Copy / Share / Download */}
-        <section className="panel">
+        {/* Right: Branded Studio PNG Preview with Copy / Share / Download */}
+        <section className="panel studio-preview-sticky">
           <div className="panel-header">
             <div>
-              <h2>Thẻ mã QR gửi khách</h2>
-              <p className="panel-sub">Chép ảnh dán thẳng vào Zalo / Messenger hoặc tải về máy.</p>
+              <h2>Thẻ mã QR gửi khách ({STUDIO_TEMPLATES.find((t) => t.id === studioTemplate)?.name})</h2>
+              <p className="panel-sub">
+                Ảnh PNG tạo trực tiếp từ máy chủ `/img` — an toàn tốc độ cao, không phụ thuộc bên thứ ba.
+              </p>
             </div>
+            {!isOwnedShopAccount && accountNumber.trim() && (
+              <span className="badge badge-warning" title="Tài khoản chưa đăng ký trong Cài đặt shop chỉ xem được khi đang đăng nhập Admin">
+                Ngoài danh sách shop
+              </span>
+            )}
           </div>
 
           <div
@@ -531,106 +1003,97 @@ export function VietQrView({
                     onClick={() => void handleDownloadPng()}
                   >
                     <Download size={15} aria-hidden="true" />
-                    <span>{busyAction === 'download' ? 'Đang tạo...' : 'Tải ảnh mã QR'}</span>
+                    <span>{busyAction === 'download' ? 'Đang tạo...' : 'Tải ảnh PNG'}</span>
                   </button>
 
-                  {canWebShare && (
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleSharePng()}
-                    >
-                      <Share2 size={15} aria-hidden="true" />
-                      <span>Chia sẻ</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleShareZalo()}
+                  >
+                    {canWebShare ? <Share2 size={15} aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
+                    <span>{canWebShare ? 'Chia sẻ' : 'Gửi Zalo'}</span>
+                  </button>
                 </div>
 
-                <div className="vietqr-standee">
-                  <div className="vietqr-standee-head">
-                    <div className="vietqr-brand-lockup">
-                      <span className="vietqr-brand-dot" aria-hidden="true">
-                        <ShieldCheck size={15} />
-                      </span>
-                      <div style={{ textAlign: 'left' }}>
-                        <div style={{ fontWeight: 700, fontSize: '14px', lineHeight: 1.2 }}>{appTitle}</div>
-                        <div style={{ fontSize: '12px', color: '#94a3b8' }}>Quét mã chuyển khoản 24/7</div>
+                {showLiveCanvasHalftone ? (
+                  <div className="studio-png-frame">
+                    <img
+                      src={halftonePreviewUrl}
+                      alt="Xem trước Halftone Art QR"
+                      style={{ maxWidth: 320, width: '100%', height: 'auto', display: 'block', borderRadius: 12 }}
+                    />
+                    <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 8, textAlign: 'center' }}>
+                      Xem trước ảnh tải lên trực tiếp · Bấm <strong>Lưu Preset lên Server</strong> để dùng qua link `/img`
+                    </div>
+                  </div>
+                ) : studioImgUrl && !serverImgError ? (
+                  <div className="studio-png-frame">
+                    <img
+                      src={`${studioImgUrl}${serverImgBust ? `&_v=${serverImgBust}` : ''}`}
+                      alt={`Thẻ VietQR ${activeBank.shortName}`}
+                      style={{ maxWidth: 340, width: '100%', height: 'auto', display: 'block', borderRadius: 12 }}
+                      onError={() => setServerImgError(true)}
+                    />
+                  </div>
+                ) : (
+                  <div className="vietqr-standee">
+                    <div className="vietqr-standee-head">
+                      <div className="vietqr-brand-lockup">
+                        <span className="vietqr-brand-dot" aria-hidden="true">
+                          <ShieldCheck size={15} />
+                        </span>
+                        <div style={{ textAlign: 'left' }}>
+                          <div style={{ fontWeight: 700, fontSize: '14px', lineHeight: 1.2 }}>{appTitle}</div>
+                          <div style={{ fontSize: '12px', color: '#94a3b8' }}>Quét mã chuyển khoản 24/7</div>
+                        </div>
+                      </div>
+                      <span className="vietqr-napas-tag">NAPAS 247</span>
+                    </div>
+                    <div className="vietqr-standee-body">
+                      <div className="vietqr-bank-bar">
+                        <span>{activeBank.shortName}</span>
+                      </div>
+                      <div className="vietqr-frame">
+                        {qrPreviewDataUrl && (
+                          <img src={qrPreviewDataUrl} alt={`Mã VietQR ${activeBank.shortName}`} width={224} height={224} />
+                        )}
+                      </div>
+                      <div className="vietqr-amount-box mono">
+                        {amount > 0 ? formatVND(amount) : 'Khách tự nhập số tiền'}
+                      </div>
+                      <div className="vietqr-standee-meta">
+                        <div className="vietqr-meta-row">
+                          <span>Số tài khoản</span>
+                          <CopyChip value={accountNumber.trim()} label="số tài khoản" className="code-chip-neutral" />
+                        </div>
+                        {orderCode.trim() && (
+                          <div className="vietqr-meta-row">
+                            <span>Nội dung CK</span>
+                            <CopyChip value={orderCode.trim()} label="nội dung chuyển khoản" />
+                          </div>
+                        )}
                       </div>
                     </div>
-                    <span className="vietqr-napas-tag">NAPAS 247</span>
                   </div>
-
-                  <div className="vietqr-standee-body">
-                    <div className="vietqr-bank-bar">
-                      {activeBank.logo && (
-                        <img
-                          src={activeBank.logo}
-                          alt=""
-                          aria-hidden="true"
-                          onError={(e) => {
-                            e.currentTarget.style.display = 'none';
-                          }}
-                        />
-                      )}
-                      <span>{activeBank.shortName}</span>
-                    </div>
-
-                    <div className="vietqr-frame">
-                      {qrPreviewDataUrl && (
-                        <img
-                          src={qrPreviewDataUrl}
-                          alt={`Mã VietQR ${activeBank.shortName}`}
-                          width={224}
-                          height={224}
-                          style={{ display: 'block' }}
-                        />
-                      )}
-                    </div>
-
-                    <div className="vietqr-amount-box mono">
-                      {amount > 0 ? formatVND(amount) : 'Khách tự nhập số tiền'}
-                    </div>
-
-                    <div className="vietqr-standee-meta">
-                      <div className="vietqr-meta-row">
-                        <span>Số tài khoản</span>
-                        <CopyChip
-                          value={accountNumber.trim()}
-                          label="số tài khoản"
-                          className="code-chip-neutral"
-                        />
-                      </div>
-
-                      {accountHolder.trim() && (
-                        <div className="vietqr-meta-row">
-                          <span>Chủ tài khoản</span>
-                          <strong style={{ fontSize: '13px' }}>{accountHolder.trim()}</strong>
-                        </div>
-                      )}
-
-                      {orderCode.trim() && (
-                        <div className="vietqr-meta-row">
-                          <span>Nội dung CK</span>
-                          <CopyChip value={orderCode.trim()} label="nội dung chuyển khoản" />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="vietqr-standee-foot">
-                    <span>Chuẩn VietQR ngân hàng</span>
-                    <span className="mono">CRC {emvPayload.slice(-4)}</span>
-                  </div>
-                </div>
+                )}
 
                 <details className="raw-details" style={{ width: '100%' }}>
                   <summary>
-                    <span>Dành cho tích hợp Web: Link nhúng ảnh &amp; Chuỗi EMVCo gốc</span>
+                    <span>Dành cho tích hợp Web / Webhook: Link `/img` nội bộ &amp; Chuỗi EMVCo</span>
                   </summary>
                   <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div className="field">
-                      <span className="field-label">Liên kết ảnh VietQR.io (dùng nhúng vào hoá đơn / website)</span>
+                      <span className="field-label">Link ảnh PNG trực tiếp từ Worker (`/img`)</span>
+                      <div className="copy-row">
+                        <input readOnly className="input mono" value={fullStudioImgUrl} aria-label="Link ảnh Worker /img" />
+                        <CopyButton value={fullStudioImgUrl} label="link ảnh /img" text="Chép Link" size="sm" />
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <span className="field-label">Liên kết ảnh VietQR.io tham khảo</span>
                       <div className="copy-row">
                         <input readOnly className="input mono" value={vietQrImgUrl} aria-label="Link ảnh VietQR.io" />
                         <CopyButton value={vietQrImgUrl} label="liên kết ảnh VietQR" text="Chép Link" size="sm" />

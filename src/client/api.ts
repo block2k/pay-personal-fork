@@ -6,7 +6,9 @@ import type {
   CatalogItem,
   DashboardSummary,
   EdgeCapabilities,
+  HalftonePreset,
   InboundEventRecord,
+  OrderLineItem,
   ParsedTransactionResult,
   PaymentLinkRecord,
   PublicPaymentCheckout,
@@ -257,6 +259,8 @@ export const api = {
     order_code?: string;
     customer_name?: string;
     expected_amount: number;
+    discount?: number;
+    items?: OrderLineItem[];
     bank_code: string;
     account_number: string;
     account_holder: string;
@@ -272,6 +276,17 @@ export const api = {
 
   deletePaymentLink: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/payment-links/${id}`, { method: 'DELETE' }),
+
+  saveHalftonePreset: (preset: HalftonePreset) =>
+    requestJson<{ ok: boolean; preset: HalftonePreset; presets: HalftonePreset[] }>('/api/halftone/preset', {
+      method: 'POST',
+      body: JSON.stringify(preset),
+    }),
+
+  deleteHalftonePreset: (presetId: string) =>
+    requestJson<{ ok: boolean; presets: HalftonePreset[] }>(`/api/halftone/preset/${encodeURIComponent(presetId)}`, {
+      method: 'DELETE',
+    }),
 
   getPublicPayLink: (slug: string) =>
     requestJson<{ data: PublicPaymentCheckout }>(`/api/public/pay/${encodeURIComponent(slug)}`),

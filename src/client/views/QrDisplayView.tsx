@@ -12,7 +12,7 @@ import {
   QrCode,
   Radio,
 } from 'lucide-react';
-import type { BankAccountRecord, TransactionRecord } from '../../shared/types';
+import type { BankAccountRecord, CounterOrderDraft, TransactionRecord } from '../../shared/types';
 import { findBank, VIETQR_BANKS } from '../../shared/banks';
 import { formatVND, generateVietQRPayload } from '../../shared/vietqr';
 import { amountToVietnameseWords } from '../../shared/vn-speech';
@@ -40,6 +40,8 @@ export function QrDisplayView({
   refreshTrigger = 0,
   realtimeStatus,
   lastRealtimeTx,
+  initialOrder,
+  onConsumeInitialOrder,
   onPrintTransaction,
   onOpenSettings,
 }: {
@@ -47,6 +49,8 @@ export function QrDisplayView({
   refreshTrigger?: number;
   realtimeStatus: RealtimeStatus;
   lastRealtimeTx: TransactionRecord | null;
+  initialOrder?: CounterOrderDraft | null;
+  onConsumeInitialOrder?: () => void;
   onPrintTransaction: (tx: TransactionRecord) => void;
   onOpenSettings?: (section?: SettingsSection) => void;
 }) {
@@ -73,7 +77,7 @@ export function QrDisplayView({
       const [accRes, setRes] = await Promise.all([api.listBankAccounts(), api.getSettings()]);
       const list = Array.isArray(accRes?.data) ? accRes.data : [];
       setAccounts(list);
-      if (list.length > 0 && (!accountNumber || !list.some((a) => a.account_number === accountNumber))) {
+      if (list.length > 0 && !initialOrder && (!accountNumber || !list.some((a) => a.account_number === accountNumber))) {
         const def = list.find((a) => a.is_default) || list[0];
         const pfx = def.default_prefix || 'DH';
         setSelectedBankCode(def.bank_code);
@@ -91,7 +95,19 @@ export function QrDisplayView({
     } catch {
       // non-fatal
     }
-  }, [accountNumber]);
+  }, [accountNumber, initialOrder]);
+
+  useEffect(() => {
+    if (!initialOrder) return;
+    if (initialOrder.bank_code) setSelectedBankCode(initialOrder.bank_code);
+    if (initialOrder.account_number) setAccountNumber(initialOrder.account_number);
+    if (initialOrder.account_holder) setAccountHolder(initialOrder.account_holder);
+    setAmount(Math.max(0, Math.round(initialOrder.amount || 0)));
+    if (initialOrder.order_code) setCustomContent(initialOrder.order_code);
+    setMatchedTx(null);
+    notify(`Đã đẩy đơn ${initialOrder.order_code} (${formatVND(initialOrder.amount)}) ra màn hình QR tại quầy`);
+    onConsumeInitialOrder?.();
+  }, [initialOrder, notify, onConsumeInitialOrder]);
 
   useEffect(() => {
     void loadConfig();

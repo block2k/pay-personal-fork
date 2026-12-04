@@ -5,7 +5,9 @@ import type {
   BillSeqMode,
   CatalogItem,
   DashboardSummary,
+  HalftonePreset,
   InboundEventRecord,
+  OrderLineItem,
   PaymentLinkRecord,
   PaymentLinkStatus,
   PublicPaymentCheckout,
@@ -14,6 +16,7 @@ import type {
   WebhookRule,
 } from '../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
+import { sanitizeHalftonePreset } from '../shared/halftone';
 import {
   DEFAULT_CATALOG_MAPPING,
   DEFAULT_RECEIPT_STYLE,
@@ -134,6 +137,8 @@ const BOOTSTRAP_STATEMENTS = [
     customer_name TEXT,
     expected_amount INTEGER NOT NULL DEFAULT 0,
     paid_amount INTEGER NOT NULL DEFAULT 0,
+    discount INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending',
     bank_code TEXT NOT NULL,
     bank_bin TEXT NOT NULL,
@@ -206,7 +211,60 @@ export async function clearLoginFailures(db: D1Database, ip: string): Promise<vo
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (initializedDbs.has(db as unknown as object)) return;
   await db.batch(BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
+  // Migrate older databases that created payment_links prior to 0004
+  const { results } = await db.prepare('PRAGMA table_info(payment_links)').all<{ name: string }>();
+  const cols = new Set(results.map((r) => String(r.name)));
+  if (!cols.has('discount')) {
+    await db.prepare('ALTER TABLE payment_links ADD COLUMN discount INTEGER NOT NULL DEFAULT 0').run();
+  }
+  if (!cols.has('items_json')) {
+    await db.prepare("ALTER TABLE payment_links ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'").run();
+  }
   initializedDbs.add(db as unknown as object);
+}
+
+function parseOrderItems(raw: unknown): OrderLineItem[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      return [];
+    }
+  }
+  return list
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const name = String(obj.name || '').trim().slice(0, 120);
+      const qty = Math.max(1, Math.min(9999, Math.floor(Number(obj.qty) || 1)));
+      const price = Math.max(0, Math.round(Number(obj.price) || 0));
+      if (!name) return null;
+      return { name, qty, price };
+    })
+    .filter((v): v is OrderLineItem => v !== null)
+    .slice(0, 100);
+}
+
+function parseHalftonePresets(raw: unknown): HalftonePreset[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      return [];
+    }
+  }
+  return list
+    .map((p) => sanitizeHalftonePreset(p))
+    .filter((p): p is HalftonePreset => p !== null)
+    .slice(0, 20);
 }
 
 function parseJsonArray(raw: unknown): string[] {
@@ -477,6 +535,9 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     }
   }
   const receiptLogo = sanitizeReceiptLogoDataUrl(map.get('receipt_logo'));
+  const halftonePresets = map.has('halftone_presets')
+    ? parseHalftonePresets(map.get('halftone_presets'))
+    : [];
 
   return {
     ingest_api_key: apiKey,
@@ -513,6 +574,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     catalog_preset_items: catalogPresetItems,
     receipt_logo: receiptLogo,
     receipt_style: receiptStyle,
+    halftone_presets: halftonePresets,
     mcp_enabled: map.has('mcp_enabled') ? map.get('mcp_enabled') === 'true' : true,
     mcp_allow_write: map.has('mcp_allow_write') ? map.get('mcp_allow_write') === 'true' : true,
     mcp_api_key: mcpApiKey,
@@ -707,6 +769,10 @@ export async function updateSettings(
   if (patch.receipt_style !== undefined) {
     const cleanStyle = sanitizeReceiptStyle(patch.receipt_style);
     entries.push(['receipt_style', JSON.stringify(cleanStyle)]);
+  }
+  if (patch.halftone_presets !== undefined) {
+    const cleanPresets = parseHalftonePresets(patch.halftone_presets);
+    entries.push(['halftone_presets', JSON.stringify(cleanPresets)]);
   }
   if (patch.mcp_enabled !== undefined) {
     entries.push(['mcp_enabled', patch.mcp_enabled ? 'true' : 'false']);
@@ -1340,6 +1406,8 @@ export function mapPaymentLinkRow(row: Record<string, unknown>): PaymentLinkReco
     customer_name: row.customer_name ? String(row.customer_name) : null,
     expected_amount: Number(row.expected_amount || 0),
     paid_amount: Number(row.paid_amount || 0),
+    discount: Math.max(0, Number(row.discount || 0)),
+    items: parseOrderItems(row.items_json),
     status: (row.status as PaymentLinkStatus) || 'pending',
     bank_code: String(row.bank_code || ''),
     bank_bin: String(row.bank_bin || ''),
@@ -1371,6 +1439,8 @@ export async function createPaymentLink(
     order_code?: string;
     customer_name?: string | null;
     expected_amount?: number;
+    discount?: number;
+    items?: OrderLineItem[];
     bank_code: string;
     account_number: string;
     account_holder: string;
@@ -1392,7 +1462,14 @@ export async function createPaymentLink(
     .replace(/[^a-zA-Z0-9]/g, '')
     .slice(0, 12)
     .toLowerCase();
-  const expectedAmount = Math.max(0, Math.round(Number(input.expected_amount || 0)));
+  const cleanItems = parseOrderItems(input.items || []);
+  const discount = Math.max(0, Math.round(Number(input.discount || 0)));
+  const itemsSubtotal = cleanItems.reduce((sum, it) => sum + it.qty * it.price, 0);
+  const derivedAmount =
+    input.expected_amount !== undefined && Number(input.expected_amount) > 0
+      ? Math.round(Number(input.expected_amount))
+      : Math.max(0, itemsSubtotal - discount);
+  const expectedAmount = Math.max(0, derivedAmount);
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresMinutes = Number(input.expires_in_minutes || 0);
@@ -1405,10 +1482,10 @@ export async function createPaymentLink(
     const res = await db
       .prepare(
         `INSERT INTO payment_links (
-          slug, order_code, title, customer_name, expected_amount, paid_amount, status,
+          slug, order_code, title, customer_name, expected_amount, paid_amount, discount, items_json, status,
           bank_code, bank_bin, bank_name, account_number, account_holder,
           expires_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         slug,
@@ -1416,6 +1493,8 @@ export async function createPaymentLink(
         input.title.trim() || `Thanh toán ${orderCode}`,
         input.customer_name?.trim() || null,
         expectedAmount,
+        discount,
+        JSON.stringify(cleanItems),
         bank.code,
         bank.bin,
         bank.shortName,
@@ -1465,6 +1544,7 @@ export async function getPublicPaymentLinkBySlug(
   db: D1Database,
   slug: string,
   appTitle: string,
+  settings?: AppSettings,
 ): Promise<PublicPaymentCheckout | null> {
   await ensureSchema(db);
   await expireOverduePaymentLinks(db);
@@ -1484,6 +1564,8 @@ export async function getPublicPaymentLinkBySlug(
     expected_amount: link.expected_amount,
     paid_amount: link.paid_amount,
     remaining_amount: remaining,
+    discount: link.discount,
+    items: link.items,
     status: link.status,
     bank_code: link.bank_code,
     bank_bin: link.bank_bin,
@@ -1493,6 +1575,15 @@ export async function getPublicPaymentLinkBySlug(
     expires_at: link.expires_at,
     paid_at: link.paid_at,
     app_title: appTitle,
+    ...(settings
+      ? {
+          shop_phone: settings.shop_phone,
+          shop_address: settings.shop_address,
+          receipt_footer: settings.receipt_footer,
+          receipt_logo: settings.receipt_logo,
+          receipt_style: settings.receipt_style,
+        }
+      : {}),
   };
 }
 

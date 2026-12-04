@@ -1,8 +1,17 @@
 import QRCode from 'qrcode';
-import { findBank } from '../shared/banks';
-import type { CatalogFieldMapping, EdgeCapabilities, TransactionRecord } from '../shared/types';
+import { findBank, VIETQR_BANKS } from '../shared/banks';
+import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
+import { sanitizeHalftonePreset } from '../shared/halftone';
+import type {
+  CatalogFieldMapping,
+  EdgeCapabilities,
+  OrderLineItem,
+  QrStudioTemplate,
+  TransactionRecord,
+} from '../shared/types';
 import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
+import { renderVietQrPng } from './qr-png';
 import { generateVietQRPayload } from '../shared/vietqr';
 import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
 import {
@@ -554,9 +563,140 @@ async function handleApiRequest(
       env.DB,
       publicPayMatch[1],
       settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+      settings,
     );
     if (!checkout) return json({ error: 'Không tìm thấy liên kết thanh toán' }, 404);
     return json({ data: checkout });
+  }
+
+  if (method === 'GET' && path === '/api/banks') {
+    return json({
+      banks: VIETQR_BANKS,
+      deeplinks: BANK_APP_DEEPLINKS,
+      total_banks: VIETQR_BANKS.length,
+      total_deeplinks: BANK_APP_DEEPLINKS.length,
+    });
+  }
+
+  if (method === 'GET' && (path === '/img' || path === '/qr.png' || path === '/api/qr.png')) {
+    const bankParam = (url.searchParams.get('bank') || '').trim();
+    const accParam = (url.searchParams.get('acc') || url.searchParams.get('account') || '').trim();
+    const amountRaw = Number(url.searchParams.get('amount') || 0);
+    const desParam = (url.searchParams.get('des') || url.searchParams.get('addInfo') || '').trim();
+    const templateRaw = (url.searchParams.get('template') || 'sepay').trim().toLowerCase();
+    const template: QrStudioTemplate =
+      templateRaw === 'standee' ||
+      templateRaw === 'compact' ||
+      templateRaw === 'qronly' ||
+      templateRaw === 'halftone'
+        ? templateRaw
+        : 'sepay';
+    const badgeParam = (url.searchParams.get('badge') || '').trim();
+    const ditherParam = (url.searchParams.get('dither') || '').trim();
+    const contrastParam = url.searchParams.has('contrast')
+      ? Number(url.searchParams.get('contrast'))
+      : undefined;
+    const brightnessParam = url.searchParams.has('brightness')
+      ? Number(url.searchParams.get('brightness'))
+      : undefined;
+    const colorModeParam = (url.searchParams.get('colormode') || url.searchParams.get('colorMode') || '').trim();
+    const fgParam = (url.searchParams.get('fg') || '').trim();
+    const bgParam = (url.searchParams.get('bg') || '').trim();
+    const presetIdParam = (url.searchParams.get('preset') || '').trim();
+
+    const accounts = await listBankAccounts(env.DB);
+    const isAdmin = await isAdminAuthenticated(request, env);
+
+    let resolvedAccNumber = accParam;
+    let resolvedHolder = '';
+    let bank = bankParam ? findBank(bankParam) : undefined;
+
+    if (!resolvedAccNumber) {
+      const preferred =
+        (bank
+          ? accounts.find((a) => (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code)
+          : undefined) ||
+        accounts.find((a) => a.is_default) ||
+        accounts[0];
+      if (!preferred) {
+        return json({ error: 'Chưa cấu hình tài khoản ngân hàng nhận tiền trong shop' }, 400);
+      }
+      resolvedAccNumber = preferred.account_number.trim();
+      resolvedHolder = preferred.account_holder;
+      bank = bank || findBank(preferred.bank_code);
+    } else if (!bank) {
+      const matched = accounts.find((a) => a.account_number.trim() === resolvedAccNumber);
+      if (matched) {
+        bank = findBank(matched.bank_code);
+        resolvedHolder = matched.account_holder;
+      }
+    } else {
+      const matched = accounts.find(
+        (a) =>
+          a.account_number.trim() === resolvedAccNumber &&
+          (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
+      );
+      if (matched) {
+        resolvedHolder = matched.account_holder;
+      }
+    }
+
+    if (!bank || !/^[A-Za-z0-9]{4,24}$/.test(resolvedAccNumber)) {
+      return json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400);
+    }
+
+    // Enforce shop bank_accounts allowlist for public / unauthenticated requests
+    const isOwnedShopAccount = accounts.some(
+      (a) =>
+        a.account_number.trim() === resolvedAccNumber &&
+        (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
+    );
+    if (!isAdmin && !isOwnedShopAccount) {
+      return json({ error: 'Số tài khoản chưa được đăng ký trong cấu hình shop của bạn' }, 403);
+    }
+
+    const settings = await getSettings(env.DB, env);
+    const preset = presetIdParam
+      ? settings.halftone_presets.find((p) => p.preset_id === presetIdParam) || null
+      : null;
+
+    const payload = generateVietQRPayload({
+      bin: bank.bin,
+      accountNumber: resolvedAccNumber,
+      amount: Number.isFinite(amountRaw) && amountRaw > 0 ? Math.round(amountRaw) : undefined,
+      addInfo: desParam || undefined,
+    });
+
+    const pngBytes = renderVietQrPng({
+      payload,
+      template,
+      bankCode: bank.code,
+      bankShortName: bank.shortName,
+      accountNumber: resolvedAccNumber,
+      accountHolder: resolvedHolder,
+      amount: Number.isFinite(amountRaw) && amountRaw > 0 ? Math.round(amountRaw) : undefined,
+      addInfo: desParam || undefined,
+      shopName: settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+      badge: badgeParam || undefined,
+      dither: ditherParam || undefined,
+      contrast: contrastParam !== undefined && Number.isFinite(contrastParam) ? contrastParam : undefined,
+      brightness: brightnessParam !== undefined && Number.isFinite(brightnessParam) ? brightnessParam : undefined,
+      colorMode: colorModeParam || undefined,
+      fgColor: fgParam || undefined,
+      bgColor: bgParam || undefined,
+      preset,
+    });
+
+    const pngBody = pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength) as ArrayBuffer;
+    return new Response(pngBody, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/png',
+        'Cache-Control': isAdmin ? 'private, max-age=300' : 'public, max-age=3600',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        ...SECURITY_HEADERS,
+      },
+    });
   }
 
   if (method === 'GET' && path === '/api/qr/img') {
@@ -1041,6 +1181,8 @@ async function handleApiRequest(
         order_code?: string;
         customer_name?: string;
         expected_amount?: number;
+        discount?: number;
+        items?: OrderLineItem[];
         bank_code?: string;
         account_number?: string;
         account_holder?: string;
@@ -1052,6 +1194,8 @@ async function handleApiRequest(
           order_code: body.order_code,
           customer_name: body.customer_name,
           expected_amount: body.expected_amount,
+          discount: body.discount,
+          items: body.items,
           bank_code: String(body.bank_code || ''),
           account_number: String(body.account_number || ''),
           account_holder: String(body.account_holder || ''),
@@ -1065,6 +1209,30 @@ async function handleApiRequest(
         );
       }
     }
+  }
+
+  if (method === 'POST' && path === '/api/halftone/preset') {
+    const body = await readJsonBody<Record<string, unknown>>(request);
+    const sanitized = sanitizeHalftonePreset(body);
+    if (!sanitized) {
+      return json({ error: 'Dữ liệu Halftone Preset không hợp lệ' }, 400);
+    }
+    const settings = await getSettings(env.DB, env);
+    const nextList = [
+      sanitized,
+      ...settings.halftone_presets.filter((p) => p.preset_id !== sanitized.preset_id),
+    ].slice(0, 20);
+    const updated = await updateSettings(env.DB, { halftone_presets: nextList }, env);
+    return json({ ok: true, preset: sanitized, presets: updated.halftone_presets });
+  }
+
+  const halftoneDeleteMatch = path.match(/^\/api\/halftone\/preset\/([A-Za-z0-9_-]{1,48})$/);
+  if (method === 'DELETE' && halftoneDeleteMatch) {
+    const id = halftoneDeleteMatch[1];
+    const settings = await getSettings(env.DB, env);
+    const nextList = settings.halftone_presets.filter((p) => p.preset_id !== id);
+    const updated = await updateSettings(env.DB, { halftone_presets: nextList }, env);
+    return json({ ok: true, presets: updated.halftone_presets });
   }
 
   const payLinkMatch = path.match(/^\/api\/payment-links\/(\d+)(?:\/(cancel))?$/);
@@ -1461,7 +1629,12 @@ export default {
         return json({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal MCP error' } }, 500);
       }
     }
-    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/userapi/')) {
+    if (
+      url.pathname.startsWith('/api/') ||
+      url.pathname.startsWith('/userapi/') ||
+      url.pathname === '/img' ||
+      url.pathname === '/qr.png'
+    ) {
       try {
         return await handleApiRequest(request, env, ctx);
       } catch (err) {
