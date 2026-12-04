@@ -3,6 +3,8 @@ import { findBank, VIETQR_BANKS } from '../shared/banks';
 import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
 import { sanitizeHalftonePreset } from '../shared/halftone';
 import type {
+  AdminAuthMethod,
+  AdminPasswordSource,
   CatalogFieldMapping,
   EdgeCapabilities,
   OrderLineItem,
@@ -19,15 +21,18 @@ import {
   sha256Hex,
   signAdminSession,
   timingSafeEqualStr,
-  verifyAdminSession,
+  verifyAdminSessionDecoded,
   verifyWebhookSignature,
 } from './crypto';
 import {
   cancelPaymentLink,
   checkLoginRateLimit,
   clearLoginFailures,
+  createAdminSessionRecord,
+  createManualMcpOauthClient,
   createPaymentLink,
   createWebhook,
+  deleteMcpOauthClient,
   ensureSchema,
   exportTransactionsCsv,
   getDashboardSummary,
@@ -36,9 +41,11 @@ import {
   getSettings,
   getTransactionDetail,
   getWebhookById,
+  listActiveAdminSessions,
   listBankAccounts,
   listDeliveries,
   listInboundEvents,
+  listMcpOauthClients,
   listMcpOauthSessions,
   listPaymentLinks,
   listSepayApiTransactions,
@@ -47,10 +54,19 @@ import {
   listWebhooks,
   markGeneratedAdminPasswordClaimed,
   recordLoginFailure,
+  resolveAllowedAdminEmails,
+  resolveGoogleClientId,
   resolveRuntimeSecrets,
+  revokeAdminSessionById,
+  revokeAdminSessionBySessionId,
   revokeMcpOauthSession,
+  revokeOtherAdminSessions,
+  touchAdminSession,
+  updateCustomAdminPassword,
   updateSettings,
   updateWebhook,
+  validateTrackedAdminSession,
+  verifyAdminPasswordInput,
   type RuntimeSecrets,
 } from './db';
 import {
@@ -67,11 +83,11 @@ import { parseStoredMail } from '../shared/mail';
 import type { Env } from './env';
 import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificationBatch } from './parser';
 import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPayload } from './pipeline';
-import { verifyCloudflareAccessJwt, verifyTurnstileToken } from './security';
+import { verifyCloudflareAccessJwt, verifyGoogleIdToken, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
-import { handleMcpRequest } from './mcp';
+import { buildOpenApiSpec, handleGptActionRequest, handleMcpRequest } from './mcp';
 import { getMcpWidgetHtml, MCP_WIDGET_URIS } from '../shared/mcp-widgets';
-import { handleOauthRequest } from './oauth';
+import { handleOauthRequest, validateOauthClientRedirectUri } from './oauth';
 import { revokeStaffRealtimeSockets } from './realtime';
 import { synthesizeVietnameseSpeech } from './tts';
 
@@ -87,7 +103,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://cdn.vietqr.io https://img.vietqr.io https://vietqr.net; media-src 'self' blob: data:; connect-src 'self' ws: wss: https://challenges.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com; frame-src 'self' https://challenges.cloudflare.com; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://cdn.vietqr.io https://img.vietqr.io https://vietqr.net https://lh3.googleusercontent.com; media-src 'self' blob: data:; connect-src 'self' ws: wss: https://challenges.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com https://accounts.google.com; frame-src 'self' https://challenges.cloudflare.com https://accounts.google.com; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'",
 };
 
 class HttpError extends Error {
@@ -288,48 +304,154 @@ function readCookie(request: Request, name: string): string | null {
   return null;
 }
 
+const ADMIN_SESSION_TTL_SEC = 7 * 86400;
+
+interface ResolvedAdminAuth {
+  authenticated: boolean;
+  accessEmail: string | null;
+  authMethod: AdminAuthMethod | null;
+  currentSessionId: string | null;
+  passwordSource: AdminPasswordSource;
+}
+
+function buildSessionCookie(token: string, url: URL, maxAgeSeconds = ADMIN_SESSION_TTL_SEC): string {
+  const isSecure = url.protocol === 'https:';
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${isSecure ? '; Secure' : ''}`;
+}
+
+async function issueTrackedAdminSession(params: {
+  request: Request;
+  env: Env;
+  url: URL;
+  sessionSecret: string;
+  method: 'password' | 'google';
+  email?: string | null;
+}): Promise<{ jti: string; token: string; cookie: string }> {
+  const jti = generateRandomSecret('adm_', 12);
+  const email = params.email ? params.email.trim().toLowerCase() : null;
+  const token = await signAdminSession(params.sessionSecret, ADMIN_SESSION_TTL_SEC, {
+    jti,
+    method: params.method,
+    ...(email ? { email } : {}),
+  });
+  await createAdminSessionRecord(params.env.DB, {
+    sessionId: jti,
+    rawToken: token,
+    authMethod: params.method,
+    userEmail: email,
+    ipAddress: getClientIp(params.request),
+    userAgent: params.request.headers.get('user-agent') || null,
+    ttlSeconds: ADMIN_SESSION_TTL_SEC,
+  });
+  return {
+    jti,
+    token,
+    cookie: buildSessionCookie(token, params.url, ADMIN_SESSION_TTL_SEC),
+  };
+}
+
+async function enforceTurnstileIfConfigured(
+  env: Env,
+  turnstileToken: unknown,
+  clientIp: string,
+  hostname: string,
+): Promise<Response | null> {
+  const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim();
+  if (!turnstileSecret) return null;
+  const check = await verifyTurnstileToken({
+    token: String(turnstileToken || ''),
+    remoteIp: clientIp,
+    expectedHostname: hostname,
+    secretKey: turnstileSecret,
+  });
+  if (!check.ok) {
+    return json({ error: check.error || 'Xác minh Cloudflare Turnstile thất bại' }, 403);
+  }
+  return null;
+}
+
 async function resolveAdminAuth(
   request: Request,
   env: Env,
   secrets?: RuntimeSecrets,
-): Promise<{ authenticated: boolean; accessEmail: string | null }> {
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<ResolvedAdminAuth> {
   const url = new URL(request.url);
+  const resolved = secrets ?? (await resolveRuntimeSecrets(env.DB, env));
+  const unauth: ResolvedAdminAuth = {
+    authenticated: false,
+    accessEmail: null,
+    authMethod: null,
+    currentSessionId: null,
+    passwordSource: resolved.passwordSource,
+  };
+
   if (env.CF_ACCESS_TEAM_DOMAIN?.trim() && env.CF_ACCESS_AUD?.trim()) {
     const access = await verifyCloudflareAccessJwt(request, env);
     if (access.ok) {
       if (!isSameOriginMutation(request, url.origin)) {
-        return { authenticated: false, accessEmail: null };
+        return unauth;
       }
-      return { authenticated: true, accessEmail: access.email || null };
+      return {
+        authenticated: true,
+        accessEmail: access.email || null,
+        authMethod: 'cf_access',
+        currentSessionId: null,
+        passwordSource: resolved.passwordSource,
+      };
     }
   }
 
-  const resolved = secrets ?? (await resolveRuntimeSecrets(env.DB, env));
   const secret = resolved.sessionSecret;
   if (!secret || !resolved.adminPassword) {
-    return { authenticated: false, accessEmail: null };
+    return unauth;
   }
+
+  const validateToken = async (token: string): Promise<ResolvedAdminAuth | null> => {
+    const decoded = await verifyAdminSessionDecoded(token, secret);
+    if (!decoded.valid) return null;
+    if (decoded.jti) {
+      const active = await validateTrackedAdminSession(env.DB, decoded.jti, token);
+      if (!active) return null;
+      const touchPromise = touchAdminSession(env.DB, decoded.jti).catch(() => {});
+      if (waitUntil) waitUntil(touchPromise);
+      else await touchPromise;
+    }
+    const authMethod: AdminAuthMethod = decoded.method === 'google' ? 'google' : 'password';
+    return {
+      authenticated: true,
+      accessEmail: decoded.email || null,
+      authMethod,
+      currentSessionId: decoded.jti || null,
+      passwordSource: resolved.passwordSource,
+    };
+  };
 
   const authHeader = request.headers.get('authorization') || '';
   if (/^Bearer\s+/i.test(authHeader)) {
     const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
-    if (await verifyAdminSession(bearer, secret)) {
-      return { authenticated: true, accessEmail: null };
-    }
+    const res = await validateToken(bearer);
+    if (res) return res;
   }
 
   const cookieToken = readCookie(request, SESSION_COOKIE);
-  if (cookieToken && (await verifyAdminSession(cookieToken, secret))) {
+  if (cookieToken) {
     if (!isSameOriginMutation(request, url.origin)) {
-      return { authenticated: false, accessEmail: null };
+      return unauth;
     }
-    return { authenticated: true, accessEmail: null };
+    const res = await validateToken(cookieToken);
+    if (res) return res;
   }
-  return { authenticated: false, accessEmail: null };
+  return unauth;
 }
 
-async function isAdminAuthenticated(request: Request, env: Env, secrets?: RuntimeSecrets): Promise<boolean> {
-  const auth = await resolveAdminAuth(request, env, secrets);
+async function isAdminAuthenticated(
+  request: Request,
+  env: Env,
+  secrets?: RuntimeSecrets,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<boolean> {
+  const auth = await resolveAdminAuth(request, env, secrets, waitUntil);
   return auth.authenticated;
 }
 
@@ -509,10 +631,19 @@ async function handleApiRequest(
 
   if (method === 'GET' && path === '/api/auth/me') {
     const secrets = await resolveRuntimeSecrets(env.DB, env);
-    const auth = await resolveAdminAuth(request, env, secrets);
+    const [auth, settings] = await Promise.all([
+      resolveAdminAuth(request, env, secrets, waitUntil),
+      getSettings(env.DB, env),
+    ]);
+    const googleClientId = resolveGoogleClientId(settings, env);
     return json({
       authenticated: auth.authenticated,
       access_email: auth.accessEmail,
+      auth_method: auth.authMethod,
+      user_email: auth.accessEmail,
+      password_source: auth.passwordSource,
+      google_auth_enabled: Boolean(settings.google_auth_enabled && googleClientId),
+      google_client_id: googleClientId || null,
       app_title: env.APP_TITLE || 'Pay Personal',
       password_configured: Boolean(secrets.adminPassword),
       generated_admin_password:
@@ -526,14 +657,13 @@ async function handleApiRequest(
 
   if (method === 'POST' && path === '/api/auth/login') {
     const secrets = await resolveRuntimeSecrets(env.DB, env);
-    const adminPass = secrets.adminPassword;
-    if (!adminPass) {
+    if (!secrets.adminPassword) {
       return json(
         { error: 'Chưa cấu hình ADMIN_PASSWORD trên Worker (chạy wrangler secret put ADMIN_PASSWORD)' },
         503,
       );
     }
-    const clientIp = request.headers.get('cf-connecting-ip')?.trim() || 'local';
+    const clientIp = getClientIp(request);
     const rate = await checkLoginRateLimit(env.DB, clientIp);
     if (!rate.allowed) {
       return json(
@@ -544,21 +674,16 @@ async function handleApiRequest(
     }
 
     const body = await readJsonBody<{ password?: string; turnstile_token?: string }>(request, 16 * 1024);
-    const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim();
-    if (turnstileSecret) {
-      const check = await verifyTurnstileToken({
-        token: String(body.turnstile_token || ''),
-        remoteIp: clientIp,
-        expectedHostname: url.hostname,
-        secretKey: turnstileSecret,
-      });
-      if (!check.ok) {
-        return json({ error: check.error || 'Xác minh Cloudflare Turnstile thất bại' }, 403);
-      }
-    }
+    const turnstileError = await enforceTurnstileIfConfigured(
+      env,
+      body.turnstile_token,
+      clientIp,
+      url.hostname,
+    );
+    if (turnstileError) return turnstileError;
 
     const supplied = String(body.password || '');
-    if (!(await timingSafeEqualStr(supplied, adminPass))) {
+    if (!(await verifyAdminPasswordInput(supplied, secrets))) {
       await recordLoginFailure(env.DB, clientIp);
       return json({ error: 'Mật khẩu quản trị không chính xác' }, 401);
     }
@@ -566,19 +691,88 @@ async function handleApiRequest(
     if (secrets.adminPasswordGenerated && !secrets.adminPasswordClaimed) {
       await markGeneratedAdminPasswordClaimed(env.DB);
     }
-    const token = await signAdminSession(secrets.sessionSecret);
-    const isSecure = url.protocol === 'https:';
-    const cookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${isSecure ? '; Secure' : ''}`;
-    return json({ ok: true }, 200, { 'Set-Cookie': cookie });
+    const issued = await issueTrackedAdminSession({
+      request,
+      env,
+      url,
+      sessionSecret: secrets.sessionSecret,
+      method: 'password',
+    });
+    return json({ ok: true }, 200, { 'Set-Cookie': issued.cookie });
+  }
+
+  if (method === 'POST' && path === '/api/auth/google') {
+    const clientIp = getClientIp(request);
+    const rate = await checkLoginRateLimit(env.DB, clientIp);
+    if (!rate.allowed) {
+      return json(
+        { error: `Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau ${rate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) },
+      );
+    }
+
+    const body = await readJsonBody<{ credential?: string; turnstile_token?: string }>(request, 16 * 1024);
+    const turnstileError = await enforceTurnstileIfConfigured(
+      env,
+      body.turnstile_token,
+      clientIp,
+      url.hostname,
+    );
+    if (turnstileError) return turnstileError;
+
+    const settings = await getSettings(env.DB, env);
+    const googleClientId = resolveGoogleClientId(settings, env);
+    if (!settings.google_auth_enabled) {
+      return json({ error: 'Đăng nhập Google đang tắt trong cài đặt cửa hàng' }, 403);
+    }
+    if (!googleClientId) {
+      return json({ error: 'Chưa cấu hình Google OAuth Client ID' }, 400);
+    }
+
+    const verified = await verifyGoogleIdToken({
+      idToken: String(body.credential || ''),
+      expectedClientId: googleClientId,
+    });
+    if (!verified.ok || !verified.email) {
+      await recordLoginFailure(env.DB, clientIp);
+      return json({ error: verified.error || 'Xác thực Google ID token thất bại' }, 401);
+    }
+
+    const verifiedEmail = verified.email.trim().toLowerCase();
+    const allowedEmails = resolveAllowedAdminEmails(settings, env);
+    if (allowedEmails.length === 0 || !allowedEmails.includes(verifiedEmail)) {
+      await recordLoginFailure(env.DB, clientIp);
+      return json({ error: 'Tài khoản Google này chưa nằm trong danh sách email quản trị được phép' }, 403);
+    }
+
+    await clearLoginFailures(env.DB, clientIp);
+    const secrets = await resolveRuntimeSecrets(env.DB, env);
+    const issued = await issueTrackedAdminSession({
+      request,
+      env,
+      url,
+      sessionSecret: secrets.sessionSecret,
+      method: 'google',
+      email: verifiedEmail,
+    });
+    return json({ ok: true, email: verifiedEmail }, 200, { 'Set-Cookie': issued.cookie });
   }
 
   if (method === 'POST' && path === '/api/auth/logout') {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu đăng xuất chéo nguồn bị từ chối' }, 403);
     }
-    const isSecure = url.protocol === 'https:';
+    const cookieToken = readCookie(request, SESSION_COOKIE);
+    if (cookieToken) {
+      const secrets = await resolveRuntimeSecrets(env.DB, env);
+      const decoded = await verifyAdminSessionDecoded(cookieToken, secrets.sessionSecret);
+      if (decoded.valid && decoded.jti) {
+        await revokeAdminSessionBySessionId(env.DB, decoded.jti);
+      }
+    }
     return json({ ok: true }, 200, {
-      'Set-Cookie': `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${isSecure ? '; Secure' : ''}`,
+      'Set-Cookie': buildSessionCookie('', url, 0),
     });
   }
 
@@ -954,12 +1148,68 @@ async function handleApiRequest(
 
   // ─── Admin Authentication Gate for all remaining /api/* routes ───────────
   const adminSecrets = await resolveRuntimeSecrets(env.DB, env);
-  if (!(await isAdminAuthenticated(request, env, adminSecrets))) {
+  const adminAuth = await resolveAdminAuth(request, env, adminSecrets, waitUntil);
+  if (!adminAuth.authenticated) {
     return json({ error: 'Phiên đăng nhập hết hạn hoặc chưa xác thực' }, 401);
   }
 
   await ensureSchema(env.DB);
   const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+
+  if (method === 'POST' && path === '/api/auth/password') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const body = await readJsonBody<{ current_password?: string; new_password?: string }>(request, 8 * 1024);
+    const currentPassword = String(body.current_password || '');
+    const newPassword = String(body.new_password || '');
+    if (!(await verifyAdminPasswordInput(currentPassword, adminSecrets))) {
+      return json({ error: 'Mật khẩu hiện tại không chính xác' }, 401);
+    }
+    try {
+      await updateCustomAdminPassword(env.DB, env, newPassword);
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'Không thể cập nhật mật khẩu quản trị' },
+        400,
+      );
+    }
+    const nextSecrets = await resolveRuntimeSecrets(env.DB, env);
+    await revokeOtherAdminSessions(env.DB, null);
+    const issued = await issueTrackedAdminSession({
+      request,
+      env,
+      url,
+      sessionSecret: nextSecrets.sessionSecret,
+      method: adminAuth.authMethod === 'google' ? 'google' : 'password',
+      email: adminAuth.accessEmail,
+    });
+    return json({ ok: true }, 200, { 'Set-Cookie': issued.cookie });
+  }
+
+  if (method === 'GET' && path === '/api/auth/sessions') {
+    return json({ data: await listActiveAdminSessions(env.DB, adminAuth.currentSessionId) });
+  }
+
+  if (method === 'POST' && path === '/api/auth/sessions/revoke-others') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const revoked = await revokeOtherAdminSessions(env.DB, adminAuth.currentSessionId);
+    return json({ ok: true, revoked });
+  }
+
+  const adminSessionMatch = path.match(/^\/api\/auth\/sessions\/(\d+)$/);
+  if (method === 'DELETE' && adminSessionMatch) {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const deleted = await revokeAdminSessionById(env.DB, Number(adminSessionMatch[1]));
+    if (!deleted) {
+      return json({ error: 'Không tìm thấy phiên đăng nhập hoặc đã bị thu hồi' }, 404);
+    }
+    return json({ ok: true, data: await listActiveAdminSessions(env.DB, adminAuth.currentSessionId) });
+  }
 
   // Dashboard
   if (method === 'GET' && path === '/api/dashboard') {
@@ -1674,12 +1924,122 @@ async function handleApiRequest(
     return json({ ok: true, data: await listMcpOauthSessions(env.DB) });
   }
 
+  if (path === '/api/mcp/oauth/clients') {
+    if (method === 'GET') {
+      return json({ data: await listMcpOauthClients(env.DB) });
+    }
+    if (method === 'POST') {
+      if (!isSameOriginMutation(request, url.origin)) {
+        return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+      }
+      const body = await readJsonBody<{
+        client_name?: string;
+        redirect_uris?: unknown;
+        token_endpoint_auth_method?: string;
+      }>(request, 32 * 1024);
+      const clientName = typeof body.client_name === 'string' ? body.client_name.trim() : '';
+      if (!clientName) {
+        return json({ error: 'Tên OAuth Client không được để trống' }, 400);
+      }
+      if (!Array.isArray(body.redirect_uris) || body.redirect_uris.length === 0 || body.redirect_uris.length > 20) {
+        return json({ error: 'redirect_uris phải là mảng gồm 1 đến 20 đường dẫn hợp lệ' }, 400);
+      }
+      const validatedUris: string[] = [];
+      try {
+        for (const item of body.redirect_uris) {
+          validatedUris.push(validateOauthClientRedirectUri(String(item)));
+        }
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'redirect_uri không hợp lệ' }, 400);
+      }
+      const authMethodRaw = body.token_endpoint_auth_method ? String(body.token_endpoint_auth_method).trim() : 'none';
+      if (
+        authMethodRaw !== 'none' &&
+        authMethodRaw !== 'client_secret_post' &&
+        authMethodRaw !== 'client_secret_basic'
+      ) {
+        return json({ error: 'token_endpoint_auth_method không hợp lệ' }, 400);
+      }
+      try {
+        const created = await createManualMcpOauthClient(env.DB, {
+          client_name: clientName,
+          redirect_uris: validatedUris,
+          token_endpoint_auth_method: authMethodRaw,
+        });
+        return json(
+          {
+            data: created.client,
+            ...(created.clientSecret ? { client_secret: created.clientSecret } : {}),
+          },
+          201,
+        );
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'Không thể tạo OAuth Client' }, 400);
+      }
+    }
+  }
+
+  const oauthClientMatch = path.match(/^\/api\/mcp\/oauth\/clients\/([^/]+)$/);
+  if (method === 'DELETE' && oauthClientMatch) {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    let clientId: string;
+    try {
+      clientId = decodeURIComponent(oauthClientMatch[1]).trim();
+    } catch {
+      return json({ error: 'client_id không hợp lệ' }, 400);
+    }
+    const deleted = await deleteMcpOauthClient(env.DB, clientId);
+    if (!deleted) {
+      return json({ error: 'Không tìm thấy OAuth Client' }, 404);
+    }
+    return json({ ok: true });
+  }
+
   return json({ error: 'API endpoint không tồn tại' }, 404);
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+    if (url.pathname === '/openapi.json') {
+      const reqMethod = request.method.toUpperCase();
+      const openApiCorsHeaders = {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
+        'Access-Control-Max-Age': '86400',
+      };
+      if (reqMethod === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...openApiCorsHeaders } });
+      }
+      if (reqMethod !== 'GET') {
+        return json({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, OPTIONS', ...openApiCorsHeaders });
+      }
+      const settings = await getSettings(env.DB, env);
+      const spec = buildOpenApiSpec(
+        url.origin,
+        settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+        settings,
+      );
+      return json(spec, 200, openApiCorsHeaders);
+    }
+    const gptActionMatch = url.pathname.match(/^\/api\/gpt\/actions\/([^/]+)$/);
+    if (gptActionMatch) {
+      try {
+        const toolName = decodeURIComponent(gptActionMatch[1]);
+        const isSameOriginAdmin =
+          request.method.toUpperCase() === 'POST'
+            ? await isAdminAuthenticated(request, env, undefined, waitUntil)
+            : false;
+        return await handleGptActionRequest(request, env, toolName, ctx, isSameOriginAdmin);
+      } catch (err) {
+        console.error('[pay-personal] Unhandled GPT Action error:', err);
+        return json({ ok: false, error: 'Internal GPT Action error' }, 500);
+      }
+    }
     if (
       url.pathname.startsWith('/.well-known/oauth-') ||
       url.pathname === '/.well-known/openid-configuration' ||
@@ -1687,7 +2047,9 @@ export default {
     ) {
       try {
         const isAdmin =
-          url.pathname === '/oauth/authorize' ? await isAdminAuthenticated(request, env) : false;
+          url.pathname === '/oauth/authorize'
+            ? await isAdminAuthenticated(request, env, undefined, waitUntil)
+            : false;
         return await handleOauthRequest(request, env, isAdmin);
       } catch (err) {
         console.error('[pay-personal] Unhandled OAuth error:', err);
@@ -1697,7 +2059,9 @@ export default {
     if (url.pathname === '/mcp' || url.pathname === '/api/mcp') {
       try {
         const isSameOriginAdmin =
-          request.method.toUpperCase() === 'POST' ? await isAdminAuthenticated(request, env) : false;
+          request.method.toUpperCase() === 'POST'
+            ? await isAdminAuthenticated(request, env, undefined, waitUntil)
+            : false;
         return await handleMcpRequest(request, env, ctx, isSameOriginAdmin);
       } catch (err) {
         console.error('[pay-personal] Unhandled MCP error:', err);

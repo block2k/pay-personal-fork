@@ -29,6 +29,7 @@ import type {
   HalftoneColorMode,
   HalftoneDitherMethod,
   HalftonePreset,
+  McpToolGroupId,
   OrderLineItem,
   PaymentLinkRecord,
   QrStudioTemplate,
@@ -973,7 +974,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ];
 
-export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
+export type { McpToolGroupId };
 
 export interface McpToolGroupDef {
   id: McpToolGroupId;

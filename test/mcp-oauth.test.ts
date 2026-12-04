@@ -93,7 +93,7 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       client_id_metadata_document_supported: true,
       authorization_response_iss_parameter_supported: true,
       scopes_supported: ['mcp:read', 'mcp:write'],

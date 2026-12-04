@@ -7,6 +7,7 @@ import {
   getSettings,
   recordLoginFailure,
   resolveRuntimeSecrets,
+  verifyAdminPasswordInput,
 } from './db';
 import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
@@ -807,7 +808,7 @@ async function handleAuthorize(
         429,
       );
     }
-    if (!submittedPassword || !(await timingSafeEqualStr(submittedPassword, secrets.adminPassword))) {
+    if (!submittedPassword || !(await verifyAdminPasswordInput(submittedPassword, secrets))) {
       await recordLoginFailure(env.DB, clientIp);
       const freshCsrf = await signAuthorizeCsrfToken(secrets.sessionSecret, {
         clientId: client.client_id,

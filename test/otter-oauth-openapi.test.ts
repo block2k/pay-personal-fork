@@ -773,6 +773,44 @@ describe('Otter OAuth 2.1 + MCP Tool Groups + OpenAPI GPT Actions', () => {
     expect(rateLimited.status).toBe(429);
     expect(Number(rateLimited.headers.get('retry-after'))).toBeGreaterThan(0);
 
+    // Top-level worker.fetch routing for /openapi.json and /api/gpt/actions/:toolName
+    const openApiOpt = await worker.fetch(
+      new Request('https://pay.example.com/openapi.json', { method: 'OPTIONS' }),
+      env,
+    );
+    expect(openApiOpt.status).toBe(204);
+    expect(openApiOpt.headers.get('access-control-allow-origin')).toBe('*');
+
+    const openApiRes = await worker.fetch(new Request('https://pay.example.com/openapi.json'), env);
+    expect(openApiRes.status).toBe(200);
+    expect(openApiRes.headers.get('access-control-allow-origin')).toBe('*');
+    const openApiJson = (await openApiRes.json()) as {
+      openapi: string;
+      paths: Record<string, unknown>;
+    };
+    expect(openApiJson.openapi).toBe('3.1.0');
+    expect(openApiJson.paths['/api/gpt/actions/get_shop_settings']).toBeDefined();
+
+    const gptActionOpt = await worker.fetch(
+      new Request('https://pay.example.com/api/gpt/actions/get_shop_settings', { method: 'OPTIONS' }),
+      env,
+    );
+    expect(gptActionOpt.status).toBe(204);
+
+    const gptActionHttp = await worker.fetch(
+      new Request('https://pay.example.com/api/gpt/actions/get_shop_settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${readTok.access_token}`,
+        },
+        body: '{}',
+      }),
+      env,
+    );
+    expect(gptActionHttp.status).toBe(200);
+    expect(((await gptActionHttp.json()) as { ok: boolean }).ok).toBe(true);
+
     // Suppress unused variable warning for sessionCookie
     expect(sessionCookie).toContain('pp_session=');
   });

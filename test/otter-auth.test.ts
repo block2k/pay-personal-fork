@@ -28,6 +28,7 @@ import {
   verifyAdminPasswordInput,
 } from '../src/worker/db';
 import type { Env } from '../src/worker/env';
+import worker from '../src/worker/index';
 import { clearGoogleJwksCache, verifyGoogleIdToken, type AccessJwk } from '../src/worker/security';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 
@@ -501,5 +502,336 @@ describe('Otter Auth Upgrade — Crypto, Persistence, Sessions & Google ID Token
       .first<{ revoked_at: string | null }>();
     expect(tokenAfter?.revoked_at).not.toBeNull();
     expect((await listMcpOauthClients(db)).map((c) => c.client_id)).toEqual([publicClient.client.client_id]);
+  });
+
+  it('wires HTTP routes for tracked sessions, password change + OAuth consent, Google login, and OAuth clients CRUD', async () => {
+    clearGoogleJwksCache();
+    const db = createMemoryD1();
+    const env = createEnv(db);
+
+    const extractCookie = (res: Response): string => {
+      const setCookie = res.headers.get('set-cookie') || '';
+      expect(setCookie).toContain('SameSite=Lax');
+      const m = setCookie.match(/pp_session=([^;]+)/);
+      if (!m) throw new Error(`Missing pp_session cookie in: ${setCookie}`);
+      return `pp_session=${m[1]}`;
+    };
+
+    // 1. Initial /api/auth/me exposes generated password & strict CSP with Google origins
+    const initialMeRes = await worker.fetch(new Request('https://pay.example.com/api/auth/me'), env);
+    expect(initialMeRes.status).toBe(200);
+    const csp = initialMeRes.headers.get('content-security-policy') || '';
+    expect(csp).toContain('https://accounts.google.com');
+    expect(csp).toContain('https://lh3.googleusercontent.com');
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
+    const initialMe = (await initialMeRes.json()) as {
+      authenticated: boolean;
+      password_source: string;
+      generated_admin_password: string | null;
+      google_auth_enabled: boolean;
+      google_client_id: string | null;
+    };
+    expect(initialMe.authenticated).toBe(false);
+    expect(initialMe.password_source).toBe('generated');
+    expect(initialMe.generated_admin_password).toBeTruthy();
+    expect(initialMe.google_auth_enabled).toBe(false);
+    expect(initialMe.google_client_id).toBeNull();
+
+    // 2. Login twice -> 2 tracked sessions, revoke-others invalidates older cookie
+    const login1 = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: initialMe.generated_admin_password }),
+      }),
+      env,
+    );
+    expect(login1.status).toBe(200);
+    const cookie1 = extractCookie(login1);
+
+    const login2 = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'TestBrowser/2.0' },
+        body: JSON.stringify({ password: initialMe.generated_admin_password }),
+      }),
+      env,
+    );
+    expect(login2.status).toBe(200);
+    const cookie2 = extractCookie(login2);
+
+    const sessionsRes = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/sessions', { headers: { Cookie: cookie2 } }),
+      env,
+    );
+    expect(sessionsRes.status).toBe(200);
+    const sessionsJson = (await sessionsRes.json()) as {
+      data: Array<{ id: number; is_current: boolean; auth_method: string }>;
+    };
+    expect(sessionsJson.data).toHaveLength(2);
+    expect(sessionsJson.data.filter((s) => s.is_current)).toHaveLength(1);
+
+    const revokeOthersRes = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/sessions/revoke-others', {
+        method: 'POST',
+        headers: { Cookie: cookie2 },
+      }),
+      env,
+    );
+    expect(revokeOthersRes.status).toBe(200);
+    expect(((await revokeOthersRes.json()) as { revoked: number }).revoked).toBe(1);
+
+    const oldCookieMe = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/sessions', { headers: { Cookie: cookie1 } }),
+      env,
+    );
+    expect(oldCookieMe.status).toBe(401);
+
+    // 3. Change admin password -> rotates sessionSecret, keeps current session logged in, updates /oauth/authorize check
+    const wrongPassRes = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie2 },
+        body: JSON.stringify({ current_password: 'wrong-password', new_password: 'NewStrongPassword!99' }),
+      }),
+      env,
+    );
+    expect(wrongPassRes.status).toBe(401);
+
+    const changePassRes = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie2 },
+        body: JSON.stringify({
+          current_password: initialMe.generated_admin_password,
+          new_password: 'NewStrongPassword!99',
+        }),
+      }),
+      env,
+    );
+    expect(changePassRes.status).toBe(200);
+    const cookieAfterPass = extractCookie(changePassRes);
+
+    const meAfterPass = (await (
+      await worker.fetch(
+        new Request('https://pay.example.com/api/auth/me', { headers: { Cookie: cookieAfterPass } }),
+        env,
+      )
+    ).json()) as { authenticated: boolean; password_source: string; auth_method: string };
+    expect(meAfterPass.authenticated).toBe(true);
+    expect(meAfterPass.password_source).toBe('custom');
+    expect(meAfterPass.auth_method).toBe('password');
+
+    // Old generated password no longer works, new custom password works
+    const oldLoginFail = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: initialMe.generated_admin_password }),
+      }),
+      env,
+    );
+    expect(oldLoginFail.status).toBe(401);
+
+    // Verify /oauth/authorize POST validates against custom PBKDF2 password hash
+    const createdClientRes = await worker.fetch(
+      new Request('https://pay.example.com/api/mcp/oauth/clients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieAfterPass },
+        body: JSON.stringify({
+          client_name: 'Otter Manual Client',
+          redirect_uris: ['https://chatgpt.com/aip/*'],
+          token_endpoint_auth_method: 'client_secret_basic',
+        }),
+      }),
+      env,
+    );
+    expect(createdClientRes.status).toBe(201);
+    const createdClientJson = (await createdClientRes.json()) as {
+      data: { client_id: string; redirect_uris: string[] };
+      client_secret?: string;
+    };
+    expect(createdClientJson.client_secret).toMatch(/^mcp_sec_/);
+
+    const verifierBytes = new Uint8Array(32);
+    crypto.getRandomValues(verifierBytes);
+    const verifier = toBase64UrlBytes(verifierBytes);
+    const challenge = toBase64UrlBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+
+    const badOauthAuth = await worker.fetch(
+      new Request('https://pay.example.com/oauth/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: createdClientJson.data.client_id,
+          redirect_uri: 'https://chatgpt.com/aip/g-123/oauth/callback',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:read',
+          decision: 'allow',
+          password: '__custom_hash__',
+        }).toString(),
+      }),
+      env,
+    );
+    expect(badOauthAuth.status).toBe(401);
+
+    const okOauthAuth = await worker.fetch(
+      new Request('https://pay.example.com/oauth/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: createdClientJson.data.client_id,
+          redirect_uri: 'https://chatgpt.com/aip/g-123/oauth/callback',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:read',
+          decision: 'allow',
+          password: 'NewStrongPassword!99',
+        }).toString(),
+      }),
+      env,
+    );
+    expect(okOauthAuth.status).toBe(302);
+    expect(okOauthAuth.headers.get('location')).toContain('code=mcp_code_');
+
+    // List and delete manual OAuth client
+    const listClientsRes = await worker.fetch(
+      new Request('https://pay.example.com/api/mcp/oauth/clients', { headers: { Cookie: cookieAfterPass } }),
+      env,
+    );
+    expect(listClientsRes.status).toBe(200);
+    expect(((await listClientsRes.json()) as { data: unknown[] }).data).toHaveLength(1);
+
+    const delClientRes = await worker.fetch(
+      new Request(`https://pay.example.com/api/mcp/oauth/clients/${encodeURIComponent(createdClientJson.data.client_id)}`, {
+        method: 'DELETE',
+        headers: { Cookie: cookieAfterPass },
+      }),
+      env,
+    );
+    expect(delClientRes.status).toBe(200);
+    const delAgainRes = await worker.fetch(
+      new Request(`https://pay.example.com/api/mcp/oauth/clients/${encodeURIComponent(createdClientJson.data.client_id)}`, {
+        method: 'DELETE',
+        headers: { Cookie: cookieAfterPass },
+      }),
+      env,
+    );
+    expect(delAgainRes.status).toBe(404);
+
+    // 4. Google Sign-In HTTP flow
+    const googleClientId = 'otter-http-client.apps.googleusercontent.com';
+    const googleSigner = await createEphemeralRsaSigner('google-http-kid');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const disallowedToken = await googleSigner.signJwt({
+      iss: 'https://accounts.google.com',
+      aud: googleClientId,
+      exp: nowSec + 600,
+      iat: nowSec,
+      email: 'stranger@example.com',
+      email_verified: true,
+    });
+    const allowedToken = await googleSigner.signJwt({
+      iss: 'https://accounts.google.com',
+      aud: googleClientId,
+      exp: nowSec + 600,
+      iat: nowSec,
+      email: 'Owner@Example.com',
+      email_verified: true,
+    });
+
+    // Disabled initially -> 403
+    const disabledGoogleRes = await worker.fetch(
+      new Request('https://pay.example.com/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential: allowedToken }),
+      }),
+      env,
+    );
+    expect(disabledGoogleRes.status).toBe(403);
+
+    await updateSettings(
+      db,
+      {
+        google_auth_enabled: true,
+        google_client_id: googleClientId,
+        admin_allowed_emails: ['owner@example.com'],
+      },
+      env,
+    );
+
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (targetUrl.startsWith('https://www.googleapis.com/oauth2/v3/certs')) {
+        return new Response(JSON.stringify({ keys: [googleSigner.publicJwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(input, init);
+    });
+
+    try {
+      const rejectedGoogleRes = await worker.fetch(
+        new Request('https://pay.example.com/api/auth/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: disallowedToken }),
+        }),
+        env,
+      );
+      expect(rejectedGoogleRes.status).toBe(403);
+
+      const okGoogleRes = await worker.fetch(
+        new Request('https://pay.example.com/api/auth/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: allowedToken }),
+        }),
+        env,
+      );
+      expect(okGoogleRes.status).toBe(200);
+      expect(((await okGoogleRes.json()) as { ok: boolean; email: string }).email).toBe('owner@example.com');
+      const googleCookie = extractCookie(okGoogleRes);
+
+      const googleMeRes = await worker.fetch(
+        new Request('https://pay.example.com/api/auth/me', { headers: { Cookie: googleCookie } }),
+        env,
+      );
+      const googleMe = (await googleMeRes.json()) as {
+        authenticated: boolean;
+        auth_method: string;
+        user_email: string;
+        google_auth_enabled: boolean;
+        google_client_id: string;
+      };
+      expect(googleMe.authenticated).toBe(true);
+      expect(googleMe.auth_method).toBe('google');
+      expect(googleMe.user_email).toBe('owner@example.com');
+      expect(googleMe.google_auth_enabled).toBe(true);
+      expect(googleMe.google_client_id).toBe(googleClientId);
+
+      // Logout revokes the tracked Google session so replaying cookie fails
+      const logoutRes = await worker.fetch(
+        new Request('https://pay.example.com/api/auth/logout', {
+          method: 'POST',
+          headers: { Cookie: googleCookie },
+        }),
+        env,
+      );
+      expect(logoutRes.status).toBe(200);
+      const replayAfterLogout = await worker.fetch(
+        new Request('https://pay.example.com/api/auth/sessions', { headers: { Cookie: googleCookie } }),
+        env,
+      );
+      expect(replayAfterLogout.status).toBe(401);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
