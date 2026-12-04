@@ -18,6 +18,7 @@ import {
   parseHexRgb,
   sanitizeHalftonePreset,
 } from '../shared/halftone';
+import { getMcpWidgetHtml, MCP_APP_MIME, MCP_WIDGET_URIS } from '../shared/mcp-widgets';
 import { parseStoredMail } from '../shared/mail';
 import type {
   AppSettings,
@@ -43,7 +44,7 @@ import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../shared
 import { amountToVietnameseWords } from '../shared/vn-speech';
 import { classifyWithWorkersAi } from './ai-classifier';
 import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
-import { timingSafeEqualStr } from './crypto';
+import { sha256Hex, timingSafeEqualStr } from './crypto';
 import {
   cancelPaymentLink,
   checkLoginRateLimit,
@@ -76,11 +77,22 @@ import {
 import type { Env } from './env';
 import { parseBankNotification } from './parser';
 import { ingestWebhookJson } from './pipeline';
+import { renderVietQrPng } from './qr-png';
 import { revokeStaffRealtimeSockets } from './realtime';
 
 const SUPPORTED_MCP_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 const MAX_BATCH_SIZE = 20;
 const MAX_MCP_BYTES = 256 * 1024;
+const MCP_SERVER_INSTRUCTIONS =
+  'Pay Personal MCP (VietQR, VND & SePay webhooks). VND uses integers. Order codes: uppercase alphanumeric (e.g. DH1024). QR/links require shop bank_accounts allowlist (omit bank_code/account_number for default). Read: get_dashboard_summary, list_transactions, check_order_payment, generate_vietqr, get_shop_settings. Write (mcp_allow_write + mcp:write): create_payment_link, update_shop_settings, configure_receipt_style.';
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -100,6 +112,15 @@ interface McpToolDef {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
+  _meta?: Record<string, unknown>;
+}
+
+interface McpResourceDef {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+  _meta?: Record<string, unknown>;
 }
 
 export interface PublicHalftonePresetSummary {
@@ -141,6 +162,7 @@ export interface PublicMcpSettingsView {
   staff_allowed_banks: string[];
   mcp_enabled: boolean;
   mcp_allow_write: boolean;
+  can_write: boolean;
   inbound_email_address: string;
   email_backup_forward_to: string;
 }
@@ -157,7 +179,7 @@ function summarizeHalftonePreset(p: HalftonePreset): PublicHalftonePresetSummary
   };
 }
 
-function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
+function toPublicMcpSettings(s: AppSettings, canWrite = s.mcp_allow_write): PublicMcpSettingsView {
   return {
     shop_name: s.shop_name,
     shop_phone: s.shop_phone,
@@ -187,6 +209,7 @@ function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
     staff_allowed_banks: s.staff_allowed_banks,
     mcp_enabled: s.mcp_enabled,
     mcp_allow_write: s.mcp_allow_write,
+    can_write: canWrite,
     inbound_email_address: s.inbound_email_address,
     email_backup_forward_to: s.email_backup_forward_to,
   };
@@ -302,7 +325,7 @@ function mcpCorsHeaders(extra?: Record<string, string>): Record<string, string> 
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
       'Content-Type, Accept, Authorization, X-Api-Key, X-MCP-Key, Mcp-Session-Id, MCP-Protocol-Version',
-    'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     ...extra,
@@ -355,6 +378,16 @@ export const MCP_TOOLS: McpToolDef[] = [
       'Lấy tổng thu/chi hôm nay, số lượng giao dịch, tỷ lệ bắn webhook, số dư từng tài khoản ngân hàng và 10 giao dịch mới nhất.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.dashboard, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.dashboard,
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Pay Personal — Dòng tiền' },
+          { type: 'global', title: 'Pay Personal — Dòng tiền' },
+        ],
+      },
+    },
   },
   {
     name: 'list_transactions',
@@ -375,6 +408,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.dashboard, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.dashboard,
+    },
   },
   {
     name: 'get_transaction_detail',
@@ -405,6 +442,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.qrCheckout, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.qrCheckout,
+    },
   },
   {
     name: 'list_bank_accounts',
@@ -457,6 +498,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.qrCheckout, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.qrCheckout,
+    },
   },
   {
     name: 'list_payment_links',
@@ -514,6 +559,13 @@ export const MCP_TOOLS: McpToolDef[] = [
     description: 'Đọc tên shop, địa chỉ, SĐT, lời chào hoá đơn, mẫu QR quầy, tiền tố mã đơn và trạng thái bật/tắt Telegram/Workers AI/MCP.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.shopStudio, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.shopStudio,
+      'com.google.antigravity/ui': {
+        entrypoints: [{ type: 'aux_pane', title: 'Pay Personal — Mẫu hoá đơn' }],
+      },
+    },
   },
   {
     name: 'create_payment_link',
@@ -554,6 +606,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.qrCheckout, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.qrCheckout,
+    },
   },
   {
     name: 'cancel_payment_link',
@@ -651,6 +707,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.shopStudio, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.shopStudio,
+    },
   },
   {
     name: 'manage_webhook',
@@ -813,6 +873,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: {
+      ui: { resourceUri: MCP_WIDGET_URIS.shopStudio, visibility: ['model', 'app'] },
+      'openai/outputTemplate': MCP_WIDGET_URIS.shopStudio,
+    },
   },
   {
     name: 'configure_alerts_and_security',
@@ -909,7 +973,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ];
 
-const MCP_RESOURCES = [
+const MCP_RESOURCES: McpResourceDef[] = [
   {
     uri: 'pay://dashboard/summary',
     name: 'Tổng quan dòng tiền',
@@ -957,6 +1021,27 @@ const MCP_RESOURCES = [
     name: 'Mẫu hoá đơn & thẻ VietQR Studio',
     description: 'Danh sách 10 mẫu thiết kế hoá đơn, 5 mẫu thẻ VietQR Studio và các tuỳ chọn kiểu dáng hợp lệ.',
     mimeType: 'application/json',
+  },
+  {
+    uri: MCP_WIDGET_URIS.qrCheckout,
+    name: 'Thẻ VietQR & Đối soát trực tiếp',
+    description: 'Widget tương tác hiển thị mã VietQR PNG, đổi 5 mẫu thẻ và kiểm tra tiền về ngay trong khung chat.',
+    mimeType: MCP_APP_MIME,
+    _meta: { ui: { prefersBorder: false } },
+  },
+  {
+    uri: MCP_WIDGET_URIS.dashboard,
+    name: 'Bảng Doanh thu 7 ngày & Giao dịch',
+    description: 'Widget tổng quan thu/chi, biểu đồ 7 ngày, số dư tài khoản và bảng tra cứu giao dịch trực tiếp.',
+    mimeType: MCP_APP_MIME,
+    _meta: { ui: { prefersBorder: false } },
+  },
+  {
+    uri: MCP_WIDGET_URIS.shopStudio,
+    name: 'Xưởng Mẫu hoá đơn & Cài đặt Shop',
+    description: 'Widget tuỳ biến 10 mẫu hoá đơn, 8 màu nhấn và thông tin cửa hàng ngay trong khung chat.',
+    mimeType: MCP_APP_MIME,
+    _meta: { ui: { prefersBorder: false } },
   },
 ];
 
@@ -1117,6 +1202,7 @@ async function executeMcpTool(
   env: Env,
   origin: string,
   settings: AppSettings,
+  effectiveAllowWrite: boolean,
   waitUntil?: (p: Promise<unknown>) => void,
 ) {
   const def = MCP_TOOLS.find((t) => t.name === name);
@@ -1124,11 +1210,12 @@ async function executeMcpTool(
     return { unknownTool: true as const };
   }
 
-  if (!def.annotations.readOnlyHint && !settings.mcp_allow_write) {
+  if (!def.annotations.readOnlyHint && !effectiveAllowWrite) {
+    const reason = !settings.mcp_allow_write
+      ? `Công cụ "${name}" bị chặn vì MCP đang bật chế độ Chỉ đọc (mcp_allow_write = false). Hãy bật quyền Ghi trong trang MCP cho AI điều khiển nếu muốn cho phép thao tác này.`
+      : `Công cụ "${name}" bị chặn vì OAuth token hiện tại chỉ có quyền Chỉ đọc (scope mcp:read, thiếu mcp:write). Hãy cấp quyền mcp:write khi uỷ quyền OAuth để thực hiện thao tác này.`;
     return {
-      result: toolErr(
-        `Công cụ "${name}" bị chặn vì MCP đang bật chế độ Chỉ đọc (mcp_allow_write = false). Hãy bật quyền Ghi trong trang MCP cho AI điều khiển nếu muốn cho phép thao tác này.`,
-      ),
+      result: toolErr(reason),
     };
   }
 
@@ -1138,7 +1225,7 @@ async function executeMcpTool(
     switch (name) {
       case 'get_dashboard_summary': {
         const summary = await getDashboardSummary(env.DB);
-        return { result: toolOk(redactDashboardSummaryForMcp(summary, settings.mcp_allow_write)) };
+        return { result: toolOk(redactDashboardSummaryForMcp(summary, effectiveAllowWrite)) };
       }
 
       case 'list_transactions': {
@@ -1235,6 +1322,39 @@ async function executeMcpTool(
         if (typeof args.bg === 'string' && args.bg.trim()) imgParams.set('bg', args.bg.trim());
         if (typeof args.preset === 'string' && args.preset.trim()) imgParams.set('preset', args.preset.trim());
 
+        const presetId = typeof args.preset === 'string' ? args.preset.trim() : '';
+        const presetObj = presetId
+          ? settings.halftone_presets.find((p) => p.preset_id === presetId) || null
+          : null;
+        const pngBytes = renderVietQrPng({
+          payload: emvPayload,
+          template,
+          bankCode: bank.code,
+          bankShortName: bank.shortName,
+          accountNumber: accNumber,
+          accountHolder: accHolder,
+          amount: amountNum > 0 ? amountNum : undefined,
+          addInfo: content || undefined,
+          shopName: settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+          badge: typeof args.badge === 'string' && args.badge.trim() ? args.badge.trim().slice(0, 24) : undefined,
+          dither: typeof args.dither === 'string' && args.dither.trim() ? normalizeDitherMethod(args.dither) : undefined,
+          contrast:
+            typeof args.contrast === 'number' && Number.isFinite(args.contrast)
+              ? Math.max(0.2, Math.min(3.0, args.contrast))
+              : undefined,
+          brightness:
+            typeof args.brightness === 'number' && Number.isFinite(args.brightness)
+              ? Math.max(-0.8, Math.min(0.8, args.brightness))
+              : undefined,
+          colorMode:
+            typeof args.color_mode === 'string' && args.color_mode.trim()
+              ? normalizeColorMode(args.color_mode)
+              : undefined,
+          fgColor: typeof args.fg === 'string' && args.fg.trim() ? args.fg.trim() : undefined,
+          bgColor: typeof args.bg === 'string' && args.bg.trim() ? args.bg.trim() : undefined,
+          preset: presetObj,
+        });
+
         return {
           result: toolOk({
             bank_code: bank.code,
@@ -1248,6 +1368,7 @@ async function executeMcpTool(
             template,
             emv_payload: emvPayload,
             qr_png_url: `${origin}/img?${imgParams.toString()}`,
+            qr_png_data_url: `data:image/png;base64,${bytesToBase64(pngBytes)}`,
             qr_svg_url: `${origin}/api/qr/img?${qrSvgParams.toString()}`,
             vietqr_image_url: buildVietQRImageUrl({
               bankCode: bank.code,
@@ -1320,7 +1441,7 @@ async function executeMcpTool(
       }
 
       case 'get_shop_settings': {
-        return { result: toolOk(toPublicMcpSettings(settings)) };
+        return { result: toolOk(toPublicMcpSettings(settings, effectiveAllowWrite)) };
       }
 
       case 'create_payment_link': {
@@ -1345,11 +1466,30 @@ async function executeMcpTool(
           account_holder: accountHolder,
         });
 
+        const emvPayload = generateVietQRPayload({
+          bin: bank.bin,
+          accountNumber: created.account_number,
+          amount: created.expected_amount > 0 ? created.expected_amount : undefined,
+          addInfo: created.order_code || undefined,
+        });
+        const pngBytes = renderVietQrPng({
+          payload: emvPayload,
+          template: 'sepay',
+          bankCode: created.bank_code,
+          bankShortName: bank.shortName,
+          accountNumber: created.account_number,
+          accountHolder: created.account_holder,
+          amount: created.expected_amount > 0 ? created.expected_amount : undefined,
+          addInfo: created.order_code || undefined,
+          shopName: settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+        });
+
         return {
           result: toolOk({
             payment_link: created,
             checkout_url: `${origin}/pay/${created.slug}`,
             qr_png_url: `${origin}/img?bank=${encodeURIComponent(created.bank_code)}&acc=${encodeURIComponent(created.account_number)}&amount=${created.expected_amount}&des=${encodeURIComponent(created.order_code)}&template=sepay`,
+            qr_png_data_url: `data:image/png;base64,${bytesToBase64(pngBytes)}`,
             qr_svg_url: `${origin}/api/qr/img?bank=${encodeURIComponent(created.bank_code)}&acc=${encodeURIComponent(created.account_number)}&amount=${created.expected_amount}&des=${encodeURIComponent(created.order_code)}`,
             amount_in_words: created.expected_amount > 0 ? amountToVietnameseWords(created.expected_amount) : null,
           }),
@@ -1493,7 +1633,7 @@ async function executeMcpTool(
           safePatch.inbound_email_address = String(args.inbound_email_address);
         }
         const updated = await updateSettings(env.DB, safePatch, env);
-        return { result: toolOk(toPublicMcpSettings(updated)) };
+        return { result: toolOk(toPublicMcpSettings(updated, effectiveAllowWrite)) };
       }
 
       case 'manage_webhook': {
@@ -1857,7 +1997,7 @@ async function executeMcpTool(
         if (patch.staff_viewer_enabled === false || patch.staff_allowed_banks !== undefined) {
           await revokeStaffRealtimeSockets(env);
         }
-        return { result: toolOk(toPublicMcpSettings(updated)) };
+        return { result: toolOk(toPublicMcpSettings(updated, effectiveAllowWrite)) };
       }
 
       case 'configure_alerts_and_security': {
@@ -1915,7 +2055,7 @@ async function executeMcpTool(
         if (patch.staff_viewer_enabled === false || patch.staff_allowed_banks !== undefined) {
           await revokeStaffRealtimeSockets(env);
         }
-        return { result: toolOk(toPublicMcpSettings(updated)) };
+        return { result: toolOk(toPublicMcpSettings(updated, effectiveAllowWrite)) };
       }
 
       case 'manage_halftone_presets': {
@@ -2017,7 +2157,7 @@ async function executeMcpTool(
           const mail = parseStoredMail(ev.payload_json);
           const hasConfirmation = Boolean(mail && (mail.confirmation_code || mail.confirmation_link || mail.requested_by));
           const confirmation = hasConfirmation
-            ? settings.mcp_allow_write
+            ? effectiveAllowWrite
               ? {
                   confirmation_code: mail!.confirmation_code,
                   confirmation_link: mail!.confirmation_link,
@@ -2031,7 +2171,7 @@ async function executeMcpTool(
                 }
             : null;
           const hideBodyInReadOnly =
-            !settings.mcp_allow_write &&
+            !effectiveAllowWrite &&
             (ev.status === 'forward_confirmation' || ev.status === 'skipped' || ev.status === 'rejected_spoof');
           const summary = hideBodyInReadOnly
             ? null
@@ -2074,11 +2214,11 @@ async function executeMcpTool(
   }
 }
 
-async function readMcpResource(uri: string, env: Env, settings: AppSettings) {
+async function readMcpResource(uri: string, env: Env, settings: AppSettings, effectiveAllowWrite: boolean) {
   switch (uri) {
     case 'pay://dashboard/summary':
       return JSON.stringify(
-        redactDashboardSummaryForMcp(await getDashboardSummary(env.DB), settings.mcp_allow_write),
+        redactDashboardSummaryForMcp(await getDashboardSummary(env.DB), effectiveAllowWrite),
         null,
         2,
       );
@@ -2092,7 +2232,7 @@ async function readMcpResource(uri: string, env: Env, settings: AppSettings) {
       return JSON.stringify([...pending, ...underpaid], null, 2);
     }
     case 'pay://settings/public':
-      return JSON.stringify(toPublicMcpSettings(settings), null, 2);
+      return JSON.stringify(toPublicMcpSettings(settings, effectiveAllowWrite), null, 2);
     case 'pay://banks/supported':
       return JSON.stringify(
         VIETQR_BANKS.map((b) => ({ code: b.code, shortName: b.shortName, bin: b.bin, name: b.name })),
@@ -2215,6 +2355,7 @@ async function dispatchSingleRpc(
   env: Env,
   origin: string,
   settings: AppSettings,
+  effectiveAllowWrite: boolean,
   negotiatedVersion: string,
   waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<{ response: Record<string, unknown> | null; negotiated?: string }> {
@@ -2254,8 +2395,7 @@ async function dispatchSingleRpc(
             name: 'pay-personal-mcp',
             version: '1.0.0',
           },
-          instructions:
-            'Pay Personal MCP Server: Cho phép AI tra cứu giao dịch ngân hàng Việt Nam, đối soát mã đơn hàng, sinh mã VietQR, tạo/huỷ Link thanh toán, cấu hình tài khoản ngân hàng/cửa hàng và quản lý Webhook trên Cloudflare Workers + D1.',
+          instructions: MCP_SERVER_INSTRUCTIONS,
         }),
       };
     }
@@ -2275,7 +2415,15 @@ async function dispatchSingleRpc(
       if (!toolName) {
         return { response: rpcErr(id, -32602, 'Invalid params: Thiếu params.name') };
       }
-      const outcome = await executeMcpTool(toolName, rawArgs, env, origin, settings, waitUntil);
+      const outcome = await executeMcpTool(
+        toolName,
+        rawArgs,
+        env,
+        origin,
+        settings,
+        effectiveAllowWrite,
+        waitUntil,
+      );
       if ('unknownTool' in outcome) {
         return { response: rpcErr(id, -32602, `Unknown tool: ${toolName}`) };
       }
@@ -2288,7 +2436,22 @@ async function dispatchSingleRpc(
     case 'resources/read': {
       const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
       if (!uri) return { response: rpcErr(id, -32602, 'Invalid params: Thiếu params.uri') };
-      const text = await readMcpResource(uri, env, settings);
+      const widgetHtml = getMcpWidgetHtml(uri);
+      if (widgetHtml !== null) {
+        return {
+          response: rpcOk(id, {
+            contents: [
+              {
+                uri,
+                mimeType: MCP_APP_MIME,
+                text: widgetHtml,
+                _meta: { ui: { prefersBorder: false } },
+              },
+            ],
+          }),
+        };
+      }
+      const text = await readMcpResource(uri, env, settings, effectiveAllowWrite);
       if (text === null) return { response: rpcErr(id, -32002, `Resource not found: ${uri}`) };
       return {
         response: rpcOk(id, {
@@ -2384,7 +2547,35 @@ export async function handleMcpRequest(
       .trim() ||
     '';
 
-  const keyMatched = suppliedKey ? await timingSafeEqualStr(suppliedKey, settings.mcp_api_key) : false;
+  const isOauthToken = suppliedKey.startsWith('mcp_oa_');
+  let tokenAllowsWrite = true;
+  let keyMatched = false;
+
+  if (isOauthToken) {
+    const tokenHash = await sha256Hex(suppliedKey);
+    let row: { id: number; scope: string; expires_at: string; revoked_at: string | null } | null = null;
+    try {
+      row = await env.DB
+        .prepare('SELECT id, scope, expires_at, revoked_at FROM mcp_oauth_tokens WHERE access_token_hash = ? LIMIT 1')
+        .bind(tokenHash)
+        .first<{ id: number; scope: string; expires_at: string; revoked_at: string | null }>();
+    } catch {
+      row = null;
+    }
+    if (row && !row.revoked_at && new Date(row.expires_at).getTime() > Date.now()) {
+      keyMatched = true;
+      tokenAllowsWrite = String(row.scope || '').split(/\s+/).includes('mcp:write');
+      const touchPromise = env.DB
+        .prepare('UPDATE mcp_oauth_tokens SET last_used_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), row.id)
+        .run()
+        .catch(() => {});
+      if (waitUntil) waitUntil(touchPromise);
+      else await touchPromise;
+    }
+  } else if (suppliedKey) {
+    keyMatched = await timingSafeEqualStr(suppliedKey, settings.mcp_api_key);
+  }
 
   if (keyMatched) {
     if (!settings.mcp_enabled) {
@@ -2393,10 +2584,15 @@ export async function handleMcpRequest(
   } else if (!isSameOriginAdmin) {
     await recordLoginFailure(env.DB, rateKey);
     return mcpJson(
-      rpcErr(null, -32001, 'Unauthorized: Thiếu hoặc sai MCP API Key (Authorization: Bearer mcp_live_...)'),
+      rpcErr(null, -32001, 'Unauthorized: Thiếu hoặc sai MCP API Key / OAuth Bearer Token'),
       401,
+      {
+        'WWW-Authenticate': `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource", scope="mcp:read mcp:write"`,
+      },
     );
   }
+
+  const effectiveAllowWrite = settings.mcp_allow_write && (isOauthToken ? tokenAllowsWrite : true);
 
   const declaredLen = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_BYTES) {
@@ -2433,11 +2629,13 @@ export async function handleMcpRequest(
         continue;
       }
       const reqItem = item as JsonRpcRequest;
+      const itemAllowWrite = currentSettings.mcp_allow_write && (isOauthToken ? tokenAllowsWrite : true);
       const out = await dispatchSingleRpc(
         reqItem,
         env,
         url.origin,
         currentSettings,
+        itemAllowWrite,
         negotiatedVersion,
         waitUntil,
       );
@@ -2471,6 +2669,7 @@ export async function handleMcpRequest(
     env,
     url.origin,
     settings,
+    effectiveAllowWrite,
     negotiatedVersion,
     waitUntil,
   );
