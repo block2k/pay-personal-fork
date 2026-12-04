@@ -1,3 +1,4 @@
+import type { StoredMail } from '../shared/mail';
 import type {
   AppSettings,
   BankAccountRecord,
@@ -55,6 +56,7 @@ export const api = {
       access_email?: string | null;
       app_title: string;
       password_configured: boolean;
+      generated_admin_password: string | null;
       turnstile_site_key?: string | null;
       edge_capabilities?: EdgeCapabilities;
     }>('/api/auth/me'),
@@ -119,13 +121,19 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
-  listInboundEvents: (params: { channel?: string; status?: string; limit?: number } = {}) => {
+  listInboundEvents: (
+    params: { channel?: string; status?: string; limit?: number; view?: 'summary' | 'full' } = {},
+  ) => {
     const qs = new URLSearchParams();
     if (params.channel) qs.set('channel', params.channel);
     if (params.status) qs.set('status', params.status);
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.view) qs.set('view', params.view);
     return requestJson<{ data: InboundEventRecord[] }>(`/api/inbound-events?${qs.toString()}`);
   },
+
+  getInboundEvent: (id: number) =>
+    requestJson<{ data: InboundEventRecord; mail: StoredMail | null }>(`/api/inbound-events/${id}`),
 
   dismissInboundEvent: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/inbound-events/${id}/dismiss`, { method: 'POST' }),

@@ -1,4 +1,5 @@
 import PostalMime from 'postal-mime';
+import { buildStoredMailPayload } from '../shared/mail';
 import type {
   AppSettings,
   InboundChannel,
@@ -51,6 +52,51 @@ async function maybeRefineWithAi(params: {
 }
 
 const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+const STORED_PAYLOAD_LIMIT = 16000;
+
+async function saveInboundEmailSnapshot(
+  db: D1Database,
+  params: {
+    externalEventId: string;
+    status: string;
+    sender: string | null;
+    recipient: string | null;
+    subject: string | null;
+    preview: string;
+    payload: string;
+    errorMessage: string | null;
+    nowIso: string;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO inbound_events (
+        channel, external_event_id, status, sender, recipient, subject, preview, payload_json, error_message, received_at, processed_at
+      ) VALUES ('email', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(channel, external_event_id) DO UPDATE SET
+        payload_json = CASE
+          WHEN inbound_events.payload_json IS NULL OR inbound_events.payload_json = '' THEN excluded.payload_json
+          ELSE inbound_events.payload_json
+        END,
+        preview = CASE
+          WHEN inbound_events.preview IS NULL OR inbound_events.preview = '' THEN excluded.preview
+          ELSE inbound_events.preview
+        END`,
+    )
+    .bind(
+      params.externalEventId,
+      params.status,
+      params.sender,
+      params.recipient,
+      params.subject,
+      params.preview.slice(0, 400),
+      params.payload,
+      params.errorMessage,
+      params.nowIso,
+      params.nowIso,
+    )
+    .run();
+}
 
 export interface IngestOutcome {
   status: 'processed' | 'duplicate' | 'skipped' | 'forward_confirmation' | 'rejected_spoof';
@@ -63,6 +109,15 @@ export interface IngestOutcome {
   processed_count?: number;
   duplicate_count?: number;
   results?: IngestOutcome[];
+}
+
+function inboundPreview(subject: string | null | undefined, detail: string): string {
+  const body = detail.replace(/\s+/g, ' ').trim();
+  const title = (subject || '').replace(/\s+/g, ' ').trim();
+  if (!title) return body.slice(0, 400);
+  if (!body) return title.slice(0, 400);
+  if (body.toLowerCase().startsWith(title.toLowerCase())) return body.slice(0, 400);
+  return `${title} — ${body}`.slice(0, 400);
 }
 
 function extractPureEmail(raw: string | null | undefined): string {
@@ -135,7 +190,7 @@ async function commitParsedTransaction(params: {
         recipient || null,
         subject || null,
         preview.slice(0, 400),
-        rawData.slice(0, 8000),
+        rawData.slice(0, STORED_PAYLOAD_LIMIT),
         nowIso,
       )
       .run();
@@ -214,7 +269,7 @@ async function commitParsedTransaction(params: {
       parsed.description,
       parsed.balance_after,
       channel,
-      rawData.slice(0, 12000),
+      rawData.slice(0, STORED_PAYLOAD_LIMIT),
       nowIso,
     )
     .run();
@@ -366,14 +421,24 @@ export async function ingestRawMimeEmail(params: {
     const reason = explicitFail
       ? 'Xác thực email thất bại (SPF/DKIM/DMARC fail)'
       : `Tên miền người gửi (${fromAddr || 'rỗng'}) không khớp xác thực SPF/DKIM/DMARC`;
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO inbound_events (
-          channel, external_event_id, status, sender, recipient, subject, preview, error_message, received_at, processed_at
-        ) VALUES ('email', ?, 'rejected_spoof', ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(externalEventId, fromAddr || envFrom, toAddr, subject, text.slice(0, 300), reason, nowIso, nowIso)
-      .run();
+    const messageId = typeof msgIdHeader === 'string' ? msgIdHeader : null;
+    await saveInboundEmailSnapshot(db, {
+      externalEventId,
+      status: 'rejected_spoof',
+      sender: fromAddr || envFrom || null,
+      recipient: toAddr || null,
+      subject,
+      preview: text.slice(0, 300),
+      payload: buildStoredMailPayload({
+        from: fromAddr || envFrom,
+        to: toAddr,
+        subject,
+        text,
+        messageId,
+      }),
+      errorMessage: reason,
+      nowIso,
+    });
     return {
       status: 'rejected_spoof',
       message: `Từ chối email giả mạo: ${reason}`,
@@ -384,12 +449,18 @@ export async function ingestRawMimeEmail(params: {
   // 2. Gmail / Email Forwarding confirmation detection
   const confirmation = extractForwardConfirmation(fromAddr, subject, text);
   if (confirmation.isConfirmation) {
-    const payloadJson = JSON.stringify({
-      confirmationCode: confirmation.confirmationCode,
-      confirmationLink: confirmation.confirmationLink,
-      requestedBy: confirmation.requestedBy,
+    const payloadJson = buildStoredMailPayload({
+      from: fromAddr,
+      to: toAddr,
       subject,
-      body: text.slice(0, 2000),
+      text,
+      messageId: typeof msgIdHeader === 'string' ? msgIdHeader : null,
+      extra: {
+        confirmationCode: confirmation.confirmationCode,
+        confirmationLink: confirmation.confirmationLink,
+        requestedBy: confirmation.requestedBy,
+        body: text.slice(0, 2000),
+      },
     });
     const ins = await db
       .prepare(
@@ -422,14 +493,23 @@ export async function ingestRawMimeEmail(params: {
     settings.strict_email_whitelist &&
     (!fromAddr || !settings.allowed_email_senders.some((s) => s.toLowerCase() === fromAddr))
   ) {
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO inbound_events (
-          channel, external_event_id, status, sender, recipient, subject, preview, error_message, received_at, processed_at
-        ) VALUES ('email', ?, 'skipped', ?, ?, ?, ?, 'Người gửi không nằm trong danh sách cho phép', ?, ?)`,
-      )
-      .bind(externalEventId, fromAddr || null, toAddr, subject, text.slice(0, 300), nowIso, nowIso)
-      .run();
+    await saveInboundEmailSnapshot(db, {
+      externalEventId,
+      status: 'skipped',
+      sender: fromAddr || null,
+      recipient: toAddr || null,
+      subject,
+      preview: text.slice(0, 300),
+      payload: buildStoredMailPayload({
+        from: fromAddr,
+        to: toAddr,
+        subject,
+        text,
+        messageId: typeof msgIdHeader === 'string' ? msgIdHeader : null,
+      }),
+      errorMessage: 'Người gửi không nằm trong danh sách cho phép',
+      nowIso,
+    });
     return {
       status: 'skipped',
       message: `Người gửi ${fromAddr || '(rỗng)'} không nằm trong whitelist`,
@@ -462,8 +542,14 @@ export async function ingestRawMimeEmail(params: {
     sender: fromAddr,
     recipient: toAddr,
     subject,
-    preview: `${subject ? `[${subject}] ` : ''}${parsed.description || text.slice(0, 240)}`,
-    rawData: JSON.stringify({ from: fromAddr, to: toAddr, subject, text: text.slice(0, 4000) }),
+    preview: inboundPreview(subject, parsed.description || text.slice(0, 240)),
+    rawData: buildStoredMailPayload({
+      from: fromAddr,
+      to: toAddr,
+      subject,
+      text,
+      messageId: typeof msgIdHeader === 'string' ? msgIdHeader : null,
+    }),
     parsed,
     waitUntil,
   });
@@ -495,7 +581,19 @@ export async function ingestJsonEmail(params: {
   if (confirmation.isConfirmation) {
     const nowIso = new Date().toISOString();
     const key = body.message_id || `confirm:${(await sha256Hex(`${fromAddr}:${subject}:${text}`)).slice(0, 24)}`;
-    const payloadJson = JSON.stringify({ ...confirmation, subject, body: text.slice(0, 2000) });
+    const payloadJson = buildStoredMailPayload({
+      from: fromAddr,
+      to: toAddr,
+      subject,
+      text,
+      messageId: body.message_id || null,
+      extra: {
+        confirmationCode: confirmation.confirmationCode,
+        confirmationLink: confirmation.confirmationLink,
+        requestedBy: confirmation.requestedBy,
+        body: text.slice(0, 2000),
+      },
+    });
     const ins = await db
       .prepare(
         `INSERT INTO inbound_events (
@@ -517,6 +615,26 @@ export async function ingestJsonEmail(params: {
     settings.strict_email_whitelist &&
     (!fromAddr || !settings.allowed_email_senders.some((s) => s.toLowerCase() === fromAddr))
   ) {
+    const nowIso = new Date().toISOString();
+    const key =
+      body.message_id || `skip:${(await sha256Hex(`${fromAddr}:${subject}:${text.slice(0, 500)}`)).slice(0, 24)}`;
+    await saveInboundEmailSnapshot(db, {
+      externalEventId: key,
+      status: 'skipped',
+      sender: fromAddr || null,
+      recipient: toAddr || null,
+      subject,
+      preview: text.slice(0, 300),
+      payload: buildStoredMailPayload({
+        from: fromAddr,
+        to: toAddr,
+        subject,
+        text,
+        messageId: body.message_id || null,
+      }),
+      errorMessage: 'Người gửi không nằm trong danh sách cho phép',
+      nowIso,
+    });
     return {
       status: 'skipped',
       message: `Người gửi ${fromAddr || '(rỗng)'} không nằm trong whitelist`,
@@ -548,8 +666,14 @@ export async function ingestJsonEmail(params: {
     sender: fromAddr,
     recipient: toAddr,
     subject,
-    preview: `${subject ? `[${subject}] ` : ''}${parsed.description || text.slice(0, 240)}`,
-    rawData: JSON.stringify(body),
+    preview: inboundPreview(subject, parsed.description || text.slice(0, 240)),
+    rawData: buildStoredMailPayload({
+      from: fromAddr,
+      to: toAddr,
+      subject,
+      text,
+      messageId: body.message_id || null,
+    }),
     parsed,
     waitUntil,
   });

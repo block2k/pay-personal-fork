@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Inbox,
+  Mail,
   FileCode2,
   Smartphone,
   Terminal,
@@ -90,10 +91,12 @@ function friendlyEventExplanation(ev: InboundEventRecord): string {
 export function InboundView({
   onTransactionCreated,
   onNavigate,
+  onOpenMail,
   refreshTrigger = 0,
 }: {
   onTransactionCreated: () => void;
   onNavigate?: (tab: string) => void;
+  onOpenMail?: (id?: number) => void;
   refreshTrigger?: number;
 }) {
   const [subTab, setSubTab] = useState<'guide' | 'sandbox' | 'events'>('guide');
@@ -710,7 +713,7 @@ export function InboundView({
                   <div style={{ display: 'flex', gap: 9, alignItems: 'flex-start' }}>
                     <MailCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
                     <div style={{ fontSize: '13px', lineHeight: 1.55 }}>
-                      <strong>Nhận thư ngân hàng qua địa chỉ email riêng:</strong> Khi ngân hàng gửi email báo biến động, hệ thống tự kiểm tra thư thật từ ngân hàng (chặn thư giả mạo), chống ghi trùng, lưu số tiền vào sổ, phát loa báo tại quầy và có thể gửi kèm 1 bản sao về Gmail cá nhân của bạn.
+                      <strong>Nhận thư ngân hàng qua địa chỉ email riêng:</strong> Khi ngân hàng gửi email báo biến động, hệ thống tự kiểm tra thư thật từ ngân hàng (chặn thư lạ), chống ghi trùng, lưu số tiền vào sổ, phát loa báo tại quầy và có thể gửi kèm 1 bản sao về Gmail cá nhân của bạn. Thư nhận vào có thể đọc lại bất cứ lúc nào trong mục <strong>Hộp thư đến</strong>.
                     </div>
                   </div>
                 </div>
@@ -1493,6 +1496,12 @@ export function InboundView({
                 <option value="skipped">Bỏ qua (tin rỗng / quảng cáo)</option>
               </select>
 
+              {onOpenMail ? (
+                <button type="button" className="btn btn-sm" onClick={() => onOpenMail()}>
+                  <Mail size={13} aria-hidden="true" />
+                  <span>Mở hộp thư</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -1543,6 +1552,11 @@ export function InboundView({
                         {ev.transaction_id && (
                           <span className="badge badge-success mono">GD #{ev.transaction_id}</span>
                         )}
+                        {ev.channel === 'email' && onOpenMail ? (
+                          <button type="button" className="btn btn-sm" onClick={() => onOpenMail(ev.id)}>
+                            Đọc thư
+                          </button>
+                        ) : null}
                       </div>
                     </div>
                   );
@@ -1594,11 +1608,18 @@ export function InboundView({
                             <StatusBadge status={ev.status} />
                           </td>
                           <td style={{ fontSize: '12.5px', color: 'var(--ink-muted)' }}>
-                            {ev.transaction_id ? (
-                              <span className="badge badge-success mono">Đã tạo GD #{ev.transaction_id}</span>
-                            ) : (
-                              friendlyEventExplanation(ev)
-                            )}
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+                              {ev.transaction_id ? (
+                                <span className="badge badge-success mono">Đã tạo GD #{ev.transaction_id}</span>
+                              ) : (
+                                friendlyEventExplanation(ev)
+                              )}
+                              {ev.channel === 'email' && onOpenMail ? (
+                                <button type="button" className="btn btn-sm" onClick={() => onOpenMail(ev.id)}>
+                                  Đọc thư
+                                </button>
+                              ) : null}
+                            </div>
                           </td>
                         </tr>
                       );

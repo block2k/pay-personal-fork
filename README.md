@@ -14,6 +14,7 @@
   - Giải mã MIME trực tiếp bằng `postal-mime`, kiểm tra chống giả mạo SPF/DKIM/DMARC theo header biên (`Authentication-Results`) của Cloudflare.
   - Bóc tách chuyên sâu HTML/text cho **Cake by VPBank, ACB, Timo** cùng bộ nhận diện hơn **40 ngân hàng Việt Nam** (Vietcombank, MBBank, Techcombank, BIDV, TPBank, VPBank, VietinBank, Sacombank, VIB, MSB, HDBank, Agribank...).
   - Tự động bắt thư **xác nhận chuyển tiếp Gmail** (`forwarding-noreply@google.com`) và hiển thị mã + link xác nhận chính chủ của Google ngay trên trang Tổng quan.
+  - **Hộp thư đến**: đọc lại nội dung email đã gửi vào (ngân hàng, xác nhận Gmail, thư bị chặn giả mạo hoặc nằm ngoài whitelist), gồm người gửi, người nhận, tiêu đề và thân thư.
 - **Nhận biến động qua HTTP Webhook (`POST /api/ingest/webhook` & `/api/ingest/email`)**
   - Xác thực bằng `X-Api-Key` (so sánh thời gian hằng) hoặc chữ ký `X-Webhook-Signature` / `X-SePay-Signature` (`HMAC-SHA256`).
   - Hỗ trợ **Phím tắt iPhone** (`Form` / `text/plain`), **Android MacroDroid** (`application/x-www-form-urlencoded`), **SePay 12 trường**, **Nested JSON** và **Custom JSON**.
@@ -30,9 +31,8 @@
   - Tự động dùng model trên Cloudflare Workers AI (có bật/tắt & chọn model trong **Cài đặt**) để lọc bỏ tin nhắc hoá đơn, quảng cáo hoặc giải mã thông báo từ app mới mà bộ lọc Regex không chắc chắn.
 - **Realtime WebSocket (Durable Objects) & Loa đọc tiền về**
   - Sử dụng Cloudflare **Durable Object (`RealtimeHub`)** phát sự kiện giao dịch tức thì xuống trình duyệt, kêu chuông **Ting Ting** và đọc to số tiền bằng tiếng Việt.
-- **Màn hình QR Quầy & In Bill / Hoá đơn (K58/K80/A5)**
-  - Hiển thị mã VietQR cỡ lớn tuỳ chỉnh nội dung chuyển khoản cho khách quét (hỗ trợ toàn màn hình, tự báo xanh khi tiền về) và in phiếu xác nhận / hoá đơn bán hàng kèm QR.
-  - Tổng quan dòng tiền & biểu đồ 7 ngày, Lịch sử giao dịch + Xuất CSV chống Formula Injection, Dán thử & nạp file `.eml` trực tiếp, Live Test Webhook, Trình tạo thẻ **VietQR EMVCo NAPAS 247** cục bộ (chép ảnh/tải PNG), và trang Cài đặt bảo mật.
+- **Màn hình QR Quầy & In Bill / Hoá đơn (K58/K80/A5) & Hộp thư đến**
+  - Hiển thị mã VietQR cỡ lớn tuỳ chỉnh nội dung chuyển khoản cho khách quét (hỗ trợ toàn màn hình, tự báo xanh khi tiền về), in phiếu xác nhận / hoá đơn bán hàng kèm QR, **Hộp thư đến** đọc lại email gốc, Tổng quan dòng tiền & biểu đồ 7 ngày, Lịch sử giao dịch + Xuất CSV chống Formula Injection, Dán thử & nạp file `.eml` trực tiếp, Live Test Webhook, Trình tạo thẻ **VietQR EMVCo NAPAS 247** cục bộ, và trang Cài đặt bảo mật.
 - **Tối ưu & Bảo vệ biên Cloudflare**
   - Bật sẵn **Smart Placement** cho Workers + D1, hỗ trợ **Cloudflare Access** (Zero Trust JWT `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`) và **Cloudflare Turnstile** (`TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY`).
 
@@ -106,7 +106,7 @@ pnpm test
    - Clone kho mã nguồn này về GitHub cá nhân của bạn.
    - Tự khởi tạo cơ sở dữ liệu **Cloudflare D1** (`pay-personal-db`) và gắn vào binding `DB`.
    - Build giao diện React Admin UI và deploy Worker kèm Cron Trigger `*/2 * * * *`.
-3. Sau khi deploy xong, vào **Cloudflare Dashboard → Workers & Pages → `pay-personal` → Settings → Variables and Secrets** và thêm secret **`ADMIN_PASSWORD`** (mật khẩu quản trị của riêng bạn). Các bảng dữ liệu trong D1 sẽ tự động khởi tạo ngay ở lần truy cập đầu tiên.
+3. Lần mở trang đầu tiên, nếu chưa có secret **`ADMIN_PASSWORD`**, Worker tự tạo mật khẩu quản trị và khóa phiên rồi lưu vào D1. Mật khẩu hiện trên màn đăng nhập để bạn vào được ngay. Khóa nhận webhook (`ingest_api_key`) cũng được tạo trong D1 khi chưa có `INGEST_SECRET`. Khi muốn mật khẩu riêng, vào **Cloudflare Dashboard → Workers & Pages → `pay-personal` → Settings → Variables and Secrets** và thêm **`ADMIN_PASSWORD`**.
 
 ---
 
@@ -125,7 +125,9 @@ Ghi `database_id` vừa tạo vào mục `d1_databases` trong [wrangler.jsonc](w
 pnpm run db:migrate:remote
 ```
 
-#### Bước 2: Đặt bí mật trên Cloudflare Worker
+#### Bước 2: Mật khẩu quản trị
+
+Bỏ qua bước này nếu muốn Worker tự tạo mật khẩu và hiện trên màn đăng nhập. Muốn đặt mật khẩu riêng:
 
 ```bash
 pnpm exec wrangler secret put ADMIN_PASSWORD
@@ -160,7 +162,7 @@ pay-personal/
 ├── src/
 │   ├── client/              # React 18 + Vite Admin UI
 │   │   ├── components/      # Toast, CopyChip, TransactionDetailDrawer
-│   │   └── views/           # Dashboard, Transactions, VietQR, Inbound, Webhooks, Settings
+│   │   └── views/           # Dashboard, Transactions, VietQR, Inbound, Mailbox, Webhooks, Settings
 │   ├── shared/              # Types, danh mục 40+ ngân hàng VN, bộ tạo EMVCo VietQR
 │   └── worker/              # Cloudflare Worker API, D1 repo, parser, pipeline, dispatcher
 ├── test/                    # Vitest unit & integration tests + anonymized .eml fixtures

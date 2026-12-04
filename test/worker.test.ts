@@ -63,6 +63,55 @@ describe('Pay Personal Cloudflare Worker Integration Suite', () => {
       env,
     );
     expect(badPass.status).toBe(401);
+
+    const me = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), env)
+    ).json()) as { password_configured: boolean; generated_admin_password: string | null };
+    expect(me.password_configured).toBe(true);
+    expect(me.generated_admin_password).toBeNull();
+  });
+
+  it('creates an admin password and session secret in D1 when none are configured', async () => {
+    const bare: Env = {
+      DB: createMemoryD1(),
+      APP_TITLE: 'Pay Personal Test',
+    };
+
+    const first = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), bare)
+    ).json()) as {
+      authenticated: boolean;
+      password_configured: boolean;
+      generated_admin_password: string | null;
+    };
+    expect(first.authenticated).toBe(false);
+    expect(first.password_configured).toBe(true);
+    expect(first.generated_admin_password).toMatch(/^pp_[0-9a-f]{24}$/);
+
+    const second = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), bare)
+    ).json()) as { generated_admin_password: string | null };
+    expect(second.generated_admin_password).toBe(first.generated_admin_password);
+
+    const loginRes = await worker.fetch(
+      new Request('http://localhost/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: first.generated_admin_password }),
+      }),
+      bare,
+    );
+    expect(loginRes.status).toBe(200);
+    const cookie = extractSessionCookie(loginRes);
+
+    const authed = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me', { headers: { Cookie: cookie } }), bare)
+    ).json()) as { authenticated: boolean; generated_admin_password: string | null };
+    expect(authed.authenticated).toBe(true);
+    expect(authed.generated_admin_password).toBeNull();
+
+    const dash = await worker.fetch(new Request('http://localhost/api/dashboard', { headers: { Cookie: cookie } }), bare);
+    expect(dash.status).toBe(200);
   });
 
   it('ingests inbound email via Cloudflare email() handler, saves D1 transaction, and dispatches SePay HMAC webhook', async () => {
@@ -1003,5 +1052,96 @@ describe('Pay Personal Cloudflare Worker Integration Suite', () => {
     const dashJson = (await dashRes.json()) as { data: { total_count: number } };
     expect(dashJson.data.total_count).toBe(0);
     expect(dispatchedUrls).toEqual([]);
+  });
+
+  it('stores inbound email bodies and serves them from the mailbox API', async () => {
+    const marker = 'MAILBOX-TOKEN-77 chuyen khoan ca nhan';
+    const ingestRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify({
+          from: 'Cake by VPBank <no-reply@cake.vn>',
+          to: 'pay@example.com',
+          subject: '[CAKE] Thông báo giao dịch thành công',
+          message_id: '<mailbox-test-001@cake.vn>',
+          text: `CAKE by VPBank thông báo. Tài khoản nhận 0901234567. Tên người chuyển NGUYEN VAN A. Số tiền +5.000 đ. Nội dung giao dịch ${marker}.`,
+        }),
+      }),
+      env,
+    );
+    expect(ingestRes.status).toBe(200);
+
+    const skippedRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify({
+          from: 'someone@gmail.com',
+          to: 'pay@example.com',
+          subject: 'Fwd: sao ke bi chan',
+          html: '<p>Thu bi chan WHITELIST-BODY-88 so tien 200.000</p>',
+        }),
+      }),
+      env,
+    );
+    expect(skippedRes.status).toBe(200);
+    const skippedJson = (await skippedRes.json()) as { status: string };
+    expect(skippedJson.status).toBe('skipped');
+
+    const unauth = await worker.fetch(new Request('http://localhost/api/inbound-events?channel=email&view=summary'), env);
+    expect(unauth.status).toBe(401);
+
+    const listRes = await worker.fetch(
+      new Request('http://localhost/api/inbound-events?channel=email&view=summary&limit=20', {
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      data: Array<{ id: number; sender: string | null; status: string; payload_json: string | null; has_body: boolean; subject: string | null }>;
+    };
+    expect(listJson.data.length).toBeGreaterThanOrEqual(2);
+    expect(listJson.data.every((row) => row.payload_json == null)).toBe(true);
+    expect(listJson.data.every((row) => row.has_body)).toBe(true);
+
+    const cake = listJson.data.find((row) => row.subject?.includes('CAKE'));
+    const blocked = listJson.data.find((row) => row.status === 'skipped');
+    expect(cake).toBeTruthy();
+    expect(blocked?.sender).toBe('someone@gmail.com');
+
+    const detailRes = await worker.fetch(
+      new Request(`http://localhost/api/inbound-events/${cake?.id}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+    );
+    expect(detailRes.status).toBe(200);
+    const detailJson = (await detailRes.json()) as {
+      mail: { from: string; to: string; subject: string; text: string; message_id: string | null } | null;
+    };
+    expect(detailJson.mail?.from).toBe('no-reply@cake.vn');
+    expect(detailJson.mail?.to).toBe('pay@example.com');
+    expect(detailJson.mail?.text).toContain(marker);
+    expect(detailJson.mail?.message_id).toBe('<mailbox-test-001@cake.vn>');
+
+    const blockedDetail = await worker.fetch(
+      new Request(`http://localhost/api/inbound-events/${blocked?.id}`, {
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+    );
+    const blockedJson = (await blockedDetail.json()) as { mail: { text: string } | null };
+    expect(blockedJson.mail?.text).toContain('WHITELIST-BODY-88');
+
+    const missing = await worker.fetch(new Request('http://localhost/api/inbound-events/999999', { headers: { Cookie: sessionCookie } }), env);
+    expect(missing.status).toBe(404);
   });
 });

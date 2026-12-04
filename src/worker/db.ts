@@ -12,7 +12,7 @@ import type {
   WebhookRule,
 } from '../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
-import { generateRandomSecret } from './crypto';
+import { generateRandomSecret, sha256Hex } from './crypto';
 import type { Env } from './env';
 
 const initializedDbs = new WeakSet<object>();
@@ -297,6 +297,51 @@ export async function getOrCreateInternalSessionSecret(db: D1Database): Promise<
     .bind('internal_session_secret')
     .first<string>('value');
   return stored?.trim() || generated;
+}
+
+export interface RuntimeSecrets {
+  adminPassword: string;
+  sessionSecret: string;
+  adminPasswordGenerated: boolean;
+}
+
+async function readOrCreateSetting(db: D1Database, key: string, create: () => string): Promise<string> {
+  const existing = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<string>('value');
+  if (existing && existing.trim()) return existing.trim();
+  const created = create();
+  const now = new Date().toISOString();
+  await db
+    .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+    .bind(key, created, now)
+    .run();
+  const stored = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<string>('value');
+  return stored?.trim() || created;
+}
+
+/** Admin password and session key: env when set, otherwise generated once and kept in D1 (bound to pass digest). */
+export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<RuntimeSecrets> {
+  await ensureSchema(db);
+  const envAdmin = env.ADMIN_PASSWORD?.trim() || '';
+  const envSession = env.SESSION_SECRET?.trim() || '';
+  const baseSecret = envSession || (await getOrCreateInternalSessionSecret(db));
+  if (envAdmin) {
+    const passDigest = await sha256Hex(`admin-pass-bind:${envAdmin}`);
+    return {
+      adminPassword: envAdmin,
+      sessionSecret: `${baseSecret}:${passDigest}`,
+      adminPasswordGenerated: false,
+    };
+  }
+
+  const adminPassword = await readOrCreateSetting(db, 'generated_admin_password', () =>
+    generateRandomSecret('pp_', 12),
+  );
+  const passDigest = await sha256Hex(`admin-pass-bind:${adminPassword}`);
+  return {
+    adminPassword,
+    sessionSecret: `${baseSecret}:${passDigest}`,
+    adminPasswordGenerated: true,
+  };
 }
 
 export async function getSettings(db: D1Database, env: Env): Promise<AppSettings> {
@@ -1074,11 +1119,33 @@ export async function listDeliveries(
   return results.map(mapDeliveryRow);
 }
 
+function mapInboundRow(row: Record<string, unknown>, includePayload: boolean): InboundEventRecord {
+  const payload = row.payload_json == null || row.payload_json === '' ? null : String(row.payload_json);
+  const hasBodyFlag = row.has_body == null ? null : Number(row.has_body) === 1;
+  return {
+    id: Number(row.id),
+    channel: String(row.channel || ''),
+    external_event_id: String(row.external_event_id || ''),
+    status: String(row.status || ''),
+    sender: row.sender == null ? null : String(row.sender),
+    recipient: row.recipient == null ? null : String(row.recipient),
+    subject: row.subject == null ? null : String(row.subject),
+    preview: row.preview == null ? null : String(row.preview),
+    payload_json: includePayload ? payload : null,
+    has_body: hasBodyFlag ?? Boolean(payload && payload.length > 2),
+    error_message: row.error_message == null ? null : String(row.error_message),
+    transaction_id: row.transaction_id == null ? null : Number(row.transaction_id),
+    received_at: String(row.received_at || ''),
+    processed_at: row.processed_at == null ? null : String(row.processed_at),
+  };
+}
+
 export async function listInboundEvents(
   db: D1Database,
-  filters: { channel?: string; status?: string; limit?: number } = {},
+  filters: { channel?: string; status?: string; limit?: number; includePayload?: boolean } = {},
 ): Promise<InboundEventRecord[]> {
   await ensureSchema(db);
+  const includePayload = filters.includePayload !== false;
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (filters.channel) {
@@ -1091,11 +1158,21 @@ export async function listInboundEvents(
   }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const limit = Math.min(200, Math.max(1, Number(filters.limit || 50)));
+  const columns = includePayload
+    ? '*'
+    : `id, channel, external_event_id, status, sender, recipient, subject, preview, error_message, transaction_id, received_at, processed_at,
+       CASE WHEN payload_json IS NOT NULL AND length(payload_json) > 2 THEN 1 ELSE 0 END AS has_body`;
   const { results } = await db
-    .prepare(`SELECT * FROM inbound_events ${whereSql} ORDER BY id DESC LIMIT ?`)
+    .prepare(`SELECT ${columns} FROM inbound_events ${whereSql} ORDER BY id DESC LIMIT ?`)
     .bind(...params, limit)
-    .all<InboundEventRecord>();
-  return results;
+    .all<Record<string, unknown>>();
+  return results.map((row) => mapInboundRow(row, includePayload));
+}
+
+export async function getInboundEvent(db: D1Database, id: number): Promise<InboundEventRecord | null> {
+  await ensureSchema(db);
+  const row = await db.prepare('SELECT * FROM inbound_events WHERE id = ?').bind(id).first<Record<string, unknown>>();
+  return row ? mapInboundRow(row, true) : null;
 }
 
 export async function listBankAccounts(db: D1Database): Promise<BankAccountRecord[]> {

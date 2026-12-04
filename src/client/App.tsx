@@ -3,6 +3,7 @@ import {
   LayoutDashboard,
   ListOrdered,
   Inbox,
+  Mail,
   Webhook,
   QrCode,
   Settings,
@@ -40,6 +41,7 @@ import { LoginView } from './views/LoginView';
 import { DashboardView } from './views/DashboardView';
 import { TransactionsView } from './views/TransactionsView';
 import { InboundView } from './views/InboundView';
+import { MailboxView } from './views/MailboxView';
 import { WebhooksView } from './views/WebhooksView';
 import { VietQrView } from './views/VietQrView';
 import { QrDisplayView } from './views/QrDisplayView';
@@ -60,6 +62,7 @@ export type ActiveTab =
   | 'voice'
   | 'billing'
   | 'inbound'
+  | 'mailbox'
   | 'webhooks'
   | 'mcp'
   | 'settings';
@@ -73,6 +76,7 @@ const VALID_TABS: readonly ActiveTab[] = [
   'voice',
   'billing',
   'inbound',
+  'mailbox',
   'webhooks',
   'mcp',
   'settings',
@@ -87,6 +91,7 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   voice: { label: 'Loa đọc tiền về', shortDesc: 'Chuông báo & giọng đọc số tiền tiếng Việt tức thì' },
   billing: { label: 'In hoá đơn', shortDesc: 'In phiếu thu K58, K80, A5 & hoá đơn kèm mã QR' },
   inbound: { label: 'Kết nối nhận tin', shortDesc: 'Nhận tin báo tiền từ iPhone, Android hoặc Email ngân hàng' },
+  mailbox: { label: 'Hộp thư đến', shortDesc: 'Đọc lại email ngân hàng và thư xác nhận vừa gửi vào' },
   webhooks: { label: 'Báo đơn tự động', shortDesc: 'Tự báo đơn mới sang Web bán hàng hoặc nhóm chat' },
   mcp: { label: 'Trợ lý AI quản lý', shortDesc: 'Cho phép trợ lý AI xem sổ thu chi, kiểm tra đơn & tạo mã QR' },
   settings: {
@@ -95,9 +100,13 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   },
 };
 
-function readTabFromHash(): ActiveTab {
-  const raw = window.location.hash.replace(/^#\/?/, '').trim() as ActiveTab;
-  return VALID_TABS.includes(raw) ? raw : 'dashboard';
+function readLocationHash(): { tab: ActiveTab; mailId: number | null } {
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const [path, query = ''] = raw.split('?');
+  const tab = VALID_TABS.includes(path as ActiveTab) ? (path as ActiveTab) : 'dashboard';
+  const id = Number(new URLSearchParams(query).get('id'));
+  const mailId = tab === 'mailbox' && Number.isInteger(id) && id > 0 ? id : null;
+  return { tab, mailId };
 }
 
 function readInitialTheme(): 'light' | 'dark' {
@@ -130,10 +139,12 @@ function WorkspaceShell() {
   const [edgeCapabilities, setEdgeCapabilities] = useState<EdgeCapabilities | undefined>(undefined);
   const [appTitle, setAppTitle] = useState('Pay Personal');
   const [passwordConfigured, setPasswordConfigured] = useState(true);
+  const [generatedPassword, setGeneratedPassword] = useState<string | null>(null);
   const [runtimeOnline, setRuntimeOnline] = useState(true);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readInitialTheme());
 
-  const [tab, setTab] = useState<ActiveTab>(() => readTabFromHash());
+  const [tab, setTab] = useState<ActiveTab>(() => readLocationHash().tab);
+  const [openMailId, setOpenMailId] = useState<number | null>(() => readLocationHash().mailId);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inspectTxId, setInspectTxId] = useState<number | null>(null);
@@ -198,6 +209,7 @@ function WorkspaceShell() {
       setEdgeCapabilities(res.edge_capabilities);
       setAppTitle(normalizeDisplayTitle(res.app_title));
       setPasswordConfigured(res.password_configured);
+      setGeneratedPassword(res.generated_admin_password || null);
       setRuntimeOnline(true);
       setLastSyncClock(formatClock(new Date()));
     } catch {
@@ -251,7 +263,11 @@ function WorkspaceShell() {
   const { status: realtimeStatus } = useRealtimeTransactions(authenticated, handleRealtimeTx);
 
   useEffect(() => {
-    const onHash = () => setTab(readTabFromHash());
+    const onHash = () => {
+      const next = readLocationHash();
+      setTab(next.tab);
+      setOpenMailId(next.mailId);
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -272,10 +288,24 @@ function WorkspaceShell() {
     document.title = authenticated ? `${meta.label} — ${appTitle}` : `Đăng nhập — ${appTitle}`;
   }, [tab, appTitle, authenticated]);
 
+  const openMailbox = (id?: number | null) => {
+    const mailId = id && id > 0 ? id : null;
+    window.location.hash = mailId ? `mailbox?id=${mailId}` : 'mailbox';
+    setTab('mailbox');
+    setOpenMailId(mailId);
+    setSidebarOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
   const navigate = (next: string) => {
+    if (next === 'mailbox') {
+      openMailbox(null);
+      return;
+    }
     const safe = VALID_TABS.includes(next as ActiveTab) ? (next as ActiveTab) : 'dashboard';
     window.location.hash = safe;
     setTab(safe);
+    setOpenMailId(null);
     setSidebarOpen(false);
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
@@ -334,6 +364,7 @@ function WorkspaceShell() {
         appTitle={appTitle}
         passwordConfigured={passwordConfigured}
         turnstileSiteKey={turnstileSiteKey}
+        generatedPassword={generatedPassword}
         theme={theme}
         onToggleTheme={toggleTheme}
         onSuccess={() => void checkSession()}
@@ -350,6 +381,7 @@ function WorkspaceShell() {
     { key: 'voice', label: 'Loa đọc tiền về', icon: <Volume2 size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'billing', label: 'In hoá đơn', icon: <Printer size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'mcp', label: 'Trợ lý AI quản lý', icon: <Bot size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'settings', label: 'Cài đặt cửa hàng', icon: <Settings size={17} strokeWidth={1.85} aria-hidden="true" /> },
@@ -562,10 +594,20 @@ function WorkspaceShell() {
             <InboundView
               refreshTrigger={refreshTick}
               onNavigate={navigate}
+              onOpenMail={(id) => openMailbox(id)}
               onTransactionCreated={() => {
                 setRefreshTick((n) => n + 1);
                 setLastSyncClock(formatClock(new Date()));
               }}
+            />
+          )}
+          {tab === 'mailbox' && (
+            <MailboxView
+              refreshTrigger={refreshTick}
+              selectedId={openMailId}
+              onSelectMail={(id) => openMailbox(id)}
+              onInspectTransaction={(id) => setInspectTxId(id)}
+              onNavigate={navigate}
             />
           )}
           {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
@@ -632,6 +674,7 @@ function WorkspaceShell() {
             tab === 'vietqr' ||
             tab === 'billing' ||
             tab === 'inbound' ||
+            tab === 'mailbox' ||
             tab === 'webhooks' ||
             tab === 'orders' ||
             tab === 'mcp' ||

@@ -39,6 +39,7 @@ interface LoginViewProps {
   appTitle: string;
   passwordConfigured: boolean;
   turnstileSiteKey?: string | null;
+  generatedPassword?: string | null;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   onSuccess: () => void;
@@ -48,6 +49,7 @@ export function LoginView({
   appTitle,
   passwordConfigured,
   turnstileSiteKey,
+  generatedPassword = null,
   theme = 'light',
   onToggleTheme,
   onSuccess,
@@ -60,6 +62,12 @@ export function LoginView({
   const widgetContainerRef = useRef<HTMLDivElement>(null);
   const widgetIdRef = useRef<string | undefined>(undefined);
   const { notify } = useToast();
+
+  useEffect(() => {
+    if (generatedPassword) {
+      setPassword(generatedPassword);
+    }
+  }, [generatedPassword]);
 
   useEffect(() => {
     if (!turnstileSiteKey) {
@@ -215,7 +223,23 @@ export function LoginView({
           </div>
           <p>Nhập mật khẩu quản trị của bạn để mở sổ giao dịch và cấu hình.</p>
 
-          {!passwordConfigured && (
+          {generatedPassword && (
+            <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
+                <span>Mật khẩu quản lý lần đầu đã tạo sẵn</span>
+              </div>
+              <span style={{ fontSize: '12.5px', lineHeight: 1.45 }}>
+                Hệ thống đã tạo sẵn mật khẩu bên dưới và tự điền vào ô đăng nhập để bạn vào ngay. Hãy bấm Chép để lưu lại dùng cho những lần mở sau.
+              </span>
+              <div className="copy-row" style={{ width: '100%' }}>
+                <input readOnly className="input mono" value={generatedPassword} aria-label="Mật khẩu quản trị được tạo sẵn" />
+                <CopyButton value={generatedPassword} label="mật khẩu quản trị" text="Chép" size="sm" />
+              </div>
+            </div>
+          )}
+
+          {!passwordConfigured && !generatedPassword && (
             <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
                 <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
