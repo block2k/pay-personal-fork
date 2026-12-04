@@ -62,6 +62,7 @@ export function QrDisplayView({
   const [presetTags, setPresetTags] = useState<string[]>(DEFAULT_TAGS);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [isKioskOpen, setIsKioskOpen] = useState(false);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
   const [matchedTx, setMatchedTx] = useState<TransactionRecord | null>(null);
   const [dismissedTxId, setDismissedTxId] = useState<number | null>(null);
   const kioskRef = useRef<HTMLDivElement>(null);
@@ -95,6 +96,53 @@ export function QrDisplayView({
   useEffect(() => {
     void loadConfig();
   }, [loadConfig, refreshTrigger]);
+
+  // Keep counter screen awake automatically while displaying VietQR (important in standalone PWA)
+  useEffect(() => {
+    const navWithWakeLock = navigator as Navigator & {
+      wakeLock?: {
+        request: (type: 'screen') => Promise<{
+          release: () => Promise<void>;
+          addEventListener?: (e: string, cb: () => void) => void;
+        }>;
+      };
+    };
+    if (!navWithWakeLock.wakeLock?.request) return;
+    let active = true;
+    let sentinel: { release: () => Promise<void>; addEventListener?: (e: string, cb: () => void) => void } | null = null;
+
+    const acquire = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      try {
+        sentinel = await navWithWakeLock.wakeLock!.request('screen');
+        if (!active) {
+          void sentinel.release().catch(() => undefined);
+          return;
+        }
+        setWakeLockActive(true);
+        sentinel.addEventListener?.('release', () => setWakeLockActive(false));
+      } catch {
+        setWakeLockActive(false);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquire();
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
+      setWakeLockActive(false);
+      if (sentinel) {
+        void sentinel.release().catch(() => undefined);
+      }
+    };
+  }, []);
 
   const activeBank = useMemo(
     () => findBank(selectedBankCode) || VIETQR_BANKS[0],
@@ -330,6 +378,11 @@ export function QrDisplayView({
           </p>
         </div>
         <div className="header-actions">
+          {wakeLockActive && (
+            <span className="badge badge-success" title="Màn hình tự giữ sáng khi hiển thị mã QR tại quầy">
+              Giữ sáng màn hình
+            </span>
+          )}
           <button
             type="button"
             className="btn btn-primary"

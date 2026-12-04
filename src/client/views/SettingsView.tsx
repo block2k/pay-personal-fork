@@ -1,12 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   Landmark,
+  Palette,
   Play,
   Plus,
+  Printer,
   RotateCcw,
   RotateCw,
   Save,
@@ -17,6 +20,7 @@ import {
   Star,
   Store,
   Trash2,
+  Upload,
   Users,
   Volume2,
   X,
@@ -30,20 +34,34 @@ import type {
   CatalogMappingPreset,
   EdgeCapabilities,
   ParsedTransactionResult,
+  ReceiptDividerStyle,
+  ReceiptFontStyle,
+  ReceiptLogoShape,
+  ReceiptStyleConfig,
 } from '../../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, VIETQR_BANKS } from '../../shared/banks';
 import {
   buildCatalogAiPrompts,
   CATALOG_MAPPING_PRESETS,
   DEFAULT_CATALOG_MAPPING,
+  DEFAULT_RECEIPT_STYLE,
   formatBillCode,
   parseQuickMenuLines,
   sanitizeBillPrefix,
   sanitizeCatalogMapping,
 } from '../../shared/catalog';
-import { getReceiptTemplateMeta } from '../receipt-templates';
+import {
+  downscaleImageToLogoDataUrl,
+  generatePresetLogoPngDataUrl,
+  getReceiptTemplateMeta,
+  PRESET_LOGO_EMBLEMS,
+  RECEIPT_ACCENT_SWATCHES,
+  RECEIPT_TEMPLATES,
+  resolveEffectiveStyle,
+  type ReceiptTemplateMeta,
+} from '../receipt-templates';
 import { formatVND } from '../../shared/vietqr';
-import { buildTransactionTtsPrompt } from '../../shared/vn-speech';
+import { amountToVietnameseWords, buildTransactionTtsPrompt } from '../../shared/vn-speech';
 import { api } from '../api';
 import {
   getVietnameseVoices,
@@ -62,7 +80,7 @@ import {
   type VoicePrefs,
 } from '../realtime';
 
-export type SettingsSection = 'accounts' | 'alerts' | 'parser' | 'security';
+export type SettingsSection = 'accounts' | 'receipt' | 'alerts' | 'parser' | 'security';
 
 const AI_MODEL_OPTIONS = [
   { value: '@cf/meta/llama-3.1-8b-instruct-fp8', label: 'Tiêu chuẩn (Nhanh, nhẹ)' },
@@ -142,6 +160,14 @@ export function SettingsView({
   const [staffViewerEnabled, setStaffViewerEnabled] = useState(false);
   const [staffAllowedBanks, setStaffAllowedBanks] = useState<string[]>([]);
 
+  // Receipt Template, Logo & Custom Style
+  const [receiptStyle, setReceiptStyle] = useState<ReceiptStyleConfig>(DEFAULT_RECEIPT_STYLE);
+  const [receiptLogo, setReceiptLogo] = useState('');
+  const [activePresetEmblem, setActivePresetEmblem] = useState<string | null>(null);
+  const [logoUrlInput, setLogoUrlInput] = useState('');
+  const [fetchingLogo, setFetchingLogo] = useState(false);
+  const logoFileInputRef = useRef<HTMLInputElement>(null);
+
   // Bank Accounts CRUD state
   const [accounts, setAccounts] = useState<BankAccountRecord[]>([]);
   const [newBankCode, setNewBankCode] = useState('VCB');
@@ -211,6 +237,9 @@ export function SettingsView({
     setAiModel(s.ai_model || '@cf/meta/llama-3.1-8b-instruct-fp8');
     setStaffViewerEnabled(s.staff_viewer_enabled);
     setStaffAllowedBanks(s.staff_allowed_banks || []);
+    setReceiptStyle(s.receipt_style || DEFAULT_RECEIPT_STYLE);
+    setReceiptLogo(s.receipt_logo || '');
+    setActivePresetEmblem(null);
   };
 
   const load = useCallback(async () => {
@@ -289,7 +318,9 @@ export function SettingsView({
       aiFallbackEnabled !== settings.ai_fallback_enabled ||
       aiModel.trim() !== settings.ai_model ||
       staffViewerEnabled !== settings.staff_viewer_enabled ||
-      staffAllowedBanks.join(',') !== (settings.staff_allowed_banks || []).join(',')
+      staffAllowedBanks.join(',') !== (settings.staff_allowed_banks || []).join(',') ||
+      receiptLogo !== (settings.receipt_logo || '') ||
+      JSON.stringify(receiptStyle) !== JSON.stringify(settings.receipt_style || DEFAULT_RECEIPT_STYLE)
     );
   }, [
     settings,
@@ -316,6 +347,8 @@ export function SettingsView({
     aiModel,
     staffViewerEnabled,
     staffAllowedBanks,
+    receiptLogo,
+    receiptStyle,
   ]);
 
   const addQrTag = () => {
@@ -463,6 +496,73 @@ export function SettingsView({
     [aiPrompts, activeAiPromptTab],
   );
 
+  const { meta: tplMeta, align: effectiveAlign, divider: effectiveDivider } = useMemo(
+    () => resolveEffectiveStyle(receiptStyle),
+    [receiptStyle],
+  );
+
+  const applyTemplatePreset = (tpl: ReceiptTemplateMeta) => {
+    setReceiptStyle((prev) => ({
+      ...prev,
+      template: tpl.id,
+      accent_color: tpl.defaultAccent,
+      font_style: tpl.defaultFont,
+      header_align: 'auto',
+      divider_style: 'auto',
+    }));
+    if (activePresetEmblem) {
+      setReceiptLogo(generatePresetLogoPngDataUrl(activePresetEmblem, tpl.defaultAccent, shopName.trim() || 'Pay Personal'));
+    }
+  };
+
+  const updateAccentColor = (hex: string) => {
+    setReceiptStyle((prev) => ({ ...prev, accent_color: hex }));
+    if (activePresetEmblem) {
+      setReceiptLogo(generatePresetLogoPngDataUrl(activePresetEmblem, hex, shopName.trim() || 'Pay Personal'));
+    }
+  };
+
+  const handleSelectPresetEmblem = (key: string) => {
+    const png = generatePresetLogoPngDataUrl(key, receiptStyle.accent_color, shopName.trim() || 'Pay Personal');
+    setActivePresetEmblem(key);
+    setReceiptLogo(png);
+    setReceiptStyle((prev) => ({ ...prev, show_logo: true }));
+  };
+
+  const handleUploadLogoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const compactUrl = await downscaleImageToLogoDataUrl(file);
+      setActivePresetEmblem(null);
+      setReceiptLogo(compactUrl);
+      setReceiptStyle((prev) => ({ ...prev, show_logo: true }));
+      notify('Đã nạp ảnh logo vào bản xem trước (nhớ bấm Lưu cài đặt để áp dụng)');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không xử lý được ảnh logo', 'error');
+    }
+  };
+
+  const handleFetchLogoUrl = async () => {
+    const cleanUrl = logoUrlInput.trim();
+    if (!cleanUrl) return;
+    setFetchingLogo(true);
+    try {
+      const res = await api.fetchLogoAsDataUrl(cleanUrl);
+      const compactUrl = await downscaleImageToLogoDataUrl(res.data.data_url);
+      setActivePresetEmblem(null);
+      setReceiptLogo(compactUrl);
+      setReceiptStyle((prev) => ({ ...prev, show_logo: true }));
+      setLogoUrlInput('');
+      notify('Đã tải logo từ đường dẫn (nhớ bấm Lưu cài đặt để áp dụng)');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không tải được ảnh logo từ đường dẫn', 'error');
+    } finally {
+      setFetchingLogo(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -472,6 +572,8 @@ export function SettingsView({
         shop_phone: shopPhone.trim(),
         shop_address: shopAddress.trim(),
         receipt_footer: receiptFooter.trim(),
+        receipt_logo: receiptLogo,
+        receipt_style: receiptStyle,
         qr_subtitle: qrSubtitle.trim(),
         qr_preset_tags: qrPresetTags,
         bill_prefix: sanitizeBillPrefix(billPrefix, 'HD'),
@@ -690,6 +792,17 @@ export function SettingsView({
           >
             <Landmark size={14} aria-hidden="true" />
             <span>Tài khoản NH &amp; Cửa hàng ({accounts.length})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'receipt'}
+            className={subTab === 'receipt' ? 'is-active' : ''}
+            onClick={() => setSubTab('receipt')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <Palette size={14} aria-hidden="true" />
+            <span>Mẫu hoá đơn &amp; Logo</span>
           </button>
           <button
             type="button"
@@ -1029,34 +1142,33 @@ export function SettingsView({
               {settings && (
                 <div className="flat-well" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginTop: 4 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    {settings.receipt_logo && (
+                    {receiptLogo && (
                       <img
-                        src={settings.receipt_logo}
+                        src={receiptLogo}
                         alt="Logo hoá đơn hiện tại"
                         width={38}
                         height={38}
-                        style={{ borderRadius: 8, objectFit: 'cover', border: '1px solid var(--border-subtle)' }}
+                        className={`r-logo-img is-${receiptStyle.logo_shape}`}
+                        style={{ border: '1px solid var(--border-subtle)' }}
                       />
                     )}
                     <div style={{ fontSize: '13px', lineHeight: 1.45 }}>
                       <div>
-                        <strong>Mẫu hoá đơn mặc định:</strong> {getReceiptTemplateMeta(settings.receipt_style.template).name}
+                        <strong>Mẫu hoá đơn mặc định:</strong> {getReceiptTemplateMeta(receiptStyle.template).name}
                       </div>
                       <span style={{ color: 'var(--ink-muted)', fontSize: '12px' }}>
-                        {settings.receipt_logo ? 'Đã gắn logo riêng cho hoá đơn.' : 'Chưa gắn logo riêng — có thể tự tải lên hoặc chọn từ 10 biểu tượng sẵn.'}
+                        {receiptLogo ? 'Đã gắn logo riêng cho hoá đơn.' : 'Chưa gắn logo riêng — có thể tự tải lên hoặc chọn từ 10 biểu tượng sẵn.'}
                       </span>
                     </div>
                   </div>
-                  {onNavigate && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => onNavigate('billing')}
-                    >
-                      <Sparkles size={13} aria-hidden="true" />
-                      <span>Mở trình thiết kế 10 mẫu &amp; Logo →</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setSubTab('receipt')}
+                  >
+                    <Palette size={13} aria-hidden="true" />
+                    <span>Tuỳ chỉnh 10 mẫu &amp; Logo →</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -1596,6 +1708,437 @@ export function SettingsView({
             </div>
           </section>
           </>
+        )}
+
+        {subTab === 'receipt' && (
+          <div className="receipt-workspace">
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <Palette size={17} aria-hidden="true" />
+                    <span>Mẫu hoá đơn (10 kiểu), Logo &amp; Phong cách riêng</span>
+                  </h2>
+                  <p className="panel-sub">
+                    Chọn 1 trong 10 hình dáng hoá đơn, gắn logo cửa hàng và tuỳ chỉnh màu sắc mặc định cho toàn bộ mục In hoá đơn.
+                  </p>
+                </div>
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-primary"
+                  disabled={saving}
+                >
+                  <Save size={13} aria-hidden="true" />
+                  <span>{saving ? 'Đang lưu...' : 'Lưu làm mặc định'}</span>
+                </button>
+              </div>
+
+              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div className="field">
+                  <span className="field-label">10 Mẫu hoá đơn với hình dáng &amp; phong cách khác nhau</span>
+                  <div className="template-picker-grid" role="radiogroup" aria-label="Chọn mẫu hoá đơn">
+                    {RECEIPT_TEMPLATES.map((tpl) => {
+                      const active = receiptStyle.template === tpl.id;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`template-card${active ? ' is-active' : ''}`}
+                          onClick={() => applyTemplatePreset(tpl)}
+                          style={{ ['--tpl-c' as string]: tpl.defaultAccent }}
+                        >
+                          <div className={`template-mini-shape shape-${tpl.id}`} aria-hidden="true" />
+                          <div className="template-card-title">{tpl.name}</div>
+                          <div className="template-card-sub">{tpl.shapeLabel}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '13.5px', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <ImageIcon size={15} aria-hidden="true" />
+                      <span>Logo cửa hàng trên đầu hoá đơn</span>
+                    </strong>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '12.5px', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={receiptStyle.show_logo}
+                        onChange={(e) => setReceiptStyle((p) => ({ ...p, show_logo: e.target.checked }))}
+                      />
+                      <span>Hiện logo</span>
+                    </label>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    {receiptLogo ? (
+                      <img
+                        src={receiptLogo}
+                        alt="Xem trước logo cửa hàng"
+                        width={52}
+                        height={52}
+                        className={`r-logo-img is-${receiptStyle.logo_shape}`}
+                        style={{ border: '1px solid var(--border-subtle)' }}
+                      />
+                    ) : (
+                      <div
+                        style={{
+                          width: 52,
+                          height: 52,
+                          borderRadius: 10,
+                          border: '1px dashed var(--border-strong)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'var(--ink-muted)',
+                          fontSize: '11px',
+                        }}
+                      >
+                        Chưa có
+                      </div>
+                    )}
+
+                    <input
+                      ref={logoFileInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="sr-only"
+                      onChange={(e) => void handleUploadLogoFile(e)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => logoFileInputRef.current?.click()}
+                    >
+                      <Upload size={13} aria-hidden="true" />
+                      <span>Tải ảnh logo từ máy</span>
+                    </button>
+
+                    {receiptLogo && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => {
+                          setActivePresetEmblem(null);
+                          setReceiptLogo('');
+                        }}
+                      >
+                        <X size={13} aria-hidden="true" />
+                        <span>Xoá logo</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">Hoặc chọn nhanh 1 trong 10 biểu tượng ngành nghề</span>
+                    <div className="chip-group">
+                      {PRESET_LOGO_EMBLEMS.map((em) => (
+                        <button
+                          key={em.key}
+                          type="button"
+                          className={`filter-chip${activePresetEmblem === em.key ? ' is-active' : ''}`}
+                          onClick={() => handleSelectPresetEmblem(em.key)}
+                        >
+                          {em.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="form-grid">
+                    <div className="field">
+                      <span className="field-label">Khung &amp; Kích cỡ logo</span>
+                      <div className="chip-group">
+                        {(
+                          [
+                            ['rounded', 'Bo góc'],
+                            ['circle', 'Hình tròn'],
+                            ['square', 'Hình vuông'],
+                          ] as Array<[ReceiptLogoShape, string]>
+                        ).map(([shape, label]) => (
+                          <button
+                            key={shape}
+                            type="button"
+                            className={`filter-chip${receiptStyle.logo_shape === shape ? ' is-active' : ''}`}
+                            onClick={() => setReceiptStyle((p) => ({ ...p, logo_shape: shape }))}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                        {(
+                          [
+                            [42, 'Nhỏ'],
+                            [56, 'Vừa'],
+                            [74, 'Lớn'],
+                          ] as const
+                        ).map(([sz, label]) => (
+                          <button
+                            key={sz}
+                            type="button"
+                            className={`filter-chip${receiptStyle.logo_size === sz ? ' is-active' : ''}`}
+                            onClick={() => setReceiptStyle((p) => ({ ...p, logo_size: sz }))}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <span className="field-label">Lấy logo từ đường dẫn ảnh có sẵn</span>
+                      <div className="copy-row">
+                        <input
+                          type="url"
+                          className="input mono"
+                          placeholder="https://tenmien.vn/logo.png"
+                          value={logoUrlInput}
+                          onChange={(e) => setLogoUrlInput(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={fetchingLogo || !logoUrlInput.trim()}
+                          onClick={() => void handleFetchLogoUrl()}
+                        >
+                          <span>{fetchingLogo ? 'Đang tải...' : 'Lấy ảnh'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  <div className="field">
+                    <span className="field-label">Màu chủ đạo hoá đơn</span>
+                    <div className="color-swatch-row">
+                      {RECEIPT_ACCENT_SWATCHES.map((sw) => (
+                        <button
+                          key={sw.hex}
+                          type="button"
+                          aria-label={`Chọn màu ${sw.label}`}
+                          title={sw.label}
+                          className={`color-swatch-btn${receiptStyle.accent_color.toLowerCase() === sw.hex ? ' is-active' : ''}`}
+                          style={{ background: sw.hex }}
+                          onClick={() => updateAccentColor(sw.hex)}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label="Chọn màu tuỳ ý"
+                        value={receiptStyle.accent_color}
+                        onChange={(e) => updateAccentColor(e.target.value)}
+                        style={{ width: 32, height: 28, padding: 1, border: '1px solid var(--border-subtle)', borderRadius: 6, background: 'transparent', cursor: 'pointer' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">Kiểu chữ &amp; Căn lề tiêu đề</span>
+                    <div className="chip-group">
+                      {(
+                        [
+                          ['sans', 'Hiện đại'],
+                          ['mono', 'Máy in bill'],
+                          ['serif', 'Thanh lịch'],
+                        ] as Array<[ReceiptFontStyle, string]>
+                      ).map(([f, label]) => (
+                        <button
+                          key={f}
+                          type="button"
+                          className={`filter-chip${receiptStyle.font_style === f ? ' is-active' : ''}`}
+                          onClick={() => setReceiptStyle((p) => ({ ...p, font_style: f }))}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      {(
+                        [
+                          ['center', 'Căn giữa'],
+                          ['left', 'Căn trái'],
+                        ] as const
+                      ).map(([al, label]) => (
+                        <button
+                          key={al}
+                          type="button"
+                          className={`filter-chip${effectiveAlign === al ? ' is-active' : ''}`}
+                          onClick={() => setReceiptStyle((p) => ({ ...p, header_align: al }))}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  <label className="field">
+                    <span className="field-label">Đường kẻ phân tách</span>
+                    <select
+                      className="select"
+                      value={receiptStyle.divider_style}
+                      onChange={(e) =>
+                        setReceiptStyle((p) => ({ ...p, divider_style: e.target.value as 'auto' | ReceiptDividerStyle }))
+                      }
+                    >
+                      <option value="auto">Tự động theo mẫu ({tplMeta.defaultDivider})</option>
+                      <option value="dashed">Nét đứt (- - - -)</option>
+                      <option value="dotted">Chấm tròn (. . . .)</option>
+                      <option value="solid">Nét liền (————)</option>
+                      <option value="double">Kẻ đôi trang trọng (════)</option>
+                      <option value="ornament">Hoa văn ở giữa (— ❖ —)</option>
+                    </select>
+                  </label>
+
+                  <label className="field">
+                    <span className="field-label">Khẩu hiệu dưới tên cửa hàng (tuỳ chọn)</span>
+                    <input
+                      className="input"
+                      placeholder="VD: Cà phê rang xay nguyên chất · Open 7h-22h"
+                      value={receiptStyle.custom_tagline}
+                      onChange={(e) => setReceiptStyle((p) => ({ ...p, custom_tagline: e.target.value }))}
+                    />
+                  </label>
+                </div>
+
+                <div className="field">
+                  <span className="field-label">Con dấu đóng trên hoá đơn (tuỳ chọn)</span>
+                  <div className="chip-group" style={{ alignItems: 'center' }}>
+                    {['', 'ĐÃ THANH TOÁN', 'CHỜ THANH TOÁN', 'KHÁCH VIP'].map((st) => (
+                      <button
+                        key={st || 'none'}
+                        type="button"
+                        className={`filter-chip${receiptStyle.stamp_label === st ? ' is-active' : ''}`}
+                        onClick={() => setReceiptStyle((p) => ({ ...p, stamp_label: st }))}
+                      >
+                        {st || 'Không đóng dấu'}
+                      </button>
+                    ))}
+                    <input
+                      className="input mono"
+                      style={{ maxWidth: 190 }}
+                      placeholder="Hoặc tự gõ chữ dấu..."
+                      value={receiptStyle.stamp_label}
+                      onChange={(e) => setReceiptStyle((p) => ({ ...p, stamp_label: e.target.value.toUpperCase().slice(0, 36) }))}
+                    />
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="panel receipt-preview-wrap">
+              <div className="panel-header">
+                <div>
+                  <h2>Xem trước mẫu hoá đơn (K80)</h2>
+                  <p className="panel-sub">{tplMeta.name} · {tplMeta.shapeLabel}</p>
+                </div>
+                {onNavigate && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onNavigate('billing')}
+                  >
+                    <Printer size={13} aria-hidden="true" />
+                    <span>Mở In hoá đơn →</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="receipt-canvas">
+                <article
+                  className={`printable-receipt-sheet paper-k80 tpl-${receiptStyle.template} font-${receiptStyle.font_style} header-${effectiveAlign}`}
+                  style={{ ['--r-accent' as string]: receiptStyle.accent_color }}
+                >
+                  <div className="r-header">
+                    {receiptStyle.show_logo && receiptLogo && (
+                      <div className="r-logo-wrap">
+                        <img
+                          src={receiptLogo}
+                          alt={`Logo ${shopName.trim() || 'Pay Personal'}`}
+                          width={receiptStyle.logo_size}
+                          height={receiptStyle.logo_size}
+                          className={`r-logo-img is-${receiptStyle.logo_shape}`}
+                        />
+                      </div>
+                    )}
+                    <div className="r-shop">{shopName.trim() || 'Pay Personal'}</div>
+                    {receiptStyle.custom_tagline && <div className="r-tagline">{receiptStyle.custom_tagline}</div>}
+                    {shopAddress.trim() && <div className="r-sub">{shopAddress.trim()}</div>}
+                    {shopPhone.trim() && <div className="r-sub">ĐT: {shopPhone.trim()}</div>}
+                  </div>
+
+                  {effectiveDivider === 'ornament' ? (
+                    <div className="r-divider-ornament" aria-hidden="true">❖</div>
+                  ) : (
+                    <div className={`r-divider div-${effectiveDivider}`} />
+                  )}
+
+                  <div className="r-title">HOÁ ĐƠN THANH TOÁN</div>
+                  <div className="r-kv">
+                    <span>Số HĐ:</span>
+                    <strong className="mono">{formatBillCode(billPrefix, billSeqMode, billNextSeq)}</strong>
+                  </div>
+                  <div className="r-kv">
+                    <span>Khách hàng:</span>
+                    <span>Khách lẻ</span>
+                  </div>
+
+                  <div className={`r-divider div-${effectiveDivider}`} />
+
+                  <table className="r-table">
+                    <thead>
+                      <tr>
+                        <th>Tên hàng</th>
+                        <th style={{ textAlign: 'center' }}>SL</th>
+                        <th style={{ textAlign: 'right' }}>T.Tiền</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>
+                          <div>Cà phê sữa đá</div>
+                          <div className="r-item-unit mono">{formatVND(35000)}</div>
+                        </td>
+                        <td style={{ textAlign: 'center' }} className="mono">1</td>
+                        <td style={{ textAlign: 'right' }} className="mono">{formatVND(35000)}</td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <div>Bánh ngọt tươi</div>
+                          <div className="r-item-unit mono">{formatVND(50000)}</div>
+                        </td>
+                        <td style={{ textAlign: 'center' }} className="mono">1</td>
+                        <td style={{ textAlign: 'right' }} className="mono">{formatVND(50000)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  <div className={receiptStyle.template === 'ticket_stub' ? 'r-ticket-perf' : `r-divider div-${effectiveDivider}`} />
+
+                  <div className="r-total-box" style={{ marginTop: 6 }}>
+                    <div className="r-total-label">TỔNG CỘNG</div>
+                    <div className="r-total-val mono">{formatVND(85000)}</div>
+                    <div className="r-words">({amountToVietnameseWords(85000)})</div>
+                    {receiptStyle.stamp_label && (
+                      <div className="r-stamp-wrap">
+                        <span className="r-stamp-badge">{receiptStyle.stamp_label}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {effectiveDivider === 'ornament' ? (
+                    <div className="r-divider-ornament" aria-hidden="true">❖</div>
+                  ) : (
+                    <div className={`r-divider div-${effectiveDivider}`} />
+                  )}
+                  <div className="r-footer">{receiptFooter.trim() || 'Cảm ơn Quý khách và hẹn gặp lại!'}</div>
+                </article>
+              </div>
+            </section>
+          </div>
         )}
 
         {subTab === 'alerts' && (

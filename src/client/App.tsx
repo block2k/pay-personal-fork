@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   ListOrdered,
@@ -22,6 +22,8 @@ import {
   Radio,
   Link2,
   Bot,
+  Download,
+  WifiOff,
 } from 'lucide-react';
 import type { EdgeCapabilities, TransactionRecord } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
@@ -37,21 +39,52 @@ import {
   VOICE_PREFS_EVENT,
   type VoicePrefs,
 } from './realtime';
+import { usePwaStatus } from './pwa';
 import { LoginView } from './views/LoginView';
 import { DashboardView } from './views/DashboardView';
 import { TransactionsView } from './views/TransactionsView';
-import { InboundView } from './views/InboundView';
-import { MailboxView } from './views/MailboxView';
-import { WebhooksView } from './views/WebhooksView';
 import { VietQrView } from './views/VietQrView';
 import { QrDisplayView } from './views/QrDisplayView';
 import { VoiceAnnouncerView } from './views/VoiceAnnouncerView';
-import { ReceiptPrinterView } from './views/ReceiptPrinterView';
 import { PaymentLinksView } from './views/PaymentLinksView';
-import { PublicCheckoutView } from './views/PublicCheckoutView';
-import { StaffPortalView } from './views/StaffPortalView';
-import { McpControlView } from './views/McpControlView';
-import { SettingsView, type SettingsSection } from './views/SettingsView';
+import type { SettingsSection } from './views/SettingsView';
+
+const ReceiptPrinterView = lazy(() =>
+  import('./views/ReceiptPrinterView').then((m) => ({ default: m.ReceiptPrinterView })),
+);
+const InboundView = lazy(() =>
+  import('./views/InboundView').then((m) => ({ default: m.InboundView })),
+);
+const MailboxView = lazy(() =>
+  import('./views/MailboxView').then((m) => ({ default: m.MailboxView })),
+);
+const WebhooksView = lazy(() =>
+  import('./views/WebhooksView').then((m) => ({ default: m.WebhooksView })),
+);
+const PublicCheckoutView = lazy(() =>
+  import('./views/PublicCheckoutView').then((m) => ({ default: m.PublicCheckoutView })),
+);
+const StaffPortalView = lazy(() =>
+  import('./views/StaffPortalView').then((m) => ({ default: m.StaffPortalView })),
+);
+const McpControlView = lazy(() =>
+  import('./views/McpControlView').then((m) => ({ default: m.McpControlView })),
+);
+const SettingsView = lazy(() =>
+  import('./views/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+
+function RouteFallback() {
+  return (
+    <div className="panel" aria-busy="true" aria-label="Đang tải màn hình">
+      <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="skeleton" style={{ width: '42%', height: 22 }} />
+        <div className="skeleton" style={{ width: '100%', height: 76 }} />
+        <div className="skeleton" style={{ width: '78%', height: 18 }} />
+      </div>
+    </div>
+  );
+}
 
 export type ActiveTab =
   | 'dashboard'
@@ -154,7 +187,9 @@ function WorkspaceShell() {
   const [refreshTick, setRefreshTick] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncClock, setLastSyncClock] = useState<string>(() => formatClock(new Date()));
+  const [showIosInstallHint, setShowIosInstallHint] = useState(false);
 
+  const pwa = usePwaStatus();
   const { notify } = useToast();
 
   useEffect(() => {
@@ -166,7 +201,7 @@ function WorkspaceShell() {
     }
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#09101d' : '#0b1426');
+      metaTheme.setAttribute('content', theme === 'dark' ? '#09101d' : '#ffffff');
     }
   }, [theme]);
 
@@ -346,6 +381,19 @@ function WorkspaceShell() {
     notify('Đã đăng xuất tài khoản quản trị');
   };
 
+  const handleInstallApp = async () => {
+    if (pwa.canInstallNative) {
+      const outcome = await pwa.triggerInstall();
+      if (outcome === 'accepted') {
+        notify('Đã cài Pay Personal thành ứng dụng trên thiết bị của bạn');
+      }
+      return;
+    }
+    if (pwa.isIosInstallable) {
+      setShowIosInstallHint((v) => !v);
+    }
+  };
+
   if (checkingAuth) {
     return (
       <main className="login-screen" aria-busy="true" aria-label="Đang kiểm tra phiên đăng nhập">
@@ -444,6 +492,24 @@ function WorkspaceShell() {
         </nav>
 
         <div className="sidebar-footer">
+          {!pwa.isStandalone && (pwa.canInstallNative || pwa.isIosInstallable) && (
+            <>
+              <button
+                type="button"
+                className="nav-btn pwa-install-btn"
+                onClick={() => void handleInstallApp()}
+              >
+                <Download size={16} strokeWidth={1.85} aria-hidden="true" />
+                <span>Cài ứng dụng về máy</span>
+              </button>
+              {showIosInstallHint && pwa.isIosInstallable && (
+                <div className="pwa-install-hint" role="note">
+                  Trên Safari iPhone/iPad: bấm nút <strong>Chia sẻ</strong> bên dưới rồi chọn{' '}
+                  <strong>Thêm vào Màn hình chính</strong>.
+                </div>
+              )}
+            </>
+          )}
           <div className="rail-runtime-box">
             <div className="rail-runtime-row">
               <Database size={14} aria-hidden="true" />
@@ -532,101 +598,112 @@ function WorkspaceShell() {
           </div>
         </header>
 
+        {!pwa.isOnline && (
+          <div className="offline-banner no-print" role="status">
+            <WifiOff size={15} aria-hidden="true" />
+            <span>
+              Đang ngoại tuyến — giao diện vẫn mở bình thường, dữ liệu mới sẽ đồng bộ ngay khi có mạng.
+            </span>
+          </div>
+        )}
+
         <main id="main-workspace" className="page-container" tabIndex={-1}>
-          {tab === 'dashboard' && (
-            <DashboardView
-              refreshTrigger={refreshTick}
-              onNavigate={navigate}
-              onInspectTransaction={(id) => setInspectTxId(id)}
-            />
-          )}
-          {tab === 'transactions' && (
-            <TransactionsView
-              refreshTrigger={refreshTick}
-              onInspectTransaction={(id) => setInspectTxId(id)}
-            />
-          )}
-          {tab === 'orders' && (
-            <PaymentLinksView
-              refreshTrigger={refreshTick}
-              onNavigate={navigate}
-              onOpenSettings={openSettings}
-            />
-          )}
-          {tab === 'vietqr' && (
-            <VietQrView
-              appTitle={appTitle}
-              refreshTrigger={refreshTick}
-              onNavigate={navigate}
-              onOpenSettings={openSettings}
-            />
-          )}
-          {tab === 'qrdisplay' && (
-            <QrDisplayView
-              appTitle={appTitle}
-              refreshTrigger={refreshTick}
-              realtimeStatus={realtimeStatus}
-              lastRealtimeTx={lastRealtimeTx}
-              onPrintTransaction={openPrintForTransaction}
-              onOpenSettings={openSettings}
-            />
-          )}
-          {tab === 'voice' && (
-            <VoiceAnnouncerView
-              refreshTrigger={refreshTick}
-              realtimeStatus={realtimeStatus}
-              lastRealtimeTx={lastRealtimeTx}
-              googleTtsConfigured={edgeCapabilities?.google_tts_configured}
-              onPrintTransaction={openPrintForTransaction}
-              onOpenSettings={openSettings}
-            />
-          )}
-          {tab === 'billing' && (
-            <ReceiptPrinterView
-              appTitle={appTitle}
-              refreshTrigger={refreshTick}
-              initialTransaction={printTx}
-              onClearInitialTransaction={() => setPrintTx(null)}
-              onOpenSettings={openSettings}
-            />
-          )}
-          {tab === 'inbound' && (
-            <InboundView
-              refreshTrigger={refreshTick}
-              onNavigate={navigate}
-              onOpenMail={(id) => openMailbox(id)}
-              onTransactionCreated={() => {
-                setRefreshTick((n) => n + 1);
-                setLastSyncClock(formatClock(new Date()));
-              }}
-            />
-          )}
-          {tab === 'mailbox' && (
-            <MailboxView
-              refreshTrigger={refreshTick}
-              selectedId={openMailId}
-              onSelectMail={(id) => openMailbox(id)}
-              onInspectTransaction={(id) => setInspectTxId(id)}
-              onNavigate={navigate}
-            />
-          )}
-          {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
-          {tab === 'mcp' && (
-            <McpControlView
-              refreshTrigger={refreshTick}
-              onMutated={() => setRefreshTick((n) => n + 1)}
-            />
-          )}
-          {tab === 'settings' && (
-            <SettingsView
-              refreshTrigger={refreshTick}
-              edgeCapabilities={edgeCapabilities}
-              accessEmail={accessEmail}
-              initialSection={settingsSection}
-              onSettingsSaved={() => setRefreshTick((n) => n + 1)}
-              onNavigate={navigate}
-            />
-          )}
+          <Suspense fallback={<RouteFallback />}>
+            {tab === 'dashboard' && (
+              <DashboardView
+                refreshTrigger={refreshTick}
+                onNavigate={navigate}
+                onInspectTransaction={(id) => setInspectTxId(id)}
+              />
+            )}
+            {tab === 'transactions' && (
+              <TransactionsView
+                refreshTrigger={refreshTick}
+                onInspectTransaction={(id) => setInspectTxId(id)}
+              />
+            )}
+            {tab === 'orders' && (
+              <PaymentLinksView
+                refreshTrigger={refreshTick}
+                onNavigate={navigate}
+                onOpenSettings={openSettings}
+              />
+            )}
+            {tab === 'vietqr' && (
+              <VietQrView
+                appTitle={appTitle}
+                refreshTrigger={refreshTick}
+                onNavigate={navigate}
+                onOpenSettings={openSettings}
+              />
+            )}
+            {tab === 'qrdisplay' && (
+              <QrDisplayView
+                appTitle={appTitle}
+                refreshTrigger={refreshTick}
+                realtimeStatus={realtimeStatus}
+                lastRealtimeTx={lastRealtimeTx}
+                onPrintTransaction={openPrintForTransaction}
+                onOpenSettings={openSettings}
+              />
+            )}
+            {tab === 'voice' && (
+              <VoiceAnnouncerView
+                refreshTrigger={refreshTick}
+                realtimeStatus={realtimeStatus}
+                lastRealtimeTx={lastRealtimeTx}
+                googleTtsConfigured={edgeCapabilities?.google_tts_configured}
+                onPrintTransaction={openPrintForTransaction}
+                onOpenSettings={openSettings}
+              />
+            )}
+            {tab === 'billing' && (
+              <ReceiptPrinterView
+                appTitle={appTitle}
+                refreshTrigger={refreshTick}
+                initialTransaction={printTx}
+                onClearInitialTransaction={() => setPrintTx(null)}
+                onOpenSettings={openSettings}
+              />
+            )}
+            {tab === 'inbound' && (
+              <InboundView
+                refreshTrigger={refreshTick}
+                onNavigate={navigate}
+                onOpenMail={(id) => openMailbox(id)}
+                onTransactionCreated={() => {
+                  setRefreshTick((n) => n + 1);
+                  setLastSyncClock(formatClock(new Date()));
+                }}
+              />
+            )}
+            {tab === 'mailbox' && (
+              <MailboxView
+                refreshTrigger={refreshTick}
+                selectedId={openMailId}
+                onSelectMail={(id) => openMailbox(id)}
+                onInspectTransaction={(id) => setInspectTxId(id)}
+                onNavigate={navigate}
+              />
+            )}
+            {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
+            {tab === 'mcp' && (
+              <McpControlView
+                refreshTrigger={refreshTick}
+                onMutated={() => setRefreshTick((n) => n + 1)}
+              />
+            )}
+            {tab === 'settings' && (
+              <SettingsView
+                refreshTrigger={refreshTick}
+                edgeCapabilities={edgeCapabilities}
+                accessEmail={accessEmail}
+                initialSection={settingsSection}
+                onSettingsSaved={() => setRefreshTick((n) => n + 1)}
+                onNavigate={navigate}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
@@ -718,7 +795,9 @@ export default function App() {
   if (publicPayMatch) {
     return (
       <ToastProvider>
-        <PublicCheckoutView slug={publicPayMatch[1]} />
+        <Suspense fallback={<RouteFallback />}>
+          <PublicCheckoutView slug={publicPayMatch[1]} />
+        </Suspense>
       </ToastProvider>
     );
   }
@@ -726,7 +805,9 @@ export default function App() {
   if (staffMatch) {
     return (
       <ToastProvider>
-        <StaffPortalView staffToken={staffMatch[1]} />
+        <Suspense fallback={<RouteFallback />}>
+          <StaffPortalView staffToken={staffMatch[1]} />
+        </Suspense>
       </ToastProvider>
     );
   }
