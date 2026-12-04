@@ -2662,25 +2662,43 @@ export async function handleMcpRequest(
 
   if (isOauthToken) {
     const tokenHash = await sha256Hex(suppliedKey);
-    let row: { id: number; scope: string; expires_at: string; revoked_at: string | null } | null = null;
+    let row: {
+      id: number;
+      scope: string;
+      expires_at: string;
+      revoked_at: string | null;
+      last_used_at: string | null;
+    } | null = null;
     try {
       row = await env.DB
-        .prepare('SELECT id, scope, expires_at, revoked_at FROM mcp_oauth_tokens WHERE access_token_hash = ? LIMIT 1')
+        .prepare(
+          'SELECT id, scope, expires_at, revoked_at, last_used_at FROM mcp_oauth_tokens WHERE access_token_hash = ? LIMIT 1',
+        )
         .bind(tokenHash)
-        .first<{ id: number; scope: string; expires_at: string; revoked_at: string | null }>();
+        .first<{
+          id: number;
+          scope: string;
+          expires_at: string;
+          revoked_at: string | null;
+          last_used_at: string | null;
+        }>();
     } catch {
       row = null;
     }
-    if (row && !row.revoked_at && new Date(row.expires_at).getTime() > Date.now()) {
+    const nowMs = Date.now();
+    if (row && !row.revoked_at && new Date(row.expires_at).getTime() > nowMs) {
       keyMatched = true;
       tokenAllowsWrite = String(row.scope || '').split(/\s+/).includes('mcp:write');
-      const touchPromise = env.DB
-        .prepare('UPDATE mcp_oauth_tokens SET last_used_at = ? WHERE id = ?')
-        .bind(new Date().toISOString(), row.id)
-        .run()
-        .catch(() => {});
-      if (waitUntil) waitUntil(touchPromise);
-      else await touchPromise;
+      const lastUsedMs = row.last_used_at ? Date.parse(row.last_used_at) : NaN;
+      if (!row.last_used_at || !Number.isFinite(lastUsedMs) || nowMs - lastUsedMs >= 60_000) {
+        const touchPromise = env.DB
+          .prepare('UPDATE mcp_oauth_tokens SET last_used_at = ? WHERE id = ?')
+          .bind(new Date(nowMs).toISOString(), row.id)
+          .run()
+          .catch(() => {});
+        if (waitUntil) waitUntil(touchPromise);
+        else await touchPromise;
+      }
     }
   } else if (suppliedKey) {
     keyMatched = await timingSafeEqualStr(suppliedKey, settings.mcp_api_key);

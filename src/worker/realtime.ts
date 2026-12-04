@@ -64,6 +64,7 @@ export class RealtimeHub extends DurableObject<Env> {
 
     const url = new URL(request.url);
     const role = url.searchParams.get('role') === 'admin' ? 'admin' : 'staff';
+    const sid = url.searchParams.get('sid')?.trim() || undefined;
     const banksParam = (url.searchParams.get('banks') || '')
       .split(',')
       .map((s) => s.trim().toUpperCase())
@@ -73,7 +74,7 @@ export class RealtimeHub extends DurableObject<Env> {
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server, [role]);
     const attachable = server as WebSocket & { serializeAttachment?: (val: unknown) => void };
-    attachable.serializeAttachment?.({ role, banks: banksParam });
+    attachable.serializeAttachment?.({ role, banks: banksParam, sid });
 
     const recentRaw = this.readRecentTransactions();
     const recent =
@@ -113,18 +114,20 @@ export class RealtimeHub extends DurableObject<Env> {
     return delivered;
   }
 
-  private readAttachment(ws: WebSocket): { role?: string; banks: string[] } | null {
+  private readAttachment(ws: WebSocket): { role?: string; banks: string[]; sid?: string } | null {
     const attachable = ws as WebSocket & {
-      deserializeAttachment?: () => { role?: unknown; banks?: unknown } | null;
+      deserializeAttachment?: () => { role?: unknown; banks?: unknown; sid?: unknown } | null;
     };
     const att = attachable.deserializeAttachment?.();
     if (!att || typeof att !== 'object') return null;
     const banks = Array.isArray(att.banks)
       ? att.banks.map((b: unknown) => String(b).trim().toUpperCase()).filter(Boolean)
       : [];
+    const sid = typeof att.sid === 'string' && att.sid.trim() ? att.sid.trim() : undefined;
     return {
       role: typeof att.role === 'string' ? att.role : undefined,
       banks,
+      sid,
     };
   }
 
@@ -183,6 +186,40 @@ export class RealtimeHub extends DurableObject<Env> {
     return closed;
   }
 
+  async disconnectAdminSockets(
+    onlySessionIds?: string[],
+    exceptSessionId?: string | null,
+  ): Promise<number> {
+    const { adminSockets } = this.partitionSockets();
+    const hasOnly = Array.isArray(onlySessionIds);
+    const onlySet = hasOnly
+      ? new Set(onlySessionIds.map((s) => s.trim()).filter(Boolean))
+      : null;
+    const keepSid = typeof exceptSessionId === 'string' && exceptSessionId.trim() ? exceptSessionId.trim() : null;
+
+    if (hasOnly && onlySet!.size === 0 && !keepSid) {
+      return 0;
+    }
+
+    let closed = 0;
+    for (const ws of adminSockets) {
+      const sid = this.readAttachment(ws)?.sid;
+      const shouldClose = onlySet
+        ? Boolean(sid && onlySet.has(sid))
+        : keepSid
+          ? sid !== keepSid
+          : true;
+      if (!shouldClose) continue;
+      try {
+        ws.close(1008, 'Admin session revoked');
+        closed += 1;
+      } catch {
+        // already closed
+      }
+    }
+    return closed;
+  }
+
   async broadcastTransaction(
     tx: TransactionRecord,
     staffAllowedBanks?: string[],
@@ -196,7 +233,7 @@ export class RealtimeHub extends DurableObject<Env> {
         nowIso,
       );
       this.ctx.storage.sql.exec(
-        'DELETE FROM recent_events WHERE id NOT IN (SELECT id FROM recent_events ORDER BY id DESC LIMIT ?)',
+        'DELETE FROM recent_events WHERE id <= (SELECT COALESCE(MAX(id), 0) - ? FROM recent_events)',
         MAX_RECENT_EVENTS,
       );
     }
@@ -272,6 +309,23 @@ export async function revokeStaffRealtimeSockets(env: Env): Promise<void> {
     }
   } catch (err) {
     console.warn('[pay-personal] Failed to revoke staff sockets:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function revokeAdminRealtimeSockets(
+  env: Env,
+  opts?: { onlySessionIds?: string[]; exceptSessionId?: string | null },
+): Promise<void> {
+  if (!env.REALTIME_HUB) return;
+  try {
+    const stub = env.REALTIME_HUB.getByName('default') as unknown as {
+      disconnectAdminSockets?: (onlySessionIds?: string[], exceptSessionId?: string | null) => Promise<number>;
+    };
+    if (typeof stub.disconnectAdminSockets === 'function') {
+      await stub.disconnectAdminSockets(opts?.onlySessionIds, opts?.exceptSessionId);
+    }
+  } catch (err) {
+    console.warn('[pay-personal] Failed to revoke admin sockets:', err instanceof Error ? err.message : err);
   }
 }
 

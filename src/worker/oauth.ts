@@ -20,6 +20,23 @@ const MAX_OAUTH_BODY_BYTES = 32 * 1024;
 const MAX_CIMD_BYTES = 32 * 1024;
 const SUPPORTED_SCOPES = ['mcp:read', 'mcp:write'] as const;
 
+const prevRefreshColumnChecked = new WeakSet<object>();
+
+/** Ensure `previous_refresh_token_hash` exists even on pre-0007 schemas for OAuth 2.1 replay detection. */
+async function ensurePrevRefreshColumn(db: D1Database): Promise<void> {
+  if (prevRefreshColumnChecked.has(db as unknown as object)) return;
+  const { results } = await db.prepare('PRAGMA table_info(mcp_oauth_tokens)').all<{ name: string }>();
+  if (!results.some((r) => String(r.name) === 'previous_refresh_token_hash')) {
+    try {
+      await db.prepare('ALTER TABLE mcp_oauth_tokens ADD COLUMN previous_refresh_token_hash TEXT').run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column/i.test(msg)) throw err;
+    }
+  }
+  prevRefreshColumnChecked.add(db as unknown as object);
+}
+
 type TokenEndpointAuthMethod = 'none' | 'client_secret_post' | 'client_secret_basic';
 
 const CHATGPT_GPT_CALLBACK_WILDCARDS = new Set([
@@ -1106,6 +1123,7 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
   }
 
   if (grantType === 'refresh_token') {
+    await ensurePrevRefreshColumn(env.DB);
     const refreshToken = (params.refresh_token || '').trim();
     if (!refreshToken) {
       return oauthError('invalid_request', 'Thiếu refresh_token');
@@ -1118,6 +1136,19 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       .first<OauthTokenRow>();
 
     if (!tokenRow) {
+      // OAuth 2.1 refresh token reuse/replay detection (F-004): revoke entire grant if an already-rotated token is replayed
+      const replayedRow = await env.DB.prepare(
+        'SELECT id FROM mcp_oauth_tokens WHERE previous_refresh_token_hash = ? AND client_id = ? AND revoked_at IS NULL LIMIT 1',
+      )
+        .bind(refreshHash, clientId)
+        .first<{ id: number }>();
+      if (replayedRow) {
+        await env.DB.prepare(
+          'UPDATE mcp_oauth_tokens SET revoked_at = ?, previous_refresh_token_hash = NULL WHERE id = ? AND revoked_at IS NULL',
+        )
+          .bind(nowIso, replayedRow.id)
+          .run();
+      }
       await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'refresh_token không hợp lệ hoặc đã bị thu hồi');
     }
@@ -1141,12 +1172,13 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
 
     const upd = await env.DB.prepare(
       `UPDATE mcp_oauth_tokens
-       SET access_token_hash = ?, refresh_token_hash = ?, expires_at = ?, refresh_expires_at = ?, last_used_at = ?
+       SET access_token_hash = ?, refresh_token_hash = ?, previous_refresh_token_hash = ?, expires_at = ?, refresh_expires_at = ?, last_used_at = ?
        WHERE id = ? AND refresh_token_hash = ? AND revoked_at IS NULL`,
     )
       .bind(
         newAccessHash,
         newRefreshHash,
+        refreshHash,
         newAccessExpiresAt,
         newRefreshExpiresAt,
         nowIso,
@@ -1156,6 +1188,11 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       .run();
 
     if (Number(upd.meta.changes || 0) !== 1) {
+      await env.DB.prepare(
+        'UPDATE mcp_oauth_tokens SET revoked_at = ?, previous_refresh_token_hash = NULL WHERE id = ? AND previous_refresh_token_hash = ? AND revoked_at IS NULL',
+      )
+        .bind(nowIso, tokenRow.id, refreshHash)
+        .run();
       await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'refresh_token đã được sử dụng hoặc thu hồi');
     }

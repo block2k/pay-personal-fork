@@ -108,18 +108,31 @@ export async function sha256Hex(input: string): Promise<string> {
   return toHex(digest);
 }
 
+const HMAC_KEY_CACHE_MAX = 64;
+const hmacKeyCache = new Map<string, CryptoKey>();
+
 export async function hmacSha256Hex(secret: string, message: string): Promise<string> {
   if (!secret || !secret.trim()) {
     throw new Error('HMAC secret must not be empty');
   }
-  const keyData = encoder.encode(secret);
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    keyData,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
+  let cryptoKey = hmacKeyCache.get(secret);
+  if (!cryptoKey) {
+    const keyData = encoder.encode(secret);
+    cryptoKey = await crypto.subtle.importKey(
+      'raw',
+      keyData,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    if (!hmacKeyCache.has(secret)) {
+      if (hmacKeyCache.size >= HMAC_KEY_CACHE_MAX) {
+        const oldestKey = hmacKeyCache.keys().next().value;
+        if (oldestKey !== undefined) hmacKeyCache.delete(oldestKey);
+      }
+      hmacKeyCache.set(secret, cryptoKey);
+    }
+  }
   const sig = await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(message));
   return toHex(sig);
 }
