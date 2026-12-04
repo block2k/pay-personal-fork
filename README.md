@@ -143,6 +143,41 @@ pnpm run deploy
 
 ---
 
+### Khôi phục / Đổi mật khẩu quản trị khi quên mật khẩu cũ
+
+Pay Personal lưu xác thực hoàn toàn trên tài khoản Cloudflare của bạn (không gửi mật khẩu qua máy chủ trung gian). Khi quên mật khẩu hiện tại, bạn có thể khôi phục hoặc đặt lại bằng 1 trong 4 cách sau:
+
+1. **Cách 1 — Đặt lại bằng Wrangler CLI (nhanh nhất, ghi đè mọi mật khẩu cũ):**
+
+   ```bash
+   pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal
+   ```
+
+   *(Nếu muốn mở khoá lại tính năng đổi mật khẩu trực tiếp trên giao diện Web sau khi đăng nhập, xoá secret bằng lệnh: `pnpm exec wrangler secret delete ADMIN_PASSWORD --name pay-personal`.)*
+
+2. **Cách 2 — Đặt lại trên Cloudflare Dashboard (không cần máy tính):**
+   - Mở **Cloudflare Dashboard → Workers & Pages → `pay-personal` → Settings → Variables and Secrets → Add**.
+   - Chọn **Secret**, đặt tên biến `ADMIN_PASSWORD`, nhập mật khẩu mới → bấm **Deploy**.
+
+3. **Cách 3 — Reset trong Cloudflare D1 Console (giữ chế độ đổi mật khẩu PBKDF2 trên Web):**
+   - Mở **Cloudflare Dashboard → Storage & Databases → D1 SQL Database → `pay-personal-db` → Console** và chạy câu lệnh SQL sau (đặt mật khẩu tạm là `MatKhauTam_2026!`):
+
+   ```sql
+   DELETE FROM settings WHERE key = 'admin_password_hash';
+   INSERT OR REPLACE INTO settings (key, value, updated_at)
+   VALUES
+     ('generated_admin_password', 'MatKhauTam_2026!', datetime('now')),
+     ('generated_admin_password_claimed', 'true', datetime('now'));
+   ```
+
+   - Đăng nhập bằng `MatKhauTam_2026!`, sau đó mở **Cài đặt cửa hàng** để đổi sang mật khẩu chính thức (hệ thống tự băm `PBKDF2-SHA256` và xoá mật khẩu tạm).
+
+4. **Cách 4 — Đăng nhập Google hoặc máy Local (`pnpm dev`):**
+   - Nếu đã bật **Đăng nhập bằng Google** và thêm email quản trị vào danh sách cho phép, hãy đăng nhập trực tiếp bằng nút Google trên màn hình đăng nhập.
+   - Nếu đang chạy cục bộ (`pnpm dev`), mở file `.dev.vars` ở thư mục gốc dự án để xem hoặc sửa `ADMIN_PASSWORD`.
+
+---
+
 ### Bước 4: Nối Cloudflare Email Routing vào Worker (tuỳ chọn)
 
 1. Mở **Cloudflare Dashboard** → chọn tên miền của bạn → **Email** → **Email Routing**.

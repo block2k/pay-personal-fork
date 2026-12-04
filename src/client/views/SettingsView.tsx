@@ -279,6 +279,7 @@ export function SettingsView({
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [showAdminPwFields, setShowAdminPwFields] = useState(false);
+  const [showForgotCurrentPwHelp, setShowForgotCurrentPwHelp] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
   const [passwordError, setPasswordError] = useState('');
   const [adminSessions, setAdminSessions] = useState<AdminSessionRecord[]>([]);
@@ -2884,10 +2885,40 @@ export function SettingsView({
                 </div>
 
                 {passwordSource === 'env' ? (
-                  <div className="notice notice-info" style={{ marginBottom: 0 }}>
+                  <div className="notice notice-info" style={{ marginBottom: 0, flexDirection: 'column', gap: 10 }}>
                     <span style={{ fontSize: '13px', lineHeight: 1.5 }}>
-                      Mật khẩu đang được cố định bởi secret <code className="mono">ADMIN_PASSWORD</code> trên máy chủ Cloudflare Workers. Để đổi hoặc mở khoá đổi mật khẩu trên web, hãy xoá hoặc cập nhật secret qua <code className="mono">wrangler secret</code>.
+                      Mật khẩu đang được cố định bởi secret <code className="mono">ADMIN_PASSWORD</code> trên máy chủ Cloudflare Workers. Bạn có thể đổi sang mật khẩu mới (kể cả khi quên mật khẩu cũ) hoặc xoá secret để mở lại chức năng đổi mật khẩu trên web:
                     </span>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+                      <div className="copy-row" style={{ width: '100%' }}>
+                        <input
+                          readOnly
+                          className="input mono"
+                          value="pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal"
+                          aria-label="Lệnh đổi ADMIN_PASSWORD"
+                        />
+                        <CopyButton
+                          value="pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal"
+                          label="lệnh đặt lại ADMIN_PASSWORD"
+                          text="Chép"
+                          size="sm"
+                        />
+                      </div>
+                      <div className="copy-row" style={{ width: '100%' }}>
+                        <input
+                          readOnly
+                          className="input mono"
+                          value="pnpm exec wrangler secret delete ADMIN_PASSWORD --name pay-personal"
+                          aria-label="Lệnh xoá ADMIN_PASSWORD để mở khoá đổi trên web"
+                        />
+                        <CopyButton
+                          value="pnpm exec wrangler secret delete ADMIN_PASSWORD --name pay-personal"
+                          label="lệnh xoá ADMIN_PASSWORD"
+                          text="Chép"
+                          size="sm"
+                        />
+                      </div>
+                    </div>
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -2967,9 +2998,21 @@ export function SettingsView({
                     )}
 
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                      <span className="field-hint">
-                        Sau khi đổi mật khẩu, phiên đang mở được giữ lại và các thiết bị khác sẽ tự động đăng xuất.
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <span className="field-hint">
+                          Sau khi đổi mật khẩu, phiên đang mở được giữ lại và các thiết bị khác sẽ tự động đăng xuất.
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ padding: '2px 8px', height: 26, fontSize: '12px' }}
+                          aria-expanded={showForgotCurrentPwHelp}
+                          aria-controls="settings-forgot-password-guide"
+                          onClick={() => setShowForgotCurrentPwHelp((v) => !v)}
+                        >
+                          {showForgotCurrentPwHelp ? 'Ẩn hướng dẫn reset' : 'Quên mật khẩu hiện tại?'}
+                        </button>
+                      </div>
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
@@ -2980,6 +3023,67 @@ export function SettingsView({
                         <span>{changingPassword ? 'Đang cập nhật...' : 'Đổi mật khẩu quản trị'}</span>
                       </button>
                     </div>
+
+                    {showForgotCurrentPwHelp && (
+                      <div
+                        id="settings-forgot-password-guide"
+                        className="flat-well"
+                        style={{
+                          padding: '12px 14px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 10,
+                          fontSize: '12.5px',
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        <strong style={{ fontSize: '13px' }}>
+                          Hướng dẫn đổi / đặt lại mật khẩu khi quên mật khẩu hiện tại
+                        </strong>
+                        <div>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                            Cách 1 — Ghi đè nhanh bằng Cloudflare Secret (Terminal hoặc Dashboard → Variables and Secrets):
+                          </div>
+                          <div className="copy-row" style={{ width: '100%' }}>
+                            <input
+                              readOnly
+                              className="input mono"
+                              value="pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal"
+                              aria-label="Lệnh đặt lại ADMIN_PASSWORD"
+                            />
+                            <CopyButton
+                              value="pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal"
+                              label="lệnh đặt lại ADMIN_PASSWORD"
+                              text="Chép"
+                              size="sm"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                            Cách 2 — Đặt mật khẩu tạm trong D1 Console (giữ chế độ đổi mật khẩu trên Web PBKDF2):
+                          </div>
+                          <div style={{ color: 'var(--ink-muted)', marginBottom: 6 }}>
+                            Vào <strong>Cloudflare Dashboard → Storage &amp; Databases → D1 → pay-personal-db → Console</strong>, chạy lệnh SQL bên dưới để đặt mật khẩu tạm{' '}
+                            <code className="mono">MatKhauTam_2026!</code> rồi nhập vào ô <strong>Mật khẩu hiện tại</strong> ở trên:
+                          </div>
+                          <div className="copy-row" style={{ width: '100%' }}>
+                            <input
+                              readOnly
+                              className="input mono"
+                              value="DELETE FROM settings WHERE key = 'admin_password_hash'; INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('generated_admin_password', 'MatKhauTam_2026!', datetime('now')), ('generated_admin_password_claimed', 'true', datetime('now'));"
+                              aria-label="Lệnh SQL đặt lại mật khẩu tạm trong D1"
+                            />
+                            <CopyButton
+                              value="DELETE FROM settings WHERE key = 'admin_password_hash'; INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('generated_admin_password', 'MatKhauTam_2026!', datetime('now')), ('generated_admin_password_claimed', 'true', datetime('now'));"
+                              label="câu lệnh SQL đặt lại mật khẩu"
+                              text="Chép"
+                              size="sm"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

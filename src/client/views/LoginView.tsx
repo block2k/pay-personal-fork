@@ -86,6 +86,7 @@ export function LoginView({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showBootstrapPassword, setShowBootstrapPassword] = useState(false);
+  const [showForgotHelp, setShowForgotHelp] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleReady, setGoogleReady] = useState(false);
@@ -271,6 +272,9 @@ export function LoginView({
   }, [googleAuthEnabled, googleClientId, theme]);
 
   const secretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD';
+  const resetSecretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal';
+  const resetD1Sql =
+    "DELETE FROM settings WHERE key = 'admin_password_hash'; INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('generated_admin_password', 'MatKhauTam_2026!', datetime('now')), ('generated_admin_password_claimed', 'true', datetime('now'));";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -486,9 +490,21 @@ export function LoginView({
             />
 
             <div className="field">
-              <label htmlFor="admin-password-input" className="field-label">
-                Mật khẩu quản trị
-              </label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <label htmlFor="admin-password-input" className="field-label" style={{ marginBottom: 0 }}>
+                  Mật khẩu quản trị
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ height: 24, padding: '0 6px', fontSize: '12px' }}
+                  aria-expanded={showForgotHelp}
+                  aria-controls="forgot-password-guide"
+                  onClick={() => setShowForgotHelp((v) => !v)}
+                >
+                  {showForgotHelp ? 'Ẩn hướng dẫn' : 'Quên mật khẩu?'}
+                </button>
+              </div>
               <div className="input-with-action">
                 <Lock size={15} className="input-leading-icon" aria-hidden="true" />
                 <input
@@ -538,6 +554,73 @@ export function LoginView({
               <ArrowRight size={15} aria-hidden="true" />
             </button>
           </form>
+
+          {showForgotHelp && (
+            <div
+              id="forgot-password-guide"
+              className="flat-well"
+              style={{
+                marginTop: 14,
+                padding: '12px 14px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                fontSize: '12.5px',
+                lineHeight: 1.5,
+              }}
+            >
+              <strong style={{ fontSize: '13px' }}>
+                Cách lấy lại / đổi mật khẩu quản trị khi quên mật khẩu cũ
+              </strong>
+
+              <div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                  1. Qua Terminal (nhanh nhất — ghi đè mật khẩu cũ ngay lập tức):
+                </div>
+                <div className="copy-row" style={{ width: '100%' }}>
+                  <input
+                    readOnly
+                    className="input mono"
+                    value={resetSecretCmd}
+                    aria-label="Lệnh đặt lại ADMIN_PASSWORD"
+                  />
+                  <CopyButton value={resetSecretCmd} label="lệnh đặt lại mật khẩu" text="Chép" size="sm" />
+                </div>
+              </div>
+
+              <div>
+                <strong>2. Trên web Cloudflare Dashboard (không cần máy tính):</strong> Vào{' '}
+                <strong>Workers &amp; Pages → pay-personal → Settings → Variables and Secrets → Add Secret</strong>{' '}
+                tên <code className="mono">ADMIN_PASSWORD</code>, nhập mật khẩu mới rồi bấm <strong>Deploy</strong>.
+              </div>
+
+              <div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                  3. Qua D1 Console (nếu muốn tiếp tục đổi mật khẩu ngay trên giao diện Web):
+                </div>
+                <div style={{ marginBottom: 6, color: 'var(--ink-muted)' }}>
+                  Vào <strong>Storage &amp; Databases → D1 → pay-personal-db → Console</strong>, chạy lệnh SQL dưới đây để đặt mật khẩu tạm{' '}
+                  <code className="mono">MatKhauTam_2026!</code>, sau đó đăng nhập và đổi lại trong Cài đặt:
+                </div>
+                <div className="copy-row" style={{ width: '100%' }}>
+                  <input
+                    readOnly
+                    className="input mono"
+                    value={resetD1Sql}
+                    aria-label="Lệnh SQL đặt lại mật khẩu tạm trong D1"
+                  />
+                  <CopyButton value={resetD1Sql} label="câu lệnh SQL đặt lại mật khẩu" text="Chép" size="sm" />
+                </div>
+              </div>
+
+              <div style={{ color: 'var(--ink-muted)' }}>
+                <strong>4. Đang chạy máy Local (</strong>
+                <code className="mono">pnpm dev</code>
+                <strong>):</strong> Mở file <code className="mono">.dev.vars</code> trong thư mục dự án để xem hoặc sửa dòng{' '}
+                <code className="mono">ADMIN_PASSWORD=...</code>.
+              </div>
+            </div>
+          )}
         </section>
       </div>
     </main>
