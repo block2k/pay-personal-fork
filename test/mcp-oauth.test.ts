@@ -400,21 +400,6 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
     expect(refJson.access_token).not.toBe(tokJson.access_token);
     expect(refJson.refresh_token).not.toBe(tokJson.refresh_token);
 
-    // Old refresh_token replay MUST fail
-    const oldRefReplay = await worker.fetch(
-      new Request('http://localhost/oauth/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          grant_type: 'refresh_token',
-          refresh_token: tokJson.refresh_token,
-          client_id: clientId,
-        }),
-      }),
-      env,
-    );
-    expect(oldRefReplay.status).toBe(400);
-
     // 6. Admin session listing (never exposes hashes)
     const listRes = await worker.fetch(
       new Request('http://localhost/api/mcp/oauth/sessions', {
@@ -431,7 +416,22 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
     expect(listJson.data[0].access_token_hash).toBeUndefined();
     expect(listJson.data[0].refresh_token_hash).toBeUndefined();
 
-    // 7. Revoke via /oauth/revoke, then verify session list is empty & refresh fails
+    // Old refresh_token replay MUST fail and immediately revoke the entire grant (F-004)
+    const oldRefReplay = await worker.fetch(
+      new Request('http://localhost/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: tokJson.refresh_token,
+          client_id: clientId,
+        }),
+      }),
+      env,
+    );
+    expect(oldRefReplay.status).toBe(400);
+
+    // 7. Revoke via /oauth/revoke (idempotent per RFC 7009), then verify session list is empty & rotated refresh fails
     const revokeRes = await worker.fetch(
       new Request('http://localhost/oauth/revoke', {
         method: 'POST',
