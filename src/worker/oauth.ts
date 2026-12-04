@@ -19,11 +19,20 @@ const MAX_OAUTH_BODY_BYTES = 32 * 1024;
 const MAX_CIMD_BYTES = 32 * 1024;
 const SUPPORTED_SCOPES = ['mcp:read', 'mcp:write'] as const;
 
+type TokenEndpointAuthMethod = 'none' | 'client_secret_post' | 'client_secret_basic';
+
+const CHATGPT_GPT_CALLBACK_WILDCARDS = new Set([
+  'https://chatgpt.com/aip/*',
+  'https://chat.openai.com/aip/*',
+]);
+const CHATGPT_GPT_CALLBACK_RE =
+  /^https:\/\/(chatgpt\.com|chat\.openai\.com)\/aip\/[A-Za-z0-9_-]{4,128}\/oauth\/callback$/;
+
 interface ResolvedOauthClient {
   client_id: string;
   client_name: string;
   redirect_uris: string[];
-  token_endpoint_auth_method: 'none' | 'client_secret_post';
+  token_endpoint_auth_method: TokenEndpointAuthMethod;
   client_secret_hash: string | null;
   is_cimd: boolean;
 }
@@ -106,8 +115,8 @@ function validateClientRedirectUri(rawUri: string): string {
     throw new Error('redirect_uri phải là chuỗi');
   }
   const trimmed = rawUri.trim();
-  if (!trimmed || trimmed.length > 512 || trimmed.includes('#')) {
-    throw new Error('redirect_uri không hợp lệ hoặc chứa fragment');
+  if (!trimmed || trimmed.length > 512 || trimmed.includes('#') || trimmed.includes('*')) {
+    throw new Error('redirect_uri không hợp lệ hoặc chứa fragment/wildcard');
   }
   let parsed: URL;
   try {
@@ -128,6 +137,17 @@ function validateClientRedirectUri(rawUri: string): string {
   throw new Error('redirect_uri chỉ hỗ trợ https:// công khai hoặc loopback http://127.0.0.1 / http://localhost');
 }
 
+export function validateOauthClientRedirectUri(rawUri: string): string {
+  if (typeof rawUri !== 'string') {
+    throw new Error('redirect_uri phải là chuỗi');
+  }
+  const trimmed = rawUri.trim();
+  if (CHATGPT_GPT_CALLBACK_WILDCARDS.has(trimmed)) {
+    return trimmed;
+  }
+  return validateClientRedirectUri(trimmed);
+}
+
 function isRedirectUriAllowed(requestedUri: string, registeredUris: string[]): boolean {
   let reqUrl: URL;
   try {
@@ -138,6 +158,19 @@ function isRedirectUriAllowed(requestedUri: string, registeredUris: string[]): b
   }
 
   for (const reg of registeredUris) {
+    if (CHATGPT_GPT_CALLBACK_WILDCARDS.has(reg)) {
+      if (
+        CHATGPT_GPT_CALLBACK_RE.test(requestedUri) &&
+        !reqUrl.username &&
+        !reqUrl.password &&
+        !reqUrl.search &&
+        !reqUrl.hash &&
+        reqUrl.hostname.toLowerCase() === new URL(reg).hostname.toLowerCase()
+      ) {
+        return true;
+      }
+      continue;
+    }
     if (requestedUri === reg) return true;
     let regUrl: URL;
     try {
@@ -234,7 +267,9 @@ async function resolveOauthClient(clientId: string, env: Env): Promise<ResolvedO
   } catch {
     return null;
   }
-  const method = row.token_endpoint_auth_method === 'client_secret_post' ? 'client_secret_post' : 'none';
+  const rawMethod = String(row.token_endpoint_auth_method || 'none');
+  const method: TokenEndpointAuthMethod =
+    rawMethod === 'client_secret_post' || rawMethod === 'client_secret_basic' ? rawMethod : 'none';
   return {
     client_id: String(row.client_id),
     client_name: normalizeClientName(row.client_name),
@@ -549,7 +584,7 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   const validatedUris: string[] = [];
   for (const item of body.redirect_uris) {
     try {
-      validatedUris.push(validateClientRedirectUri(String(item)));
+      validatedUris.push(validateOauthClientRedirectUri(String(item)));
     } catch (err) {
       return oauthError(
         'invalid_redirect_uri',
@@ -560,16 +595,21 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
 
   const authMethodRaw = body.token_endpoint_auth_method;
   const authMethod = authMethodRaw === undefined ? 'none' : String(authMethodRaw).trim();
-  if (authMethod !== 'none' && authMethod !== 'client_secret_post') {
+  if (
+    authMethod !== 'none' &&
+    authMethod !== 'client_secret_post' &&
+    authMethod !== 'client_secret_basic'
+  ) {
     return oauthError(
       'invalid_client_metadata',
-      'token_endpoint_auth_method chỉ hỗ trợ none hoặc client_secret_post',
+      'token_endpoint_auth_method chỉ hỗ trợ none, client_secret_post hoặc client_secret_basic',
     );
   }
 
   const clientName = normalizeClientName(body.client_name);
   const clientId = generateRandomSecret('dcr_', 12);
-  const clientSecret = authMethod === 'client_secret_post' ? generateRandomSecret('dcs_', 24) : null;
+  const isConfidential = authMethod === 'client_secret_post' || authMethod === 'client_secret_basic';
+  const clientSecret = isConfidential ? generateRandomSecret('dcs_', 24) : null;
   const clientSecretHash = clientSecret ? await sha256Hex(clientSecret) : null;
   const nowIso = new Date().toISOString();
 
@@ -829,6 +869,73 @@ async function handleAuthorize(
   });
 }
 
+export function extractBasicClientCredentials(
+  request: Request,
+): { clientId: string; clientSecret: string } | null {
+  const auth = request.headers.get('authorization')?.trim();
+  if (!auth) return null;
+  const match = auth.match(/^Basic\s+(\S+)$/i);
+  if (!match) return null;
+  let decoded: string;
+  try {
+    const bin = atob(match[1]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return null;
+  }
+  const colonIdx = decoded.indexOf(':');
+  if (colonIdx <= 0) return null;
+  try {
+    const clientId = decodeURIComponent(decoded.slice(0, colonIdx)).trim();
+    const clientSecret = decodeURIComponent(decoded.slice(colonIdx + 1));
+    if (!clientId) return null;
+    return { clientId, clientSecret };
+  } catch {
+    return null;
+  }
+}
+
+function extractRequestClientCredentials(
+  request: Request,
+  params: Record<string, string>,
+):
+  | { ok: true; clientId: string; clientSecret: string | undefined }
+  | { ok: false; response: Response } {
+  const authHeader = request.headers.get('authorization')?.trim() || '';
+  const hasBasicScheme = /^Basic\s+/i.test(authHeader);
+  const basic = extractBasicClientCredentials(request);
+  if (hasBasicScheme && !basic) {
+    return {
+      ok: false,
+      response: oauthError('invalid_client', 'Header Authorization Basic không hợp lệ', 401, {
+        'WWW-Authenticate': 'Basic realm="oauth"',
+      }),
+    };
+  }
+  const postClientId = (params.client_id || '').trim();
+  if (basic && postClientId && basic.clientId !== postClientId) {
+    return {
+      ok: false,
+      response: oauthError('invalid_client', 'client_id trong Authorization Basic và body không khớp', 401),
+    };
+  }
+  if (basic && params.client_secret !== undefined && params.client_secret !== basic.clientSecret) {
+    return {
+      ok: false,
+      response: oauthError('invalid_client', 'client_secret trong Authorization Basic và body không khớp', 401),
+    };
+  }
+  return {
+    ok: true,
+    clientId: basic?.clientId || postClientId,
+    clientSecret: basic ? basic.clientSecret : params.client_secret,
+  };
+}
+
 async function verifyDcrClientCredentials(
   clientId: string,
   clientSecret: string | undefined,
@@ -841,7 +948,11 @@ async function verifyDcrClientCredentials(
   if (!client) {
     return { ok: false, response: oauthError('invalid_client', 'client_id không tồn tại', 401) };
   }
-  if (client.token_endpoint_auth_method === 'client_secret_post') {
+  const isConfidential =
+    client.token_endpoint_auth_method === 'client_secret_post' ||
+    client.token_endpoint_auth_method === 'client_secret_basic' ||
+    Boolean(client.client_secret_hash);
+  if (isConfidential) {
     if (!clientSecret || !client.client_secret_hash) {
       return { ok: false, response: oauthError('invalid_client', 'Thiếu client_secret hợp lệ', 401) };
     }
@@ -867,6 +978,17 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
     return oauthError('access_denied', 'Cổng MCP đang tạm tắt trong cài đặt', 403);
   }
 
+  const rateKey = `oauth_tok:${getClientIp(request)}`;
+  const rate = await checkLoginRateLimit(env.DB, rateKey);
+  if (!rate.allowed) {
+    return oauthError(
+      'too_many_requests',
+      `Quá nhiều yêu cầu xác thực token thất bại. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`,
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
   let params: Record<string, string>;
   try {
     params = await parseTokenOrFormParams(request);
@@ -877,14 +999,24 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
     return oauthError('invalid_request', 'Nội dung yêu cầu token không hợp lệ');
   }
 
+  const creds = extractRequestClientCredentials(request, params);
+  if (!creds.ok) {
+    await recordLoginFailure(env.DB, rateKey);
+    return creds.response;
+  }
+
   const grantType = (params.grant_type || '').trim();
-  const clientId = (params.client_id || '').trim();
+  const clientId = creds.clientId;
   if (!clientId) {
+    await recordLoginFailure(env.DB, rateKey);
     return oauthError('invalid_client', 'Thiếu client_id', 401);
   }
 
-  const clientAuth = await verifyDcrClientCredentials(clientId, params.client_secret, env);
-  if (!clientAuth.ok) return clientAuth.response;
+  const clientAuth = await verifyDcrClientCredentials(clientId, creds.clientSecret, env);
+  if (!clientAuth.ok) {
+    await recordLoginFailure(env.DB, rateKey);
+    return clientAuth.response;
+  }
 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -897,6 +1029,7 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       return oauthError('invalid_request', 'Thiếu code, redirect_uri hoặc code_verifier');
     }
     if (!/^[A-Za-z0-9\-._~]{43,128}$/.test(codeVerifier)) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'code_verifier không đúng định dạng RFC 7636');
     }
 
@@ -905,23 +1038,28 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       .bind(codeHash)
       .first<OauthCodeRow>();
     if (!codeRow) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'Mã authorization_code không tồn tại hoặc đã được sử dụng');
     }
 
     const delRes = await env.DB.prepare('DELETE FROM mcp_oauth_codes WHERE code_hash = ?').bind(codeHash).run();
     if (Number(delRes.meta.changes || 0) !== 1) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'Mã authorization_code đã được sử dụng');
     }
 
     if (codeRow.expires_at <= nowIso) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'Mã authorization_code đã hết hạn');
     }
     if (codeRow.client_id !== clientId || codeRow.redirect_uri !== redirectUri) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'client_id hoặc redirect_uri không khớp với mã cấp quyền');
     }
 
     const expectedChallenge = await computePkceS256(codeVerifier);
     if (!(await timingSafeEqualStr(expectedChallenge, codeRow.code_challenge))) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'Xác minh PKCE S256 thất bại');
     }
 
@@ -956,6 +1094,7 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       )
       .run();
 
+    await clearLoginFailures(env.DB, rateKey);
     return oauthJson({
       access_token: accessToken,
       token_type: 'Bearer',
@@ -978,12 +1117,15 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       .first<OauthTokenRow>();
 
     if (!tokenRow) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'refresh_token không hợp lệ hoặc đã bị thu hồi');
     }
     if (tokenRow.client_id !== clientId) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'client_id không khớp với refresh_token');
     }
     if (!tokenRow.refresh_expires_at || tokenRow.refresh_expires_at <= nowIso) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'refresh_token đã hết hạn');
     }
 
@@ -1013,9 +1155,11 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
       .run();
 
     if (Number(upd.meta.changes || 0) !== 1) {
+      await recordLoginFailure(env.DB, rateKey);
       return oauthError('invalid_grant', 'refresh_token đã được sử dụng hoặc thu hồi');
     }
 
+    await clearLoginFailures(env.DB, rateKey);
     return oauthJson({
       access_token: newAccessToken,
       token_type: 'Bearer',
@@ -1037,6 +1181,17 @@ async function handleRevoke(request: Request, env: Env): Promise<Response> {
   }
 
   await ensureSchema(env.DB);
+  const rateKey = `oauth_tok:${getClientIp(request)}`;
+  const rate = await checkLoginRateLimit(env.DB, rateKey);
+  if (!rate.allowed) {
+    return oauthError(
+      'too_many_requests',
+      `Quá nhiều yêu cầu xác thực OAuth thất bại. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`,
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
   let params: Record<string, string>;
   try {
     params = await parseTokenOrFormParams(request);
@@ -1044,17 +1199,42 @@ async function handleRevoke(request: Request, env: Env): Promise<Response> {
     return oauthError('invalid_request', 'Dữ liệu thu hồi token không hợp lệ');
   }
 
+  const creds = extractRequestClientCredentials(request, params);
+  if (!creds.ok) {
+    await recordLoginFailure(env.DB, rateKey);
+    return creds.response;
+  }
+
+  if (creds.clientId) {
+    const clientAuth = await verifyDcrClientCredentials(creds.clientId, creds.clientSecret, env);
+    if (!clientAuth.ok) {
+      await recordLoginFailure(env.DB, rateKey);
+      return clientAuth.response;
+    }
+    await clearLoginFailures(env.DB, rateKey);
+  }
+
   const token = (params.token || '').trim();
   if (token) {
     const tokenHash = await sha256Hex(token);
     const nowIso = new Date().toISOString();
-    await env.DB.prepare(
-      `UPDATE mcp_oauth_tokens
-       SET revoked_at = ?
-       WHERE (access_token_hash = ? OR refresh_token_hash = ?) AND revoked_at IS NULL`,
-    )
-      .bind(nowIso, tokenHash, tokenHash)
-      .run();
+    if (creds.clientId) {
+      await env.DB.prepare(
+        `UPDATE mcp_oauth_tokens
+         SET revoked_at = ?
+         WHERE (access_token_hash = ? OR refresh_token_hash = ?) AND client_id = ? AND revoked_at IS NULL`,
+      )
+        .bind(nowIso, tokenHash, tokenHash, creds.clientId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE mcp_oauth_tokens
+         SET revoked_at = ?
+         WHERE (access_token_hash = ? OR refresh_token_hash = ?) AND revoked_at IS NULL`,
+      )
+        .bind(nowIso, tokenHash, tokenHash)
+        .run();
+    }
   }
   return oauthJson({ ok: true });
 }
@@ -1103,7 +1283,7 @@ export async function handleOauthRequest(
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       client_id_metadata_document_supported: true,
       authorization_response_iss_parameter_supported: true,
       scopes_supported: [...SUPPORTED_SCOPES],

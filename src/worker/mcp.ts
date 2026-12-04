@@ -973,6 +973,99 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ];
 
+export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
+
+export interface McpToolGroupDef {
+  id: McpToolGroupId;
+  label: string;
+  description: string;
+  toolNames: readonly string[];
+  approxTokens: number;
+}
+
+export const MCP_TOOL_GROUPS: readonly McpToolGroupDef[] = [
+  {
+    id: 'ledger',
+    label: 'Sổ giao dịch & Đối soát',
+    description:
+      'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng, thử phân tích thông báo và ghi nhận giao dịch.',
+    toolNames: [
+      'get_dashboard_summary',
+      'list_transactions',
+      'get_transaction_detail',
+      'check_order_payment',
+      'parse_bank_message',
+      'record_manual_transaction',
+    ],
+    approxTokens: 950,
+  },
+  {
+    id: 'pos_qr',
+    label: 'POS, VietQR & Payment Links',
+    description:
+      'Quản lý tài khoản ngân hàng nhận tiền, sinh mã VietQR Studio và tạo/huỷ/xoá Link thanh toán.',
+    toolNames: [
+      'list_bank_accounts',
+      'generate_vietqr',
+      'list_payment_links',
+      'create_payment_link',
+      'cancel_payment_link',
+      'delete_payment_link',
+      'upsert_bank_account',
+      'set_default_bank_account',
+      'delete_bank_account',
+    ],
+    approxTokens: 1650,
+  },
+  {
+    id: 'studio',
+    label: 'Cửa hàng, Hoá đơn & Bảng giá',
+    description:
+      'Cấu hình cửa hàng, mẫu hoá đơn, mẫu Halftone QR và đồng bộ bảng giá sản phẩm.',
+    toolNames: [
+      'get_shop_settings',
+      'update_shop_settings',
+      'configure_receipt_style',
+      'manage_halftone_presets',
+      'get_product_catalog',
+      'configure_catalog_api',
+      'manage_product_catalog',
+    ],
+    approxTokens: 1550,
+  },
+  {
+    id: 'ops',
+    label: 'Vận hành, Webhook & Bảo mật',
+    description:
+      'Hộp thư đầu vào, cấu hình Webhook outbound, cảnh báo Telegram, Workers AI và quyền Thu ngân.',
+    toolNames: [
+      'list_inbound_events',
+      'list_webhooks_and_deliveries',
+      'manage_webhook',
+      'configure_alerts_and_security',
+    ],
+    approxTokens: 850,
+  },
+] as const;
+
+const TOOL_GROUP_BY_NAME = new Map<string, McpToolGroupDef>();
+for (const group of MCP_TOOL_GROUPS) {
+  for (const toolName of group.toolNames) {
+    TOOL_GROUP_BY_NAME.set(toolName, group);
+  }
+}
+
+function getDisabledGroupSet(settings: AppSettings): Set<string> {
+  const raw = (settings as { mcp_disabled_groups?: string[] }).mcp_disabled_groups ?? [];
+  return new Set(Array.isArray(raw) ? raw.map((g) => String(g).trim()).filter(Boolean) : []);
+}
+
+function getToolDisabledGroup(toolName: string, disabledGroups: Set<string>): McpToolGroupDef | null {
+  const group = TOOL_GROUP_BY_NAME.get(toolName);
+  if (group && disabledGroups.has(group.id)) return group;
+  return null;
+}
+
 const MCP_RESOURCES: McpResourceDef[] = [
   {
     uri: 'pay://dashboard/summary',
@@ -1208,6 +1301,15 @@ async function executeMcpTool(
   const def = MCP_TOOLS.find((t) => t.name === name);
   if (!def) {
     return { unknownTool: true as const };
+  }
+
+  const disabledGroup = getToolDisabledGroup(name, getDisabledGroupSet(settings));
+  if (disabledGroup) {
+    return {
+      result: toolErr(
+        `Công cụ "${name}" thuộc nhóm "${disabledGroup.id}" (${disabledGroup.label}) đang bị tắt trong MCP Tool Groups.`,
+      ),
+    };
   }
 
   if (!def.annotations.readOnlyHint && !effectiveAllowWrite) {
@@ -2403,8 +2505,14 @@ async function dispatchSingleRpc(
     case 'ping':
       return { response: rpcOk(id, {}) };
 
-    case 'tools/list':
-      return { response: rpcOk(id, { tools: MCP_TOOLS }) };
+    case 'tools/list': {
+      const disabledGroups = getDisabledGroupSet(settings);
+      const tools =
+        disabledGroups.size === 0
+          ? MCP_TOOLS
+          : MCP_TOOLS.filter((t) => !getToolDisabledGroup(t.name, disabledGroups));
+      return { response: rpcOk(id, { tools }) };
+    }
 
     case 'tools/call': {
       const toolName = typeof params.name === 'string' ? params.name.trim() : '';
@@ -2689,4 +2797,220 @@ export async function handleMcpRequest(
     'Mcp-Session-Id': sessionId,
     'MCP-Protocol-Version': negotiatedVersion,
   });
+}
+
+export function buildOpenApiSpec(
+  origin: string,
+  appTitle: string,
+  settings: AppSettings,
+): Record<string, unknown> {
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const disabledGroups = getDisabledGroupSet(settings);
+  const paths: Record<string, unknown> = {};
+
+  for (const tool of MCP_TOOLS) {
+    if (getToolDisabledGroup(tool.name, disabledGroups)) continue;
+    const isWrite = !tool.annotations.readOnlyHint;
+    if (isWrite && !settings.mcp_allow_write) continue;
+
+    const group = TOOL_GROUP_BY_NAME.get(tool.name);
+    const requiredFields = (tool.inputSchema as { required?: unknown[] }).required;
+    const hasRequired = Array.isArray(requiredFields) && requiredFields.length > 0;
+
+    paths[`/api/gpt/actions/${tool.name}`] = {
+      post: {
+        operationId: tool.name,
+        summary: tool.title,
+        description: tool.description,
+        ...(group ? { tags: [group.id] } : {}),
+        'x-openai-isConsequential': isWrite,
+        security: [
+          { oauth2: isWrite ? ['mcp:read', 'mcp:write'] : ['mcp:read'] },
+          { bearerAuth: [] },
+        ],
+        requestBody: {
+          required: hasRequired,
+          content: {
+            'application/json': {
+              schema: tool.inputSchema,
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'Kết quả thực thi công cụ thành công',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean' },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Lỗi dữ liệu đầu vào hoặc lỗi thực thi công cụ' },
+          '401': { description: 'Thiếu hoặc sai Bearer token / MCP API Key' },
+          '403': { description: 'Cổng MCP đang tắt hoặc không đủ quyền' },
+          '429': { description: 'Vượt quá giới hạn tần suất xác thực' },
+        },
+      },
+    };
+  }
+
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: `${appTitle} — ChatGPT Actions & MCP API`,
+      version: '1.0.0',
+      description:
+        'REST bridge over Pay Personal MCP tools for ChatGPT Custom GPT Actions and OAuth 2.1 clients.',
+    },
+    servers: [{ url: cleanOrigin }],
+    components: {
+      securitySchemes: {
+        oauth2: {
+          type: 'oauth2',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: `${cleanOrigin}/oauth/authorize`,
+              tokenUrl: `${cleanOrigin}/oauth/token`,
+              scopes: {
+                'mcp:read': 'Xem tổng quan doanh thu, giao dịch, đối soát đơn và sinh VietQR',
+                'mcp:write': 'Tạo/huỷ Payment Link, cấu hình cửa hàng, mẫu hoá đơn và Webhook',
+              },
+            },
+          },
+        },
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'OAuth 2.1 Token or MCP API Key',
+        },
+      },
+    },
+    security: [{ oauth2: ['mcp:read'] }, { bearerAuth: [] }],
+    paths,
+  };
+}
+
+export async function handleGptActionRequest(
+  request: Request,
+  env: Env,
+  toolName: string,
+  ctx: ExecutionContext | undefined,
+  isSameOriginAdmin: boolean,
+): Promise<Response> {
+  const method = request.method.toUpperCase();
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: mcpCorsHeaders() });
+  }
+  if (method !== 'POST') {
+    return mcpJson({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST, OPTIONS' });
+  }
+
+  const cleanToolName = toolName.trim();
+  const toolDef = MCP_TOOLS.find((t) => t.name === cleanToolName);
+  if (!toolDef) {
+    return mcpJson({ ok: false, error: `Unknown GPT action tool: ${cleanToolName}` }, 404);
+  }
+
+  const declaredLen = Number(request.headers.get('content-length') || 0);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_BYTES) {
+    return mcpJson({ ok: false, error: 'Payload vượt quá giới hạn 256KB' }, 413);
+  }
+
+  let args: Record<string, unknown> = {};
+  try {
+    const rawBuf = await request.arrayBuffer();
+    if (rawBuf.byteLength > MAX_MCP_BYTES) {
+      return mcpJson({ ok: false, error: 'Payload vượt quá giới hạn 256KB' }, 413);
+    }
+    const raw = new TextDecoder().decode(rawBuf);
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return mcpJson({ ok: false, error: 'Request body phải là JSON object' }, 400);
+      }
+      args = parsed as Record<string, unknown>;
+    }
+  } catch {
+    return mcpJson({ ok: false, error: 'Dữ liệu JSON không hợp lệ' }, 400);
+  }
+
+  const reqUrl = new URL(request.url);
+  const fwdHeaders = new Headers({
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  });
+  for (const h of ['authorization', 'x-mcp-key', 'x-api-key', 'cf-connecting-ip']) {
+    const val = request.headers.get(h);
+    if (val) fwdHeaders.set(h, val);
+  }
+
+  const rpcReq = new Request(`${reqUrl.origin}/mcp`, {
+    method: 'POST',
+    headers: fwdHeaders,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: cleanToolName, arguments: args },
+    }),
+  });
+
+  const rpcRes = await handleMcpRequest(rpcReq, env, ctx, isSameOriginAdmin);
+  const extraHeaders: Record<string, string> = {};
+  const wwwAuth = rpcRes.headers.get('www-authenticate');
+  if (wwwAuth) extraHeaders['WWW-Authenticate'] = wwwAuth;
+  const retryAfter = rpcRes.headers.get('retry-after');
+  if (retryAfter) extraHeaders['Retry-After'] = retryAfter;
+
+  type UnwrappedRpcBody = {
+    result?: {
+      isError?: boolean;
+      structuredContent?: unknown;
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    error?: { code?: number; message?: string } | string;
+  };
+  let rpcJson: UnwrappedRpcBody | null = null;
+  try {
+    rpcJson = (await rpcRes.json()) as UnwrappedRpcBody;
+  } catch {
+    rpcJson = null;
+  }
+
+  if (!rpcRes.ok) {
+    const errMsg =
+      typeof rpcJson?.error === 'string'
+        ? rpcJson.error
+        : rpcJson?.error?.message || `HTTP ${rpcRes.status}`;
+    return mcpJson({ ok: false, error: errMsg }, rpcRes.status, extraHeaders);
+  }
+
+  if (rpcJson?.error) {
+    const errMsg = typeof rpcJson.error === 'string' ? rpcJson.error : rpcJson.error.message || 'MCP error';
+    return mcpJson({ ok: false, error: errMsg }, 400, extraHeaders);
+  }
+
+  const result = rpcJson?.result;
+  if (result?.isError) {
+    const sc = result.structuredContent;
+    if (sc && typeof sc === 'object' && !Array.isArray(sc)) {
+      return mcpJson({ ok: false, ...(sc as Record<string, unknown>) }, 400, extraHeaders);
+    }
+    return mcpJson(
+      { ok: false, error: result.content?.[0]?.text || 'Tool execution failed' },
+      400,
+      extraHeaders,
+    );
+  }
+
+  const sc = result?.structuredContent;
+  if (sc && typeof sc === 'object' && !Array.isArray(sc)) {
+    return mcpJson({ ok: true, ...(sc as Record<string, unknown>) }, 200, extraHeaders);
+  }
+  return mcpJson({ ok: true, data: sc ?? null }, 200, extraHeaders);
 }
