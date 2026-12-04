@@ -421,19 +421,37 @@ function WorkspaceShell() {
     );
   }
 
-  const navItems: Array<{ key: ActiveTab; label: string; icon: React.ReactNode }> = [
-    { key: 'dashboard', label: 'Tổng quan', icon: <LayoutDashboard size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'orders', label: 'Link thu tiền', icon: <Link2 size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'vietqr', label: 'Tạo mã QR nhận tiền', icon: <QrCode size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'qrdisplay', label: 'Màn hình QR tại quầy', icon: <Monitor size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'voice', label: 'Loa đọc tiền về', icon: <Volume2 size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'billing', label: 'In hoá đơn', icon: <Printer size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'mcp', label: 'Trợ lý AI quản lý', icon: <Bot size={17} strokeWidth={1.85} aria-hidden="true" /> },
-    { key: 'settings', label: 'Cài đặt cửa hàng', icon: <Settings size={17} strokeWidth={1.85} aria-hidden="true" /> },
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ key: ActiveTab; label: string; icon: React.ReactNode }>;
+  }> = [
+    {
+      label: 'Bán hàng & Thu tiền',
+      items: [
+        { key: 'dashboard', label: 'Tổng quan', icon: <LayoutDashboard size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'orders', label: 'Link thu tiền', icon: <Link2 size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'vietqr', label: 'Tạo mã QR', icon: <QrCode size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'qrdisplay', label: 'QR tại quầy', icon: <Monitor size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'billing', label: 'In hoá đơn', icon: <Printer size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'voice', label: 'Loa đọc tiền về', icon: <Volume2 size={16} strokeWidth={1.85} aria-hidden="true" /> },
+      ],
+    },
+    {
+      label: 'Sổ giao dịch & Tự động',
+      items: [
+        { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={16} strokeWidth={1.85} aria-hidden="true" /> },
+      ],
+    },
+    {
+      label: 'Hệ thống',
+      items: [
+        { key: 'mcp', label: 'Trợ lý AI (MCP)', icon: <Bot size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'settings', label: 'Cài đặt cửa hàng', icon: <Settings size={16} strokeWidth={1.85} aria-hidden="true" /> },
+      ],
+    },
   ];
 
   const activeMeta = TAB_META[tab];
@@ -475,21 +493,26 @@ function WorkspaceShell() {
         </div>
 
         <nav className="sidebar-nav" aria-label="Danh mục chức năng">
-          {navItems.map((item) => {
-            const active = tab === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                className={`nav-btn${active ? ' is-active' : ''}`}
-                aria-current={active ? 'page' : undefined}
-                onClick={() => navigate(item.key)}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+          {navGroups.map((group) => (
+            <div key={group.label} className="nav-group" role="group" aria-label={group.label}>
+              <div className="nav-group-label">{group.label}</div>
+              {group.items.map((item) => {
+                const active = tab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`nav-btn${active ? ' is-active' : ''}`}
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => navigate(item.key)}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         <div className="sidebar-footer">
@@ -511,15 +534,12 @@ function WorkspaceShell() {
               )}
             </>
           )}
-          <div className="rail-runtime-box">
-            <div className="rail-runtime-row">
-              <Database size={14} aria-hidden="true" />
-              <span>Sổ thu chi riêng tư</span>
+          {accessEmail && (
+            <div className="rail-email-pill" title={accessEmail}>
+              <Database size={13} aria-hidden="true" />
+              <span>{accessEmail}</span>
             </div>
-            <div className="rail-runtime-meta">
-              {accessEmail ? `Tài khoản: ${accessEmail}` : 'Dữ liệu lưu riêng trên tài khoản của bạn'}
-            </div>
-          </div>
+          )}
           <button type="button" className="nav-btn nav-btn-logout" onClick={() => void handleLogout()}>
             <LogOut size={16} strokeWidth={1.85} aria-hidden="true" />
             <span>Đăng xuất</span>
@@ -734,7 +754,7 @@ function WorkspaceShell() {
           onClick={() => navigate('transactions')}
         >
           <ListOrdered size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Giao dịch</span>
+          <span>Sổ GD</span>
         </button>
         <button
           type="button"
@@ -747,32 +767,27 @@ function WorkspaceShell() {
         </button>
         <button
           type="button"
-          className={`mobile-tab-btn${tab === 'voice' ? ' is-active' : ''}`}
-          aria-current={tab === 'voice' ? 'page' : undefined}
-          onClick={() => navigate('voice')}
+          className={`mobile-tab-btn${tab === 'billing' ? ' is-active' : ''}`}
+          aria-current={tab === 'billing' ? 'page' : undefined}
+          onClick={() => navigate('billing')}
         >
-          <Volume2 size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Đọc tiền</span>
+          <Printer size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>Hoá đơn</span>
         </button>
         <button
           type="button"
           className={`mobile-tab-btn${
-            tab === 'vietqr' ||
-            tab === 'billing' ||
-            tab === 'inbound' ||
-            tab === 'mailbox' ||
-            tab === 'webhooks' ||
-            tab === 'orders' ||
-            tab === 'mcp' ||
-            tab === 'settings'
+            sidebarOpen ||
+            !['dashboard', 'transactions', 'qrdisplay', 'billing'].includes(tab)
               ? ' is-active'
               : ''
           }`}
           aria-expanded={sidebarOpen}
+          aria-controls="primary-sidebar"
           onClick={() => setSidebarOpen(true)}
         >
           <Menu size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Thêm</span>
+          <span>Menu</span>
         </button>
       </nav>
 

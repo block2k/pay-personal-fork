@@ -854,7 +854,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                   </button>
                 </div>
                 {quickPreset === 'sheets' && (
-                  <details className="raw-details" style={{ marginTop: 10 }} open>
+                  <details className="raw-details" style={{ marginTop: 10 }}>
                     <summary>
                       <span>Mã Google Apps Script dán vào Google Sheets (Extensions → Apps Script)</span>
                     </summary>
@@ -940,7 +940,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
             </div>
 
             {authType === 'hmac' && (
-              <div className="field">
+              <div className="field" style={{ gap: 8 }}>
                 <span className="field-label">Mã chữ ký bảo mật (dán cùng mã này vào website nhận của bạn)</span>
                 <div className="copy-row">
                   <input
@@ -953,6 +953,14 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                   </button>
                   <CopyButton value={secretKey} label="mã bảo mật" text="Chép" />
                 </div>
+                <details className="raw-details">
+                  <summary>
+                    <span>Cách kiểm tra chữ ký HMAC-SHA256 (dành cho lập trình viên)</span>
+                  </summary>
+                  <div className="raw-details-body">
+                    <pre className="code-block">{`// Header: X-Webhook-Signature: sha256=<hex>\nconst sig = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');\nif (req.headers['x-webhook-signature'] !== 'sha256=' + sig) return 401;`}</pre>
+                  </div>
+                </details>
               </div>
             )}
 
@@ -971,7 +979,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
             )}
 
             {payloadFormat === 'custom' && (
-              <label className="field">
+              <div className="field" style={{ gap: 8 }}>
                 <span className="field-label">Mẫu tin nhắn gửi đi</span>
                 <textarea
                   className="textarea mono"
@@ -979,13 +987,21 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                   value={customTemplate}
                   onChange={(e) => setCustomTemplate(e.target.value)}
                 />
-                <span className="field-hint">
-                  Các biến tự thay thế:{' '}
-                  <code className="mono">
-                    {'{{order_id}} {{amount}} {{transfer_type}} {{bank_name}} {{account_number}} {{description}}'}
-                  </code>
-                </span>
-              </label>
+                <details className="raw-details">
+                  <summary>
+                    <span>Biến tự thay thế &amp; mẫu JSON Discord / Larksuite</span>
+                  </summary>
+                  <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <span className="field-hint">
+                      Các biến tự thay thế:{' '}
+                      <code className="mono">
+                        {'{{order_id}} {{amount}} {{transfer_type}} {{bank_name}} {{account_number}} {{description}}'}
+                      </code>
+                    </span>
+                    <pre className="code-block">{DISCORD_TEMPLATE}</pre>
+                  </div>
+                </details>
+              </div>
             )}
 
             {/* Progressive Disclosure: Optional Filters */}

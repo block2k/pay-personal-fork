@@ -4,8 +4,10 @@ import {
   Check,
   ArrowRight,
   MailCheck,
-  Inbox,
-  QrCode,
+  Monitor,
+  Printer,
+  Link2,
+  Landmark,
   FileSpreadsheet,
   Bell,
   HelpCircle,
@@ -154,6 +156,7 @@ export function DashboardView({
       return false;
     }
   });
+  const [showGuideWhenConfigured, setShowGuideWhenConfigured] = useState(false);
   const { notify } = useToast();
 
   const load = useCallback(async () => {
@@ -240,6 +243,7 @@ export function DashboardView({
   const step2Done = accounts.length > 0;
   const step3Done = activeHooks > 0 || Boolean(settings?.telegram_enabled && settings?.telegram_bot_token);
   const completedSteps = [step1Done, step2Done, step3Done].filter(Boolean).length;
+  const isGuideVisible = !loading && (accounts.length === 0 ? !hideGuide : showGuideWhenConfigured);
 
   return (
     <div>
@@ -251,19 +255,40 @@ export function DashboardView({
           </p>
         </div>
         <div className="header-actions">
-          {hideGuide && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => toggleGuideVisibility(false)}>
+          {!loading && !isGuideVisible && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                if (accounts.length > 0) setShowGuideWhenConfigured(true);
+                else toggleGuideVisibility(false);
+              }}
+            >
               <HelpCircle size={14} aria-hidden="true" />
               <span>Hướng dẫn 3 bước</span>
             </button>
           )}
-          <button type="button" className="btn" onClick={() => onNavigate('inbound')}>
-            <Inbox size={15} aria-hidden="true" />
-            <span>Nguồn nhận</span>
+          {!loading && accounts.length === 0 && (
+            <button type="button" className="btn btn-primary" onClick={() => onNavigate('settings')}>
+              <Landmark size={15} aria-hidden="true" />
+              <span>Cài đặt tài khoản</span>
+            </button>
+          )}
+          <button type="button" className="btn" onClick={() => onNavigate('orders')}>
+            <Link2 size={15} aria-hidden="true" />
+            <span>Tạo Link thu tiền</span>
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => onNavigate('vietqr')}>
-            <QrCode size={15} aria-hidden="true" />
-            <span>Tạo mã QR nhận tiền</span>
+          <button type="button" className="btn" onClick={() => onNavigate('billing')}>
+            <Printer size={15} aria-hidden="true" />
+            <span>In hoá đơn</span>
+          </button>
+          <button
+            type="button"
+            className={`btn${accounts.length > 0 ? ' btn-primary' : ''}`}
+            onClick={() => onNavigate('qrdisplay')}
+          >
+            <Monitor size={15} aria-hidden="true" />
+            <span>QR tại quầy</span>
           </button>
         </div>
       </header>
@@ -314,8 +339,8 @@ export function DashboardView({
         );
       })}
 
-      {/* Guided 3-Step Getting Started Checklist */}
-      {!hideGuide && !loading && (
+      {/* Guided 3-Step Getting Started Checklist (auto-collapsed once a bank account is configured) */}
+      {isGuideVisible && (
         <section className="panel" style={{ marginBottom: 18 }} aria-label="Các bước thiết lập nhanh">
           <div className="panel-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -327,7 +352,10 @@ export function DashboardView({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => toggleGuideVisibility(true)}
+              onClick={() => {
+                if (accounts.length > 0) setShowGuideWhenConfigured(false);
+                else toggleGuideVisibility(true);
+              }}
               aria-label="Ẩn bảng hướng dẫn bắt đầu"
             >
               <X size={14} aria-hidden="true" />

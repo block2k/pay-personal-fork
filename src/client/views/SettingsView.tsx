@@ -223,9 +223,6 @@ export function SettingsView({
     setCatalogApiKey(s.catalog_api_key || '');
     const loadedMap = s.catalog_mapping ? sanitizeCatalogMapping(s.catalog_mapping) : DEFAULT_CATALOG_MAPPING;
     setCatalogMapping(loadedMap);
-    if (loadedMap.preset !== 'auto' || loadedMap.name_path || loadedMap.price_path || loadedMap.items_path) {
-      setShowMapperFields(true);
-    }
     setCatalogPresetItems(Array.isArray(s.catalog_preset_items) ? s.catalog_preset_items : []);
     setPrefixes(s.order_prefixes);
     setStrictWhitelist(s.strict_email_whitelist);
@@ -779,7 +776,26 @@ export function SettingsView({
         </div>
       </header>
 
-      {/* 4 Sub-tabs navigation */}
+      <div className="notice notice-info settings-ai-tip">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+          <Bot size={17} style={{ flexShrink: 0, color: 'var(--brand-ink)' }} aria-hidden="true" />
+          <span style={{ fontSize: '13px', lineHeight: 1.45 }}>
+            <strong>Mẹo nhanh:</strong> Bạn có thể nhờ Trợ lý AI (MCP) tự động cấu hình cửa hàng, mẫu hoá đơn &amp; danh mục món
+          </span>
+        </div>
+        {onNavigate && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => onNavigate('mcp')}
+          >
+            <Bot size={13} aria-hidden="true" />
+            <span>Mở Trợ lý AI (MCP)</span>
+          </button>
+        )}
+      </div>
+
+      {/* Sub-tabs navigation */}
       <div style={{ marginBottom: 18 }}>
         <div className="segmented" role="tablist" aria-label="Nhóm cấu hình">
           <button
@@ -1375,13 +1391,6 @@ export function SettingsView({
                           : 'Đọc thử dữ liệu JSON'}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setShowMapperFields((v) => !v)}
-                  >
-                    <span>{showMapperFields ? 'Thu gọn ghép cột' : 'Ghép cột dữ liệu (JSON Map)'}</span>
-                  </button>
                   {catalogSourceMode === 'paste_json' && catalogTestResult && catalogTestResult.allItems.length > 0 && (
                     <button
                       type="button"
@@ -1399,14 +1408,20 @@ export function SettingsView({
                   )}
                 </div>
 
-                {showMapperFields && (
+                <details
+                  className="raw-details"
+                  open={showMapperFields}
+                  onToggle={(e) => setShowMapperFields(e.currentTarget.open)}
+                >
+                  <summary>
+                    <span>Ghép cột dữ liệu nâng cao (JSON Map)</span>
+                  </summary>
                   <div
+                    className="raw-details-body"
                     style={{
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 10,
-                      paddingTop: 10,
-                      borderTop: '1px solid var(--border-subtle)',
                     }}
                   >
                     <datalist id="catalog-array-paths">
@@ -1519,7 +1534,7 @@ export function SettingsView({
                       </div>
                     )}
                   </div>
-                )}
+                </details>
 
                 {catalogTestResult && catalogTestResult.sample.length > 0 && (
                   <div className="chip-group">
@@ -2511,27 +2526,32 @@ export function SettingsView({
                 </label>
 
                 {strictWhitelist && (
-                  <div className="field">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <label htmlFor="allowed-senders-textarea" className="field-label">
-                        Danh sách Email ngân hàng cho phép ({parsedSenders.length} địa chỉ)
-                      </label>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => setAllowedSendersText(DEFAULT_AUTHORIZED_EMAIL_SENDERS.join('\n'))}
-                      >
-                        Khôi phục danh sách chuẩn
-                      </button>
+                  <details className="raw-details">
+                    <summary>
+                      <span>Xem / sửa danh sách Email ngân hàng cho phép ({parsedSenders.length} địa chỉ)</span>
+                    </summary>
+                    <div className="raw-details-body field">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <label htmlFor="allowed-senders-textarea" className="field-label">
+                          Mỗi địa chỉ Email 1 dòng
+                        </label>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => setAllowedSendersText(DEFAULT_AUTHORIZED_EMAIL_SENDERS.join('\n'))}
+                        >
+                          Khôi phục danh sách chuẩn
+                        </button>
+                      </div>
+                      <textarea
+                        id="allowed-senders-textarea"
+                        className="textarea mono"
+                        rows={5}
+                        value={allowedSendersText}
+                        onChange={(e) => setAllowedSendersText(e.target.value)}
+                      />
                     </div>
-                    <textarea
-                      id="allowed-senders-textarea"
-                      className="textarea mono"
-                      rows={5}
-                      value={allowedSendersText}
-                      onChange={(e) => setAllowedSendersText(e.target.value)}
-                    />
-                  </div>
+                  </details>
                 )}
               </div>
             </section>

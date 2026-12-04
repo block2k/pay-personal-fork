@@ -206,10 +206,10 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
       </header>
 
       <section className="panel">
-        {/* Primary Search & Quick Chips */}
-        <div className="panel-header" style={{ gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', flex: '1 1 320px' }}>
-            <div className="input-with-action" style={{ flex: '1 1 240px', maxWidth: 380 }}>
+        {/* Primary Search & Quick Chips — 1 compact line on desktop, wraps cleanly on mobile */}
+        <div className="panel-header">
+          <div className="tx-filter-toolbar">
+            <div className="input-with-action tx-filter-search">
               <Search size={14} className="input-leading-icon" aria-hidden="true" />
               <input
                 type="search"
@@ -260,9 +260,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
                 Tiền ra (-)
               </button>
             </div>
-          </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <div className="chip-group" role="group" aria-label="Chọn nhanh thời gian">
               {periodChips.map((chip) => (
                 <button
@@ -292,7 +290,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
             {hasFilters && (
               <button type="button" className="btn btn-sm btn-ghost" onClick={resetFilters}>
                 <X size={13} aria-hidden="true" />
-                <span>Xoá lọc</span>
+                <span>Xoá bộ lọc</span>
               </button>
             )}
           </div>

@@ -1089,50 +1089,49 @@ export function InboundView({
                   </div>
                 </div>
 
-                <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <strong style={{ fontSize: '13.5px', color: 'var(--ink-primary)' }}>
-                        Danh sách Email ngân hàng đang cho phép xử lý ({activeAllowedSenders.length})
-                      </strong>
+                <details className="raw-details">
+                  <summary>
+                    <span>
+                      Danh sách Email ngân hàng đang cho phép ({activeAllowedSenders.length}) &amp; Cổng Google Apps Script
+                    </span>
+                  </summary>
+                  <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                       <span className={settings?.strict_email_whitelist === false ? 'badge badge-warning' : 'badge badge-success'}>
                         {settings?.strict_email_whitelist === false ? 'Đang tắt lọc chặt' : 'Đang bật lọc chặt'}
                       </span>
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onNavigate('settings')}
+                        >
+                          <span>Thêm / sửa danh sách Email</span>
+                          <ArrowRight size={13} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
-                    {onNavigate && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => onNavigate('settings')}
-                      >
-                        <span>Thêm / sửa danh sách Email</span>
-                        <ArrowRight size={13} aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {activeAllowedSenders.map((addr) => (
-                      <span key={addr} className="badge badge-neutral mono">
-                        {addr}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {activeAllowedSenders.map((addr) => (
+                        <span key={addr} className="badge badge-neutral mono">
+                          {addr}
+                        </span>
+                      ))}
+                    </div>
+                    <span style={{ fontSize: '12.5px', color: 'var(--ink-muted)', lineHeight: 1.5 }}>
+                      Thư gửi từ địa chỉ ngoài danh sách trên hoặc thư có dấu hiệu giả mạo sẽ tự động bị chặn.
+                    </span>
+                    <div className="field">
+                      <span className="field-label">
+                        Đường dẫn gửi Email qua Google Apps Script (dùng cùng mã kết nối điện thoại)
                       </span>
-                    ))}
+                      <div className="copy-row">
+                        <input readOnly className="input mono" value={emailHttpEndpoint} aria-label="Email HTTP Endpoint" />
+                        <CopyButton value={emailHttpEndpoint} label="URL nhận Email HTTP" text="Chép URL" />
+                      </div>
+                    </div>
                   </div>
-                  <span style={{ fontSize: '12.5px', color: 'var(--ink-muted)', lineHeight: 1.5 }}>
-                    Thư gửi từ địa chỉ ngoài danh sách trên hoặc thư có dấu hiệu giả mạo sẽ tự động bị chặn. Nếu ngân hàng của bạn dùng địa chỉ khác, hãy bấm nút trên để thêm vào mục <strong>Cài đặt</strong> — bộ lọc Gmail mẫu sẽ tự cập nhật theo.
-                  </span>
-                </div>
-
-                <hr className="section-divider" />
-
-                <div className="field">
-                  <span className="field-label">
-                    Tuỳ chọn nâng cao: Đường dẫn gửi Email qua Google Apps Script (dùng cùng mã kết nối điện thoại)
-                  </span>
-                  <div className="copy-row">
-                    <input readOnly className="input mono" value={emailHttpEndpoint} aria-label="Email HTTP Endpoint" />
-                    <CopyButton value={emailHttpEndpoint} label="URL nhận Email HTTP" text="Chép URL" />
-                  </div>
-                </div>
+                </details>
               </div>
             )}
 
@@ -1206,55 +1205,67 @@ export function InboundView({
                   </div>
                 </div>
 
-                <div className="table-wrap" style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}>
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Tên trường</th>
-                        <th>Tên thay thế được hỗ trợ</th>
-                        <th>Bắt buộc</th>
-                        <th>Ý nghĩa</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td><CopyChip value="message" label="trường message" /></td>
-                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>body, text, content, description</td>
-                        <td><span className="badge badge-success">Bắt buộc</span></td>
-                        <td>Nội dung thông báo ngân hàng / SMS (1 tin lẻ hoặc nhiều tin gộp chung).</td>
-                      </tr>
-                      <tr>
-                        <td><CopyChip value="sender" label="trường sender" /></td>
-                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>title, appName, bank, from</td>
-                        <td><span className="badge badge-neutral">Tuỳ chọn</span></td>
-                        <td>Tên ngân hàng hoặc thiết bị gửi.</td>
-                      </tr>
-                      <tr>
-                        <td><CopyChip value="event_id" label="trường event_id" /></td>
-                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>reference_code, transaction_id</td>
-                        <td><span className="badge badge-neutral">Tuỳ chọn</span></td>
-                        <td>Mã định danh chống trùng riêng (nếu bỏ trống hệ thống tự sinh).</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
+                <details className="raw-details">
+                  <summary>
+                    <span>Bảng trường dữ liệu hỗ trợ (message, sender, event_id)</span>
+                  </summary>
+                  <div className="raw-details-body">
+                    <div className="table-wrap" style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Tên trường</th>
+                            <th>Tên thay thế được hỗ trợ</th>
+                            <th>Bắt buộc</th>
+                            <th>Ý nghĩa</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td><CopyChip value="message" label="trường message" /></td>
+                            <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>body, text, content, description</td>
+                            <td><span className="badge badge-success">Bắt buộc</span></td>
+                            <td>Nội dung thông báo ngân hàng / SMS (1 tin lẻ hoặc nhiều tin gộp chung).</td>
+                          </tr>
+                          <tr>
+                            <td><CopyChip value="sender" label="trường sender" /></td>
+                            <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>title, appName, bank, from</td>
+                            <td><span className="badge badge-neutral">Tuỳ chọn</span></td>
+                            <td>Tên ngân hàng hoặc thiết bị gửi.</td>
+                          </tr>
+                          <tr>
+                            <td><CopyChip value="event_id" label="trường event_id" /></td>
+                            <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>reference_code, transaction_id</td>
+                            <td><span className="badge badge-neutral">Tuỳ chọn</span></td>
+                            <td>Mã định danh chống trùng riêng (nếu bỏ trống hệ thống tự sinh).</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </details>
 
-                <div className="form-grid">
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <span className="field-label">Mẫu dữ liệu gửi lên</span>
-                      <CopyButton value={jsonBodyExample} label="mẫu dữ liệu gửi lên" text="Chép mẫu" size="sm" variant="ghost" />
+                <details className="raw-details">
+                  <summary>
+                    <span>Mẫu JSON gửi lên, phản hồi trả về &amp; lệnh cURL mẫu (cho lập trình viên)</span>
+                  </summary>
+                  <div className="raw-details-body form-grid">
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                        <span className="field-label">Mẫu dữ liệu gửi lên</span>
+                        <CopyButton value={jsonBodyExample} label="mẫu dữ liệu gửi lên" text="Chép mẫu" size="sm" variant="ghost" />
+                      </div>
+                      <pre className="code-block">{jsonBodyExample}</pre>
                     </div>
-                    <pre className="code-block">{jsonBodyExample}</pre>
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <span className="field-label">Kết quả trả về khi nhận thành công</span>
-                      <CopyButton value={curlSmsExample} label="lệnh gửi thử nhanh" text="Chép lệnh thử" size="sm" variant="ghost" />
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                        <span className="field-label">Kết quả trả về khi nhận thành công</span>
+                        <CopyButton value={curlSmsExample} label="lệnh gửi thử nhanh" text="Chép lệnh thử" size="sm" variant="ghost" />
+                      </div>
+                      <pre className="code-block">{jsonResponseExample}</pre>
                     </div>
-                    <pre className="code-block">{jsonResponseExample}</pre>
                   </div>
-                </div>
+                </details>
 
                 <details className="raw-details">
                   <summary>
