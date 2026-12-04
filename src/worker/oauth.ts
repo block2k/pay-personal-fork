@@ -5,6 +5,7 @@ import {
   clearLoginFailures,
   ensureSchema,
   getSettings,
+  markGeneratedAdminPasswordClaimed,
   recordLoginFailure,
   resolveRuntimeSecrets,
   verifyAdminPasswordInput,
@@ -849,6 +850,9 @@ async function handleAuthorize(
       });
     }
     await clearLoginFailures(env.DB, clientIp);
+    if (secrets.adminPasswordGenerated && !secrets.adminPasswordClaimed) {
+      await markGeneratedAdminPasswordClaimed(env.DB);
+    }
     authorized = true;
   }
 

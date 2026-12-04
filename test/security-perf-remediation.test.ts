@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/worker/index';
 import type { Env } from '../src/worker/env';
 import { verifyAdminSessionDecoded } from '../src/worker/crypto';
-import { resolveRuntimeSecrets, updateSettings } from '../src/worker/db';
+import { ensureSchema, invalidateSettingsCache, resolveRuntimeSecrets, updateSettings } from '../src/worker/db';
 import { RealtimeHub } from '../src/worker/realtime';
 import { clearGoogleJwksCache, type AccessJwk } from '../src/worker/security';
 import { createMemoryD1 } from './helpers/d1-sqlite';
@@ -650,5 +650,185 @@ describe('Security Audit Remediations & Performance Optimizations (F-001 .. F-00
     expect(expiredCodeCnt?.cnt).toBe(0);
     expect(staleRateCnt?.cnt).toBe(0);
     expect(staleSessionCnt?.cnt).toBe(0);
+  });
+
+  it('Bootstrap Password Lifecycle: claim-bootstrap endpoint, existing-store auto-heal, Google Sign-In & OAuth authorize all prevent re-exposure on reload', async () => {
+    // 1. POST /api/auth/claim-bootstrap enforces same-origin & permanently hides generated_admin_password on reloads
+    const freshEnv: Env = { DB: createMemoryD1(), APP_TITLE: 'Bootstrap Claim Test' };
+    const firstMe = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), freshEnv)
+    ).json()) as { generated_admin_password: string | null };
+    const initialPass = firstMe.generated_admin_password!;
+    expect(initialPass).toMatch(/^pp_[0-9a-f]{24}$/);
+
+    const evilClaim = await worker.fetch(
+      new Request('http://localhost/api/auth/claim-bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: '{}',
+      }),
+      freshEnv,
+    );
+    expect(evilClaim.status).toBe(403);
+
+    const claimRes = await worker.fetch(
+      new Request('http://localhost/api/auth/claim-bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+        body: '{}',
+      }),
+      freshEnv,
+    );
+    expect(claimRes.status).toBe(200);
+    expect((await claimRes.json()) as { ok: boolean; claimed: boolean }).toEqual({ ok: true, claimed: true });
+
+    const reloadMe = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), freshEnv)
+    ).json()) as { generated_admin_password: string | null };
+    expect(reloadMe.generated_admin_password).toBeNull();
+
+    // Claimed bootstrap password remains usable for login
+    const loginRes = await worker.fetch(
+      new Request('http://localhost/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+        body: JSON.stringify({ password: initialPass }),
+      }),
+      freshEnv,
+    );
+    expect(loginRes.status).toBe(200);
+
+    // 2. Existing store auto-heal: pre-existing store data + unclaimed generated_admin_password self-heals on first /api/auth/me
+    const legacyDb = createMemoryD1();
+    await ensureSchema(legacyDb);
+    const nowIso = new Date().toISOString();
+    await legacyDb.batch([
+      legacyDb
+        .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+        .bind('generated_admin_password', 'pp_legacysecret123456789012', nowIso),
+      legacyDb
+        .prepare(
+          `INSERT INTO bank_accounts (bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix, is_default, created_at)
+           VALUES ('TPB', '970423', 'TPBank', '69238686888', 'PHAM THANH NAM', 'DH', 1, ?)`,
+        )
+        .bind(nowIso),
+    ]);
+    invalidateSettingsCache(legacyDb);
+    const legacyEnv: Env = { DB: legacyDb, APP_TITLE: 'Legacy Auto-Heal Test' };
+
+    const legacyMe = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), legacyEnv)
+    ).json()) as { generated_admin_password: string | null };
+    expect(legacyMe.generated_admin_password).toBeNull();
+    const claimedFlag = await legacyDb
+      .prepare("SELECT value FROM settings WHERE key = 'generated_admin_password_claimed'")
+      .first<{ value: string }>();
+    expect(claimedFlag?.value).toBe('true');
+
+    // 3. Successful Google Sign-In on a fresh store claims bootstrap password permanently
+    const googleEnv: Env = { DB: createMemoryD1(), APP_TITLE: 'Google Claim Test' };
+    const googleBefore = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), googleEnv)
+    ).json()) as { generated_admin_password: string | null };
+    expect(googleBefore.generated_admin_password).toMatch(/^pp_/);
+
+    const gClientId = 'boot-claim.apps.googleusercontent.com';
+    const gSigner = await createEphemeralRsaSigner('boot-claim-kid');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const gJwt = await gSigner.signJwt({
+      iss: 'https://accounts.google.com',
+      aud: gClientId,
+      exp: nowSec + 600,
+      iat: nowSec,
+      email: 'shopowner@example.com',
+      email_verified: true,
+    });
+    await updateSettings(
+      googleEnv.DB,
+      {
+        google_auth_enabled: true,
+        google_client_id: gClientId,
+        admin_allowed_emails: ['shopowner@example.com'],
+      },
+      googleEnv,
+    );
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (targetUrl.startsWith('https://www.googleapis.com/oauth2/v3/certs')) {
+        return new Response(JSON.stringify({ keys: [gSigner.publicJwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(input, init);
+    });
+
+    const gLoginRes = await worker.fetch(
+      new Request('http://localhost/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+        body: JSON.stringify({ credential: gJwt }),
+      }),
+      googleEnv,
+    );
+    expect(gLoginRes.status).toBe(200);
+    const googleAfter = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), googleEnv)
+    ).json()) as { authenticated: boolean; generated_admin_password: string | null };
+    expect(googleAfter.authenticated).toBe(false);
+    expect(googleAfter.generated_admin_password).toBeNull();
+
+    // 4. Successful password auth via POST /oauth/authorize claims bootstrap password permanently
+    const oauthEnv: Env = { DB: createMemoryD1(), APP_TITLE: 'OAuth Claim Test' };
+    const oauthBefore = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), oauthEnv)
+    ).json()) as { generated_admin_password: string | null };
+    const oauthBootPass = oauthBefore.generated_admin_password!;
+    expect(oauthBootPass).toMatch(/^pp_/);
+
+    const regRes = await worker.fetch(
+      new Request('http://localhost/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.77' },
+        body: JSON.stringify({
+          client_name: 'Bootstrap Claim MCP Client',
+          redirect_uris: ['http://127.0.0.1:5123/cb'],
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(regRes.status).toBe(201);
+    const regJson = (await regRes.json()) as { client_id: string };
+
+    const authPost = await worker.fetch(
+      new Request('http://localhost/oauth/authorize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'http://localhost',
+          'CF-Connecting-IP': '198.51.100.78',
+        },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: regJson.client_id,
+          redirect_uri: 'http://127.0.0.1:5123/cb',
+          code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+          code_challenge_method: 'S256',
+          state: 'claim-state',
+          resource: 'http://localhost/mcp',
+          scope: 'mcp:read',
+          password: oauthBootPass,
+          decision: 'allow',
+        }),
+      }),
+      oauthEnv,
+    );
+    expect(authPost.status).toBe(302);
+
+    const oauthAfter = (await (
+      await worker.fetch(new Request('http://localhost/api/auth/me'), oauthEnv)
+    ).json()) as { generated_admin_password: string | null };
+    expect(oauthAfter.generated_admin_password).toBeNull();
   });
 });

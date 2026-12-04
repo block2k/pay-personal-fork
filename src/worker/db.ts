@@ -704,12 +704,36 @@ export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<R
       };
     } else {
       let adminPassword = map.get('generated_admin_password')?.trim() || '';
+      const existedBefore = Boolean(adminPassword);
       if (!adminPassword) {
         adminPassword = await readOrCreateSetting(db, 'generated_admin_password', () =>
           generateRandomSecret('pp_', 12),
         );
       }
-      const claimedRow = map.get('generated_admin_password_claimed');
+      let isClaimed = map.get('generated_admin_password_claimed') === 'true';
+      if (existedBefore && !isClaimed) {
+        const priorActivity = await db
+          .prepare(
+            `SELECT (
+              EXISTS(SELECT 1 FROM admin_sessions LIMIT 1) OR
+              EXISTS(SELECT 1 FROM bank_accounts LIMIT 1) OR
+              EXISTS(SELECT 1 FROM transactions LIMIT 1) OR
+              EXISTS(SELECT 1 FROM payment_links LIMIT 1) OR
+              EXISTS(SELECT 1 FROM webhooks LIMIT 1) OR
+              EXISTS(SELECT 1 FROM inbound_events LIMIT 1) OR
+              EXISTS(SELECT 1 FROM mcp_oauth_tokens LIMIT 1) OR
+              EXISTS(SELECT 1 FROM settings WHERE (key = 'shop_name' AND value != '') OR (key = 'google_auth_enabled' AND value = 'true') LIMIT 1)
+            ) AS active`,
+          )
+          .first<{ active: number }>();
+        if (Number(priorActivity?.active || 0) === 1) {
+          await db
+            .prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+            .bind('generated_admin_password_claimed', 'true', new Date().toISOString())
+            .run();
+          isClaimed = true;
+        }
+      }
       const passDigest = await sha256Hex(`admin-pass-bind:${adminPassword}`);
       resolved = {
         adminPassword,
@@ -717,7 +741,7 @@ export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<R
         passwordSource: 'generated',
         sessionSecret: `${baseSecret}:${passDigest}`,
         adminPasswordGenerated: true,
-        adminPasswordClaimed: claimedRow === 'true',
+        adminPasswordClaimed: isClaimed,
       };
     }
   }

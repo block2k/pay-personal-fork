@@ -67,6 +67,7 @@ interface LoginViewProps {
   googleClientId?: string | null;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
+  onDismissGeneratedPassword?: () => void;
   onSuccess: () => void;
 }
 
@@ -79,10 +80,12 @@ export function LoginView({
   googleClientId = null,
   theme = 'light',
   onToggleTheme,
+  onDismissGeneratedPassword,
   onSuccess,
 }: LoginViewProps) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showBootstrapPassword, setShowBootstrapPassword] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleReady, setGoogleReady] = useState(false);
@@ -90,6 +93,7 @@ export function LoginView({
   const widgetContainerRef = useRef<HTMLDivElement>(null);
   const widgetIdRef = useRef<string | undefined>(undefined);
   const googleBtnRef = useRef<HTMLDivElement>(null);
+  const claimedBootstrapRef = useRef(false);
   const turnstileTokenRef = useRef(turnstileToken);
   const turnstileSiteKeyRef = useRef(turnstileSiteKey);
   const onSuccessRef = useRef(onSuccess);
@@ -103,10 +107,23 @@ export function LoginView({
 
   const canUseGoogle = Boolean(googleAuthEnabled && googleClientId && googleClientId.trim());
 
+  const claimBootstrapOnce = () => {
+    if (claimedBootstrapRef.current) return;
+    claimedBootstrapRef.current = true;
+    void api.claimBootstrapPassword().catch(() => {
+      claimedBootstrapRef.current = false;
+    });
+  };
+
   useEffect(() => {
     if (generatedPassword) {
       setPassword(generatedPassword);
+      const timer = window.setTimeout(() => {
+        claimBootstrapOnce();
+      }, 200);
+      return () => window.clearTimeout(timer);
     }
+    return undefined;
   }, [generatedPassword]);
 
   useEffect(() => {
@@ -361,16 +378,50 @@ export function LoginView({
 
           {generatedPassword && (
             <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-                <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
-                <span>Mật khẩu quản lý lần đầu đã tạo sẵn</span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <span>Mật khẩu quản lý lần đầu (chỉ hiển thị 1 lần duy nhất)</span>
+                </div>
+                {onDismissGeneratedPassword && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      claimBootstrapOnce();
+                      onDismissGeneratedPassword();
+                    }}
+                  >
+                    Đã lưu, ẩn đi
+                  </button>
+                )}
               </div>
               <span style={{ fontSize: '12.5px', lineHeight: 1.45 }}>
-                Hệ thống đã tạo sẵn mật khẩu bên dưới và tự điền vào ô đăng nhập để bạn vào ngay. Hãy bấm Chép để lưu lại dùng cho những lần mở sau.
+                Hệ thống vừa tạo mật khẩu lần đầu và tự điền bên dưới để bạn vào ngay. Hãy bấm Chép để lưu lại — khi tải lại trang, mật khẩu này sẽ tự ẩn vĩnh viễn để bảo mật.
               </span>
               <div className="copy-row" style={{ width: '100%' }}>
-                <input readOnly className="input mono" value={generatedPassword} aria-label="Mật khẩu quản trị được tạo sẵn" />
-                <CopyButton value={generatedPassword} label="mật khẩu quản trị" text="Chép" size="sm" />
+                <div className="input-with-action" style={{ flex: 1 }}>
+                  <input
+                    readOnly
+                    type={showBootstrapPassword ? 'text' : 'password'}
+                    className="input mono"
+                    style={{ paddingRight: 38 }}
+                    value={generatedPassword}
+                    aria-label="Mật khẩu quản trị được tạo sẵn"
+                  />
+                  <button
+                    type="button"
+                    className="input-trailing-btn"
+                    onClick={() => setShowBootstrapPassword((v) => !v)}
+                    aria-label={showBootstrapPassword ? 'Ẩn mật khẩu tạo sẵn' : 'Hiện mật khẩu tạo sẵn'}
+                    title={showBootstrapPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                  >
+                    {showBootstrapPassword ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
+                  </button>
+                </div>
+                <span onClickCapture={claimBootstrapOnce} style={{ display: 'inline-flex' }}>
+                  <CopyButton value={generatedPassword} label="mật khẩu quản trị" text="Chép" size="sm" />
+                </span>
               </div>
             </div>
           )}

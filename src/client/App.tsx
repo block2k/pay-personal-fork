@@ -266,7 +266,9 @@ function WorkspaceShell() {
       setEdgeCapabilities(res.edge_capabilities);
       setAppTitle(normalizeDisplayTitle(res.app_title));
       setPasswordConfigured(res.password_configured);
-      setGeneratedPassword(res.generated_admin_password || null);
+      setGeneratedPassword((prev) =>
+        res.authenticated ? null : (res.generated_admin_password || prev),
+      );
       setRuntimeOnline(true);
       setLastSyncClock(formatClock(new Date()));
     } catch {
@@ -404,6 +406,7 @@ function WorkspaceShell() {
     setAuthenticated(false);
     setAuthMethod(null);
     setUserEmail(null);
+    setGeneratedPassword(null);
     notify('Đã đăng xuất tài khoản quản trị');
   };
 
@@ -434,17 +437,18 @@ function WorkspaceShell() {
 
   if (!authenticated) {
     return (
-      <LoginView
-        appTitle={appTitle}
-        passwordConfigured={passwordConfigured}
-        turnstileSiteKey={turnstileSiteKey}
-        generatedPassword={generatedPassword}
-        googleAuthEnabled={googleAuthEnabled}
-        googleClientId={googleClientId}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onSuccess={() => void checkSession(true)}
-      />
+        <LoginView
+          appTitle={appTitle}
+          passwordConfigured={passwordConfigured}
+          turnstileSiteKey={turnstileSiteKey}
+          generatedPassword={generatedPassword}
+          googleAuthEnabled={googleAuthEnabled}
+          googleClientId={googleClientId}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onDismissGeneratedPassword={() => setGeneratedPassword(null)}
+          onSuccess={() => void checkSession(true)}
+        />
     );
   }
 

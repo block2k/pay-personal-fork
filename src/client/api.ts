@@ -84,7 +84,13 @@ export const api = {
       generated_admin_password: string | null;
       turnstile_site_key?: string | null;
       edge_capabilities?: EdgeCapabilities;
-    }>('/api/auth/me'),
+    }>('/api/auth/me', { cache: 'no-store' }),
+
+  claimBootstrapPassword: () =>
+    requestJson<{ ok: boolean; claimed: boolean }>('/api/auth/claim-bootstrap', {
+      method: 'POST',
+      body: '{}',
+    }),
 
   login: (password: string, turnstileToken?: string) =>
     requestJson<{ ok: boolean }>('/api/auth/login', {

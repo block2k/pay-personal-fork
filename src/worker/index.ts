@@ -408,6 +408,11 @@ async function resolveAdminAuth(
       if (!isSameOriginMutation(request, url.origin)) {
         return unauth;
       }
+      if (resolved.adminPasswordGenerated && !resolved.adminPasswordClaimed) {
+        const claimPromise = markGeneratedAdminPasswordClaimed(env.DB).catch(() => {});
+        if (waitUntil) waitUntil(claimPromise);
+        else await claimPromise;
+      }
       return {
         authenticated: true,
         accessEmail: access.email || null,
@@ -673,6 +678,17 @@ async function handleApiRequest(
     });
   }
 
+  if (method === 'POST' && path === '/api/auth/claim-bootstrap') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const secrets = await resolveRuntimeSecrets(env.DB, env);
+    if (secrets.adminPasswordGenerated && !secrets.adminPasswordClaimed) {
+      await markGeneratedAdminPasswordClaimed(env.DB);
+    }
+    return json({ ok: true, claimed: true });
+  }
+
   if (method === 'POST' && path === '/api/auth/login') {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu đăng nhập chéo nguồn bị từ chối' }, 403);
@@ -772,6 +788,9 @@ async function handleApiRequest(
 
     await clearLoginFailures(env.DB, clientIp);
     const secrets = await resolveRuntimeSecrets(env.DB, env);
+    if (secrets.adminPasswordGenerated && !secrets.adminPasswordClaimed) {
+      await markGeneratedAdminPasswordClaimed(env.DB);
+    }
     const issued = await issueTrackedAdminSession({
       request,
       env,
