@@ -153,6 +153,41 @@ const BOOTSTRAP_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_payment_links_order_code ON payment_links(order_code)`,
   `CREATE INDEX IF NOT EXISTS idx_payment_links_status ON payment_links(status)`,
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_secret_hash TEXT,
+    client_name TEXT NOT NULL,
+    redirect_uris_json TEXT NOT NULL,
+    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    access_token_hash TEXT NOT NULL UNIQUE,
+    refresh_token_hash TEXT UNIQUE,
+    client_id TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    resource TEXT,
+    expires_at TEXT NOT NULL,
+    refresh_expires_at TEXT,
+    last_used_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_expires ON mcp_oauth_codes(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_active ON mcp_oauth_tokens(revoked_at, expires_at)`,
 ];
 
 const LOGIN_WINDOW_SEC = 15 * 60;
@@ -1756,6 +1791,50 @@ export async function listStaffCreditTransactions(
     balance_after: null,
     raw_data: null,
   }));
+}
+
+export interface McpOauthSessionRow {
+  id: number;
+  client_id: string;
+  client_name: string;
+  scope: string;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+}
+
+export async function listMcpOauthSessions(db: D1Database): Promise<McpOauthSessionRow[]> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  const { results } = await db
+    .prepare(
+      `SELECT id, client_id, client_name, scope, created_at, expires_at, last_used_at
+       FROM mcp_oauth_tokens
+       WHERE revoked_at IS NULL AND expires_at > ?
+       ORDER BY id DESC`,
+    )
+    .bind(nowIso)
+    .all<Record<string, unknown>>();
+  return results.map((r) => ({
+    id: Number(r.id),
+    client_id: String(r.client_id || ''),
+    client_name: String(r.client_name || ''),
+    scope: String(r.scope || 'mcp:read'),
+    created_at: String(r.created_at || ''),
+    expires_at: String(r.expires_at || ''),
+    last_used_at: r.last_used_at ? String(r.last_used_at) : null,
+  }));
+}
+
+export async function revokeMcpOauthSession(db: D1Database, id: number): Promise<boolean> {
+  await ensureSchema(db);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare('UPDATE mcp_oauth_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+    .bind(nowIso, id)
+    .run();
+  return Number(res.meta.changes || 0) > 0;
 }
 
 export { mapDeliveryRow, mapTransactionRow, mapWebhookRow };

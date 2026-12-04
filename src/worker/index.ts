@@ -39,6 +39,7 @@ import {
   listBankAccounts,
   listDeliveries,
   listInboundEvents,
+  listMcpOauthSessions,
   listPaymentLinks,
   listSepayApiTransactions,
   listStaffCreditTransactions,
@@ -47,6 +48,7 @@ import {
   markGeneratedAdminPasswordClaimed,
   recordLoginFailure,
   resolveRuntimeSecrets,
+  revokeMcpOauthSession,
   updateSettings,
   updateWebhook,
   type RuntimeSecrets,
@@ -68,6 +70,7 @@ import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPay
 import { verifyCloudflareAccessJwt, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
 import { handleMcpRequest } from './mcp';
+import { handleOauthRequest } from './oauth';
 import { revokeStaffRealtimeSockets } from './realtime';
 import { synthesizeVietnameseSpeech } from './tts';
 
@@ -1638,12 +1641,37 @@ async function handleApiRequest(
     }
   }
 
+  if (method === 'GET' && path === '/api/mcp/oauth/sessions') {
+    return json({ data: await listMcpOauthSessions(env.DB) });
+  }
+
+  const oauthSessionMatch = path.match(/^\/api\/mcp\/oauth\/sessions\/(\d+)$/);
+  if (method === 'DELETE' && oauthSessionMatch) {
+    const sessionId = Number(oauthSessionMatch[1]);
+    await revokeMcpOauthSession(env.DB, sessionId);
+    return json({ ok: true, data: await listMcpOauthSessions(env.DB) });
+  }
+
   return json({ error: 'API endpoint không tồn tại' }, 404);
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (
+      url.pathname.startsWith('/.well-known/oauth-') ||
+      url.pathname === '/.well-known/openid-configuration' ||
+      url.pathname.startsWith('/oauth/')
+    ) {
+      try {
+        const isAdmin =
+          url.pathname === '/oauth/authorize' ? await isAdminAuthenticated(request, env) : false;
+        return await handleOauthRequest(request, env, isAdmin);
+      } catch (err) {
+        console.error('[pay-personal] Unhandled OAuth error:', err);
+        return json({ error: 'server_error', error_description: 'Internal OAuth error' }, 500);
+      }
+    }
     if (url.pathname === '/mcp' || url.pathname === '/api/mcp') {
       try {
         const isSameOriginAdmin =

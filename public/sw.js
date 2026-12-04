@@ -8,6 +8,8 @@ function isNeverCachedPath(pathname) {
     pathname.startsWith('/api/') ||
     pathname.startsWith('/userapi/') ||
     pathname.startsWith('/mcp') ||
+    pathname.startsWith('/.well-known/') ||
+    pathname.startsWith('/oauth/') ||
     pathname.startsWith('/cdn-cgi/') ||
     pathname.startsWith('/pay/') ||
     pathname === '/img' ||
