@@ -113,8 +113,10 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     // 3. GET metadata & GET SSE 405
     const getInfo = await worker.fetch(new Request('http://localhost/mcp'), env);
     expect(getInfo.status).toBe(200);
-    const infoJson = (await getInfo.json()) as { tools_count: number };
-    expect(infoJson.tools_count).toBe(21);
+    const infoJson = (await getInfo.json()) as { tools_count: number; resources_count: number; prompts_count: number };
+    expect(infoJson.tools_count).toBe(26);
+    expect(infoJson.resources_count).toBe(8);
+    expect(infoJson.prompts_count).toBe(5);
 
     const getSse = await worker.fetch(
       new Request('http://localhost/mcp', { headers: { Accept: 'text/event-stream' } }),
@@ -201,9 +203,9 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     expect(batchRes.status).toBe(200);
     const batchJson = (await batchRes.json()) as Array<{ id: string; result: Record<string, unknown[]> }>;
     expect(batchJson).toHaveLength(3);
-    expect(batchJson[0].result.tools).toHaveLength(21);
-    expect(batchJson[1].result.resources).toHaveLength(7);
-    expect(batchJson[2].result.prompts).toHaveLength(4);
+    expect(batchJson[0].result.tools).toHaveLength(26);
+    expect(batchJson[1].result.resources).toHaveLength(8);
+    expect(batchJson[2].result.prompts).toHaveLength(5);
 
     const promptRes = await callMcp(env, mcpKey, {
       jsonrpc: '2.0',
@@ -414,6 +416,393 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
       },
     });
     expect(((await blockedCat.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+    // All new write tools must also be blocked when mcp_allow_write = false
+    for (const [idx, call] of [
+      { name: 'configure_receipt_style', arguments: { template: 'dark_vip' } },
+      { name: 'configure_alerts_and_security', arguments: { telegram_enabled: true } },
+      { name: 'manage_halftone_presets', arguments: { action: 'list' } },
+      { name: 'delete_payment_link', arguments: { order_code: 'NOPE' } },
+    ].entries()) {
+      const blockedNew = await callMcp(env, mcpKey, {
+        jsonrpc: '2.0',
+        id: 24 + idx,
+        method: 'tools/call',
+        params: call,
+      });
+      expect(((await blockedNew.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+    }
+
+    // Read-only tools still succeed when mcp_allow_write = false
+    const readEvents = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 29,
+      method: 'tools/call',
+      params: { name: 'list_inbound_events', arguments: { limit: 5 } },
+    });
+    expect(((await readEvents.json()) as { result: { isError?: boolean } }).result.isError).toBeUndefined();
+  });
+
+  it('supports configure_receipt_style, configure_alerts_and_security, halftone presets + /img QR, itemized links, inbound events, and templates resource', async () => {
+    // Seed a tiny valid 1x1 PNG logo & bank account first
+    const tinyPngLogo =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    await worker.fetch(
+      new Request('http://localhost/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ receipt_logo: tinyPngLogo }),
+      }),
+      env,
+    );
+
+    const beforeSettings = ((await (
+      await callMcp(env, mcpKey, {
+        jsonrpc: '2.0',
+        id: 40,
+        method: 'tools/call',
+        params: { name: 'get_shop_settings', arguments: {} },
+      })
+    ).json()) as { result: { structuredContent: Record<string, unknown> } }).result.structuredContent;
+    expect(beforeSettings.has_receipt_logo).toBe(true);
+    expect(JSON.stringify(beforeSettings)).not.toContain('data:image/png;base64');
+
+    // 1. configure_receipt_style updates all receipt fields and clears logo
+    const styleRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: {
+        name: 'configure_receipt_style',
+        arguments: {
+          template: 'luxury_frame',
+          accent_color: '#7c2d12',
+          font_style: 'serif',
+          header_align: 'left',
+          divider_style: 'double',
+          show_logo: false,
+          logo_shape: 'circle',
+          logo_size: 72,
+          custom_tagline: 'Boutique Spa',
+          stamp_label: 'ĐÃ THU',
+          receipt_footer: 'Hẹn gặp lại Quý khách!',
+          bill_prefix: 'SPA',
+          bill_seq_mode: 'counter',
+          bill_next_seq: 42,
+          clear_logo: true,
+        },
+      },
+    });
+    const styleData = ((await styleRes.json()) as {
+      result: {
+        structuredContent: {
+          has_receipt_logo: boolean;
+          bill_prefix: string;
+          bill_seq_mode: string;
+          bill_next_seq: number;
+          receipt_footer: string;
+          receipt_style: Record<string, unknown>;
+        };
+      };
+    }).result.structuredContent;
+    expect(styleData.has_receipt_logo).toBe(false);
+    expect(styleData.bill_prefix).toBe('SPA');
+    expect(styleData.bill_seq_mode).toBe('counter');
+    expect(styleData.bill_next_seq).toBe(42);
+    expect(styleData.receipt_footer).toBe('Hẹn gặp lại Quý khách!');
+    expect(styleData.receipt_style).toMatchObject({
+      template: 'luxury_frame',
+      accent_color: '#7c2d12',
+      font_style: 'serif',
+      header_align: 'left',
+      divider_style: 'double',
+      show_logo: false,
+      logo_shape: 'circle',
+      logo_size: 72,
+      custom_tagline: 'Boutique Spa',
+      stamp_label: 'ĐÃ THU',
+    });
+
+    // 2. configure_alerts_and_security (secrets redacted, senders add/remove/replace)
+    const botToken = '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQR';
+    const alertsAddRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: {
+        name: 'configure_alerts_and_security',
+        arguments: {
+          telegram_enabled: true,
+          telegram_bot_token: botToken,
+          telegram_chat_id: '-100888999',
+          ai_fallback_enabled: false,
+          ai_model: '@cf/meta/llama-3.1-8b-instruct-fp8',
+          strict_email_whitelist: true,
+          senders_action: 'add',
+          senders: ['alerts@bank.example'],
+          inbound_email_address: 'pay@shop.example',
+          email_backup_forward_to: 'backup@shop.example',
+          staff_viewer_enabled: true,
+          staff_allowed_banks: ['tpb', 'vcb'],
+        },
+      },
+    });
+    const alertsAddText = JSON.stringify(await alertsAddRes.json());
+    expect(alertsAddText).not.toContain(botToken);
+    expect(alertsAddText).not.toContain('stf_');
+    const alertsAddData = JSON.parse(alertsAddText).result.structuredContent;
+    expect(alertsAddData.telegram_enabled).toBe(true);
+    expect(alertsAddData.has_telegram_bot_token).toBe(true);
+    expect(alertsAddData.telegram_chat_id).toBe('-100888999');
+    expect(alertsAddData.staff_viewer_enabled).toBe(true);
+    expect(alertsAddData.staff_allowed_banks).toEqual(['TPB', 'VCB']);
+    expect(alertsAddData.allowed_email_senders).toContain('alerts@bank.example');
+
+    const alertsRemoveRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 43,
+      method: 'tools/call',
+      params: {
+        name: 'configure_alerts_and_security',
+        arguments: {
+          senders_action: 'remove',
+          senders: ['alerts@bank.example'],
+        },
+      },
+    });
+    const alertsRemoveData = ((await alertsRemoveRes.json()) as {
+      result: { structuredContent: { allowed_email_senders: string[] } };
+    }).result.structuredContent;
+    expect(alertsRemoveData.allowed_email_senders).not.toContain('alerts@bank.example');
+
+    // 3. manage_halftone_presets + upgraded generate_vietqr (/img PNG + SVG + EMV)
+    await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 44,
+      method: 'tools/call',
+      params: {
+        name: 'upsert_bank_account',
+        arguments: {
+          bank_code: 'TPB',
+          account_number: '69238686888',
+          account_holder: 'PHAM THANH NAM',
+          is_default: true,
+        },
+      },
+    });
+
+    const htCreateRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 45,
+      method: 'tools/call',
+      params: {
+        name: 'manage_halftone_presets',
+        arguments: {
+          action: 'create_procedural',
+          preset_id: 'blue_wave',
+          name: 'Sóng xanh',
+          dither: 'atkinson',
+          contrast: 1.4,
+          brightness: 0.1,
+          color_mode: 'custom',
+          fg: '#1d4ed8',
+          bg: '#ffffff',
+        },
+      },
+    });
+    const htCreateText = JSON.stringify(await htCreateRes.json());
+    expect(htCreateText).not.toContain('bits_pack');
+    expect(htCreateText).not.toContain('b64:');
+    expect(htCreateText).toContain('blue_wave');
+
+    const qrHalftoneRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 46,
+      method: 'tools/call',
+      params: {
+        name: 'generate_vietqr',
+        arguments: {
+          amount: 120000,
+          content: 'CAFE01',
+          template: 'halftone',
+          badge: 'CAFE',
+          dither: 'atkinson',
+          contrast: 1.4,
+          brightness: 0.1,
+          color_mode: 'custom',
+          fg: '#1d4ed8',
+          bg: '#ffffff',
+          preset: 'blue_wave',
+        },
+      },
+    });
+    const qrHalftone = ((await qrHalftoneRes.json()) as {
+      result: {
+        structuredContent: {
+          template: string;
+          qr_png_url: string;
+          qr_svg_url: string;
+          emv_payload: string;
+        };
+      };
+    }).result.structuredContent;
+    expect(qrHalftone.template).toBe('halftone');
+    expect(qrHalftone.qr_png_url).toContain('/img?');
+    expect(qrHalftone.qr_png_url).toContain('template=halftone');
+    expect(qrHalftone.qr_png_url).toContain('preset=blue_wave');
+    expect(qrHalftone.qr_png_url).toContain('badge=CAFE');
+    expect(qrHalftone.qr_svg_url).toContain('/api/qr/img?');
+    expect(qrHalftone.emv_payload.startsWith('000201')).toBe(true);
+
+    // Fetch generated self-hosted PNG URL
+    const imgRes = await worker.fetch(new Request(qrHalftone.qr_png_url), env);
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get('content-type')).toBe('image/png');
+
+    // Delete halftone preset
+    const htDelRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 47,
+      method: 'tools/call',
+      params: {
+        name: 'manage_halftone_presets',
+        arguments: { action: 'delete', preset_id: 'blue_wave' },
+      },
+    });
+    const htDelData = ((await htDelRes.json()) as {
+      result: { structuredContent: { deleted_preset_id: string; presets: unknown[] } };
+    }).result.structuredContent;
+    expect(htDelData.deleted_preset_id).toBe('blue_wave');
+    expect(htDelData.presets).toHaveLength(0);
+
+    // 4. Itemized create_payment_link + delete_payment_link
+    const itemLinkRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 48,
+      method: 'tools/call',
+      params: {
+        name: 'create_payment_link',
+        arguments: {
+          title: 'Đơn nhiều món',
+          order_code: 'ITEM01',
+          items: [
+            { name: 'Cà phê sữa', qty: 2, price: 30000 },
+            { name: 'Bánh mì', qty: 1, price: 25000 },
+          ],
+          discount: 5000,
+        },
+      },
+    });
+    const itemLinkData = ((await itemLinkRes.json()) as {
+      result: {
+        structuredContent: {
+          payment_link: { expected_amount: number; discount: number; items: unknown[] };
+          qr_png_url: string;
+        };
+      };
+    }).result.structuredContent;
+    expect(itemLinkData.payment_link.expected_amount).toBe(80000);
+    expect(itemLinkData.payment_link.discount).toBe(5000);
+    expect(itemLinkData.payment_link.items).toHaveLength(2);
+    expect(itemLinkData.qr_png_url).toContain('/img?');
+
+    const delLinkRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 49,
+      method: 'tools/call',
+      params: { name: 'delete_payment_link', arguments: { order_code: 'ITEM01' } },
+    });
+    const delLinkData = ((await delLinkRes.json()) as {
+      result: { structuredContent: { deleted: boolean; order_code: string } };
+    }).result.structuredContent;
+    expect(delLinkData.deleted).toBe(true);
+    expect(delLinkData.order_code).toBe('ITEM01');
+
+    // 5. list_inbound_events extracts confirmation info & redacts raw payload_json
+    await env.DB.prepare(
+      `INSERT INTO inbound_events (
+        channel, external_event_id, status, sender, recipient, subject, preview, payload_json, received_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        'email',
+        'evt-fwd-1',
+        'forward_confirmation',
+        'forwarding-noreply@google.com',
+        'pay@shop.example',
+        'Gmail Forwarding Confirmation',
+        'Confirmation code: 987654321',
+        JSON.stringify({
+          kind: 'email',
+          from: 'forwarding-noreply@google.com',
+          to: 'pay@shop.example',
+          subject: 'Gmail Forwarding Confirmation',
+          text: 'RAW_MIME_BODY_SECRET_SHOULD_BE_SUMMARIZED',
+          confirmation_code: '987654321',
+          confirmation_link: 'https://mail.google.com/mail/vf-confirm-123',
+          requested_by: 'owner@gmail.com',
+        }),
+        new Date().toISOString(),
+      )
+      .run();
+
+    const eventsRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 50,
+      method: 'tools/call',
+      params: { name: 'list_inbound_events', arguments: { status: 'forward_confirmation', channel: 'email', limit: 10 } },
+    });
+    const eventsData = ((await eventsRes.json()) as {
+      result: {
+        structuredContent: {
+          count: number;
+          events: Array<{
+            payload_json?: unknown;
+            confirmation: { confirmation_code: string; confirmation_link: string; requested_by: string } | null;
+          }>;
+        };
+      };
+    }).result.structuredContent;
+    expect(eventsData.count).toBe(1);
+    expect(eventsData.events[0].payload_json).toBeUndefined();
+    expect(eventsData.events[0].confirmation).toEqual({
+      confirmation_code: '987654321',
+      confirmation_link: 'https://mail.google.com/mail/vf-confirm-123',
+      requested_by: 'owner@gmail.com',
+    });
+
+    // 6. pay://receipt/templates resource & cau-hinh-cua-hang-tron-goi prompt
+    const tplRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 51,
+      method: 'resources/read',
+      params: { uri: 'pay://receipt/templates' },
+    });
+    const tplJson = JSON.parse(
+      ((await tplRes.json()) as { result: { contents: Array<{ text: string }> } }).result.contents[0].text,
+    ) as {
+      receipt_templates: unknown[];
+      qr_studio_templates: unknown[];
+      enums: { font_styles: string[] };
+    };
+    expect(tplJson.receipt_templates).toHaveLength(10);
+    expect(tplJson.qr_studio_templates).toHaveLength(5);
+    expect(tplJson.enums.font_styles).toEqual(['sans', 'mono', 'serif']);
+
+    const onboardPromptRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 52,
+      method: 'prompts/get',
+      params: {
+        name: 'cau-hinh-cua-hang-tron-goi',
+        arguments: { shop_name: 'Tiệm Trà Sữa Mây', business_type: 'Quán trà sữa' },
+      },
+    });
+    const onboardText = JSON.stringify(await onboardPromptRes.json());
+    expect(onboardText).toContain('Tiệm Trà Sữa Mây');
+    expect(onboardText).toContain('configure_receipt_style');
+    expect(onboardText).toContain('configure_alerts_and_security');
+    expect(onboardText).toContain('pay://receipt/templates');
   });
 
   it('supports MCP catalog inspection, JSON mapping configuration, preset management, resource, and prompt', async () => {

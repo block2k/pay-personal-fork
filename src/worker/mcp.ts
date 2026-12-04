@@ -5,14 +5,37 @@ import {
   inspectCatalogPayload,
   normalizeCatalogPayload,
   parseQuickMenuLines,
+  RECEIPT_TEMPLATE_IDS,
   sanitizeCatalogMapping,
+  sanitizeReceiptStyle,
 } from '../shared/catalog';
+import {
+  buildDefaultHalftoneArtGrid,
+  CANONICAL_HALFTONE_GRID_W,
+  normalizeColorMode,
+  normalizeDitherMethod,
+  packDarkBits,
+  parseHexRgb,
+  sanitizeHalftonePreset,
+} from '../shared/halftone';
+import { parseStoredMail } from '../shared/mail';
 import type {
   AppSettings,
   BankAccountRecord,
+  BillSeqMode,
   CatalogFieldMapping,
   CatalogItem,
+  HalftoneColorMode,
+  HalftoneDitherMethod,
+  HalftonePreset,
+  OrderLineItem,
   PaymentLinkRecord,
+  QrStudioTemplate,
+  ReceiptDividerStyle,
+  ReceiptFontStyle,
+  ReceiptLogoShape,
+  ReceiptStyleConfig,
+  ReceiptTemplateId,
   TransactionRecord,
   WebhookRule,
 } from '../shared/types';
@@ -33,6 +56,7 @@ import {
   getWebhookById,
   listBankAccounts,
   listDeliveries,
+  listInboundEvents,
   listPaymentLinks,
   listTransactions,
   listWebhooks,
@@ -77,6 +101,16 @@ interface McpToolDef {
   };
 }
 
+export interface PublicHalftonePresetSummary {
+  preset_id: string;
+  name: string;
+  dither: HalftoneDitherMethod;
+  color_mode: HalftoneColorMode;
+  fg: string;
+  bg: string;
+  created_at: string;
+}
+
 export interface PublicMcpSettingsView {
   shop_name: string;
   shop_phone: string;
@@ -86,6 +120,11 @@ export interface PublicMcpSettingsView {
   qr_preset_tags: string[];
   order_prefixes: string[];
   bill_prefix: string;
+  bill_seq_mode: BillSeqMode;
+  bill_next_seq: number;
+  receipt_style: ReceiptStyleConfig;
+  has_receipt_logo: boolean;
+  halftone_presets: PublicHalftonePresetSummary[];
   catalog_api_url: string;
   has_catalog_api_key: boolean;
   catalog_mapping: CatalogFieldMapping;
@@ -93,13 +132,28 @@ export interface PublicMcpSettingsView {
   strict_email_whitelist: boolean;
   allowed_email_senders: string[];
   telegram_enabled: boolean;
+  has_telegram_bot_token: boolean;
+  telegram_chat_id: string;
   ai_fallback_enabled: boolean;
   ai_model: string;
   staff_viewer_enabled: boolean;
+  staff_allowed_banks: string[];
   mcp_enabled: boolean;
   mcp_allow_write: boolean;
   inbound_email_address: string;
   email_backup_forward_to: string;
+}
+
+function summarizeHalftonePreset(p: HalftonePreset): PublicHalftonePresetSummary {
+  return {
+    preset_id: p.preset_id,
+    name: p.name,
+    dither: p.dither,
+    color_mode: p.color_mode,
+    fg: p.fg,
+    bg: p.bg,
+    created_at: p.created_at,
+  };
 }
 
 function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
@@ -112,6 +166,11 @@ function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
     qr_preset_tags: s.qr_preset_tags,
     order_prefixes: s.order_prefixes,
     bill_prefix: s.bill_prefix,
+    bill_seq_mode: s.bill_seq_mode,
+    bill_next_seq: s.bill_next_seq,
+    receipt_style: s.receipt_style,
+    has_receipt_logo: Boolean(s.receipt_logo),
+    halftone_presets: s.halftone_presets.map(summarizeHalftonePreset),
     catalog_api_url: s.catalog_api_url,
     has_catalog_api_key: Boolean(s.catalog_api_key),
     catalog_mapping: s.catalog_mapping,
@@ -119,9 +178,12 @@ function toPublicMcpSettings(s: AppSettings): PublicMcpSettingsView {
     strict_email_whitelist: s.strict_email_whitelist,
     allowed_email_senders: s.allowed_email_senders,
     telegram_enabled: s.telegram_enabled,
+    has_telegram_bot_token: Boolean(s.telegram_bot_token),
+    telegram_chat_id: s.telegram_chat_id,
     ai_fallback_enabled: s.ai_fallback_enabled,
     ai_model: s.ai_model,
     staff_viewer_enabled: s.staff_viewer_enabled,
+    staff_allowed_banks: s.staff_allowed_banks,
     mcp_enabled: s.mcp_enabled,
     mcp_allow_write: s.mcp_allow_write,
     inbound_email_address: s.inbound_email_address,
@@ -263,9 +325,9 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'generate_vietqr',
-    title: 'Sinh mã VietQR thu tiền nhanh',
+    title: 'Sinh mã VietQR thu tiền nhanh & QR Studio PNG',
     description:
-      'Tạo chuỗi EMV VietQR và đường dẫn ảnh QR SVG/PNG. Nếu bỏ trống bank_code hoặc account_number, hệ thống tự lấy tài khoản mặc định.',
+      'Tạo chuỗi EMV VietQR, link ảnh PNG tự host (/img?...) theo mẫu thẻ (sepay/standee/compact/qronly/halftone) và link ảnh SVG. Bỏ trống bank_code hoặc account_number để tự dùng tài khoản mặc định.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -274,6 +336,27 @@ export const MCP_TOOLS: McpToolDef[] = [
         bank_code: { type: 'string', description: 'Mã ngân hàng (VD: TPB, VCB). Bỏ trống = dùng TK mặc định' },
         account_number: { type: 'string', description: 'Số tài khoản nhận. Bỏ trống = dùng TK mặc định' },
         account_holder: { type: 'string', description: 'Tên chủ tài khoản không dấu' },
+        template: {
+          type: 'string',
+          enum: ['sepay', 'standee', 'compact', 'qronly', 'halftone'],
+          description: 'Mẫu thẻ PNG QR Studio (mặc định sepay)',
+        },
+        badge: { type: 'string', description: 'Nhãn chữ ngắn ở tâm mã QR (VD: CAFE, VIP)' },
+        dither: {
+          type: 'string',
+          enum: ['floyd', 'atkinson', 'bayer', 'threshold'],
+          description: 'Thuật toán chấm hạt Halftone (khi dùng template=halftone)',
+        },
+        contrast: { type: 'number', description: 'Độ tương phản Halftone (0.2 - 3.0)' },
+        brightness: { type: 'number', description: 'Độ sáng Halftone (-0.8 - 0.8)' },
+        color_mode: {
+          type: 'string',
+          enum: ['custom', 'bank', 'photo'],
+          description: 'Chế độ màu Halftone',
+        },
+        fg: { type: 'string', description: 'Màu chấm tối hex (VD: #0f172a)' },
+        bg: { type: 'string', description: 'Màu nền hex (VD: #ffffff)' },
+        preset: { type: 'string', description: 'preset_id của mẫu Halftone đã lưu' },
       },
       additionalProperties: false,
     },
@@ -340,13 +423,31 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: 'create_payment_link',
     title: 'Tạo Link thanh toán cho khách',
     description:
-      'Tạo một Link thanh toán đối soát tự động (kiểu SePay). Tự động dùng tài khoản ngân hàng mặc định nếu không truyền bank_code / account_number.',
+      'Tạo một Link thanh toán đối soát tự động (kiểu SePay), hỗ trợ danh sách món (items) và giảm giá (discount). Tự động dùng tài khoản ngân hàng mặc định nếu không truyền bank_code / account_number.',
     inputSchema: {
       type: 'object',
-      required: ['title', 'expected_amount'],
+      required: ['title'],
       properties: {
         title: { type: 'string', description: 'Tên đơn hàng / mô tả hiển thị cho khách' },
-        expected_amount: { type: 'number', description: 'Số tiền cần thu (VND, 0 nếu khách tự nhập)' },
+        expected_amount: {
+          type: 'number',
+          description: 'Số tiền cần thu (VND). Nếu bỏ trống và có items, hệ thống tự tính tổng món trừ discount.',
+        },
+        items: {
+          type: 'array',
+          description: 'Danh sách món / dịch vụ chi tiết trong đơn (tuỳ chọn)',
+          items: {
+            type: 'object',
+            required: ['name', 'qty', 'price'],
+            properties: {
+              name: { type: 'string', description: 'Tên món / dịch vụ' },
+              qty: { type: 'number', description: 'Số lượng (>= 1)' },
+              price: { type: 'number', description: 'Đơn giá VND' },
+            },
+            additionalProperties: false,
+          },
+        },
+        discount: { type: 'number', description: 'Số tiền giảm giá VND (mặc định 0)' },
         order_code: { type: 'string', description: 'Mã đơn đối soát (tự sinh nếu bỏ trống)' },
         customer_name: { type: 'string', description: 'Tên khách hàng (tuỳ chọn)' },
         expires_in_minutes: { type: 'number', description: 'Thời hạn hiệu lực (phút, VD: 60)' },
@@ -371,6 +472,20 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'delete_payment_link',
+    title: 'Xoá Link thanh toán',
+    description: 'Xoá vĩnh viễn một Link thanh toán khỏi sổ theo ID hoặc order_code / slug.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: 'ID của Payment Link' },
+        order_code: { type: 'string', description: 'Mã đơn hàng hoặc slug nếu không biết ID' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   },
   {
     name: 'upsert_bank_account',
@@ -568,6 +683,134 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
+  {
+    name: 'configure_receipt_style',
+    title: 'Tuỳ biến mẫu hoá đơn, logo & cách đánh số bill',
+    description:
+      'Cập nhật 1 trong 10 mẫu thiết kế hoá đơn, màu nhấn, font chữ, căn lề, đường kẻ, kích thước/kiểu dáng logo, khẩu hiệu, con dấu, chân bill và cách đánh số hoá đơn.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        template: {
+          type: 'string',
+          enum: [...RECEIPT_TEMPLATE_IDS],
+          description: 'Mã mẫu thiết kế hoá đơn (1 trong 10 mẫu)',
+        },
+        accent_color: { type: 'string', description: 'Màu nhấn hex #RRGGBB (VD: #1d4ed8)' },
+        font_style: { type: 'string', enum: ['sans', 'mono', 'serif'] },
+        header_align: { type: 'string', enum: ['auto', 'center', 'left'] },
+        divider_style: {
+          type: 'string',
+          enum: ['auto', 'dashed', 'dotted', 'solid', 'double', 'ornament'],
+        },
+        show_logo: { type: 'boolean', description: 'Hiển thị logo trên hoá đơn' },
+        logo_shape: { type: 'string', enum: ['rounded', 'circle', 'square'] },
+        logo_size: { type: 'number', minimum: 28, maximum: 96, description: 'Kích thước logo (28-96 px)' },
+        custom_tagline: { type: 'string', description: 'Khẩu hiệu ngắn dưới tên cửa hàng' },
+        stamp_label: { type: 'string', description: 'Nhãn con dấu đóng trên bill (VD: ĐÃ THANH TOÁN)' },
+        receipt_footer: { type: 'string', description: 'Lời cảm ơn / ghi chú chân hoá đơn' },
+        bill_prefix: { type: 'string', description: 'Tiền tố số hoá đơn (tối đa 10 ký tự chữ/số, VD: HD)' },
+        bill_seq_mode: { type: 'string', enum: ['date_random', 'counter', 'random'] },
+        bill_next_seq: { type: 'number', minimum: 1, maximum: 9999999 },
+        clear_logo: { type: 'boolean', description: 'Đặt true để xoá ảnh logo hoá đơn đang lưu' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'configure_alerts_and_security',
+    title: 'Cấu hình Telegram, Workers AI, lọc email & quyền Thu ngân',
+    description:
+      'Thiết lập thông báo Telegram, mô hình Cloudflare Workers AI, danh sách email ngân hàng được phép (replace/add/remove), email nhận/chuyển tiếp dự phòng và giới hạn ngân hàng cho trang Thu ngân.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        telegram_enabled: { type: 'boolean' },
+        telegram_bot_token: { type: 'string', description: 'Bot Token từ @BotFather (được ẩn khỏi kết quả trả về)' },
+        telegram_chat_id: { type: 'string', description: 'Chat ID / Group ID Telegram nhận thông báo' },
+        ai_fallback_enabled: { type: 'boolean' },
+        ai_model: { type: 'string', description: 'Model Cloudflare Workers AI (@cf/... hoặc @hf/...)' },
+        strict_email_whitelist: { type: 'boolean' },
+        allowed_email_senders: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Danh sách địa chỉ email ngân hàng được phép',
+        },
+        senders_action: {
+          type: 'string',
+          enum: ['replace', 'add', 'remove'],
+          description: 'Chế độ cập nhật whitelist email (replace = thay toàn bộ, add = thêm, remove = xoá bớt)',
+        },
+        senders: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Danh sách email dùng kèm senders_action',
+        },
+        inbound_email_address: { type: 'string', description: 'Email nhận biến động cố định (VD: pay@shop.vn)' },
+        email_backup_forward_to: { type: 'string', description: 'Email nhận bản sao dự phòng' },
+        staff_viewer_enabled: { type: 'boolean', description: 'Bật/tắt trang Thu ngân chỉ đọc' },
+        staff_allowed_banks: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Danh sách mã ngân hàng thu ngân được xem (rỗng = tất cả)',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'manage_halftone_presets',
+    title: 'Quản lý mẫu QR Nghệ thuật Halftone',
+    description:
+      'Liệt kê, tạo mới mẫu Halftone QR nghệ thuật tự sinh (procedural) hoặc xoá mẫu theo preset_id (ẩn dữ liệu nhị phân bits_pack/rgb_pack).',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'create_procedural', 'delete'],
+          description: 'Hành động với danh sách mẫu Halftone',
+        },
+        preset_id: { type: 'string', description: 'Mã mẫu Halftone (bắt buộc khi delete, tự sinh nếu bỏ trống khi tạo)' },
+        name: { type: 'string', description: 'Tên hiển thị mẫu Halftone' },
+        dither: { type: 'string', enum: ['floyd', 'atkinson', 'bayer', 'threshold'] },
+        contrast: { type: 'number', description: 'Độ tương phản (0.2 - 3.0, mặc định 1.25)' },
+        brightness: { type: 'number', description: 'Độ sáng (-0.8 - 0.8, mặc định 0)' },
+        color_mode: { type: 'string', enum: ['custom', 'bank', 'photo'] },
+        fg: { type: 'string', description: 'Màu chấm tối hex (#0f172a)' },
+        bg: { type: 'string', description: 'Màu nền hex (#ffffff)' },
+        grid_w: { type: 'number', description: 'Độ phân giải lưới (63 - 270, mặc định 135)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: 'list_inbound_events',
+    title: 'Xem hộp thư & sự kiện nhận tin đầu vào',
+    description:
+      'Kiểm tra danh sách email/webhook đến gần đây theo trạng thái (processed, failed, ignored, forward_confirmation...) và trích xuất link/mã xác nhận chuyển tiếp Gmail (đã ẩn raw MIME).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          description: 'Lọc theo trạng thái (VD: processed, failed, ignored, forward_confirmation, pending)',
+        },
+        channel: {
+          type: 'string',
+          enum: ['email', 'webhook'],
+          description: 'Lọc theo kênh nhận tin',
+        },
+        limit: { type: 'number', description: 'Số lượng tối đa (1-100, mặc định 20)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
 ];
 
 const MCP_RESOURCES = [
@@ -613,6 +856,12 @@ const MCP_RESOURCES = [
     description: 'Toàn bộ món / dịch vụ đã đồng bộ từ catalog_api_url và danh sách lưu sẵn cùng cấu hình catalog_mapping.',
     mimeType: 'application/json',
   },
+  {
+    uri: 'pay://receipt/templates',
+    name: 'Mẫu hoá đơn & thẻ VietQR Studio',
+    description: 'Danh sách 10 mẫu thiết kế hoá đơn, 5 mẫu thẻ VietQR Studio và các tuỳ chọn kiểu dáng hợp lệ.',
+    mimeType: 'application/json',
+  },
 ];
 
 const MCP_PROMPTS = [
@@ -648,7 +897,58 @@ const MCP_PROMPTS = [
       { name: 'url', description: 'Đường dẫn catalog_api_url mới (bỏ trống để kiểm tra link đã lưu)', required: false },
     ],
   },
+  {
+    name: 'cau-hinh-cua-hang-tron-goi',
+    title: 'Kiểm tra và cấu hình trọn gói cửa hàng từ A-Z',
+    description: 'Quy trình từng bước giúp AI thiết lập tài khoản ngân hàng, thông tin cửa hàng, mẫu hoá đơn, QR quầy, bảng giá và cảnh báo.',
+    arguments: [
+      { name: 'shop_name', description: 'Tên cửa hàng muốn đặt (tuỳ chọn)', required: false },
+      { name: 'business_type', description: 'Loại hình kinh doanh (VD: Quán cà phê, Spa, Shop thời trang)', required: false },
+    ],
+  },
 ];
+
+const RECEIPT_TEMPLATES_META: ReadonlyArray<{
+  id: ReceiptTemplateId;
+  name: string;
+  shapeLabel: string;
+  desc: string;
+  defaultAccent: string;
+  defaultFont: ReceiptFontStyle;
+  defaultDivider: ReceiptDividerStyle;
+  defaultAlign: 'center' | 'left';
+  isDark?: boolean;
+}> = [
+  { id: 'classic_thermal', name: 'Bill Nhiệt Răng Cưa', shapeLabel: 'Răng cưa trên & dưới', desc: 'Quán ăn, tạp hoá, siêu thị mini', defaultAccent: '#0f172a', defaultFont: 'mono', defaultDivider: 'dashed', defaultAlign: 'center' },
+  { id: 'modern_card', name: 'Thẻ Bo Tròn Hiện Đại', shapeLabel: 'Thẻ bo tròn đầu màu', desc: 'Shop online, gửi ảnh qua Zalo', defaultAccent: '#1d4ed8', defaultFont: 'sans', defaultDivider: 'dashed', defaultAlign: 'center' },
+  { id: 'ticket_stub', name: 'Cuống Vé Đục Lỗ', shapeLabel: 'Khoét tròn 2 bên cuống vé', desc: 'Cà phê, trà bánh, vé dịch vụ', defaultAccent: '#047857', defaultFont: 'sans', defaultDivider: 'dashed', defaultAlign: 'center' },
+  { id: 'vintage_stamp', name: 'Tem Thư Cổ Điển', shapeLabel: 'Viền tem lượn sóng', desc: 'Tiệm bánh, thủ công, phong cách retro', defaultAccent: '#92400e', defaultFont: 'serif', defaultDivider: 'ornament', defaultAlign: 'center' },
+  { id: 'luxury_frame', name: 'Khung Vát 8 Cạnh', shapeLabel: 'Vát 4 góc & khung đôi', desc: 'Spa, salon tóc, mỹ phẩm, boutique', defaultAccent: '#7c2d12', defaultFont: 'serif', defaultDivider: 'double', defaultAlign: 'center' },
+  { id: 'minimal_nordic', name: 'Tối Giản Thanh Dọc', shapeLabel: 'Nẹp màu dọc bên trái', desc: 'Studio, phụ kiện, phong cách gọn sạch', defaultAccent: '#0f172a', defaultFont: 'sans', defaultDivider: 'solid', defaultAlign: 'left' },
+  { id: 'bold_street', name: 'Cá Tính Viền Đậm', shapeLabel: 'Viền dày & bóng đổ cứng', desc: 'Local brand, barber, thời trang trẻ', defaultAccent: '#111827', defaultFont: 'mono', defaultDivider: 'solid', defaultAlign: 'left' },
+  { id: 'corporate_invoice', name: 'Phiếu Thu Chuyên Nghiệp', shapeLabel: 'Đầu 2 cột & dòng kẻ sọc', desc: 'Điện máy, phòng khám, công ty dịch vụ', defaultAccent: '#1e40af', defaultFont: 'sans', defaultDivider: 'solid', defaultAlign: 'left' },
+  { id: 'pastel_ribbon', name: 'Vòm Mềm Dễ Thương', shapeLabel: 'Đầu vòm cong mềm mại', desc: 'Trà sữa, tiệm hoa, quà tặng', defaultAccent: '#be185d', defaultFont: 'sans', defaultDivider: 'dotted', defaultAlign: 'center' },
+  { id: 'dark_vip', name: 'Thẻ Đen Ánh Kim VIP', shapeLabel: 'Thẻ nền tối viền vàng đồng', desc: 'Nhà hàng, lounge, dịch vụ cao cấp', defaultAccent: '#d97706', defaultFont: 'sans', defaultDivider: 'solid', defaultAlign: 'center', isDark: true },
+];
+
+const QR_STUDIO_TEMPLATES_META: ReadonlyArray<{
+  id: QrStudioTemplate;
+  name: string;
+  desc: string;
+}> = [
+  { id: 'sepay', name: 'Thẻ chuẩn SePay', desc: 'Đầy đủ logo ngân hàng, chủ TK, số tiền và nội dung' },
+  { id: 'standee', name: 'Standee Quầy', desc: 'Poster thu ngân rõ nét để bàn quầy thanh toán' },
+  { id: 'compact', name: 'Nhỏ gọn', desc: 'Gọn nhẹ để nhúng app, web hoặc gửi tin nhắn' },
+  { id: 'qronly', name: 'Chỉ mã QR', desc: 'Tối giản nền trắng sắc nét' },
+  { id: 'halftone', name: 'Halftone Art', desc: 'Mã QR chấm hạt nghệ thuật chuẩn ECC Level H' },
+];
+
+const VALID_QR_TEMPLATES = new Set<QrStudioTemplate>(['sepay', 'standee', 'compact', 'qronly', 'halftone']);
+const VALID_RECEIPT_FONTS = new Set<ReceiptFontStyle>(['sans', 'mono', 'serif']);
+const VALID_HEADER_ALIGNS = new Set<'auto' | 'center' | 'left'>(['auto', 'center', 'left']);
+const VALID_DIVIDERS = new Set<'auto' | ReceiptDividerStyle>(['auto', 'dashed', 'dotted', 'solid', 'double', 'ornament']);
+const VALID_LOGO_SHAPES = new Set<ReceiptLogoShape>(['rounded', 'circle', 'square']);
+const VALID_BILL_SEQ_MODES = new Set<BillSeqMode>(['date_random', 'counter', 'random']);
 
 function getDefaultBankAccount(accounts: BankAccountRecord[]): BankAccountRecord | null {
   return accounts.find((a) => a.is_default) || accounts[0] || null;
@@ -818,6 +1118,12 @@ async function executeMcpTool(
           };
         }
 
+        const rawTemplate = typeof args.template === 'string' ? args.template.trim().toLowerCase() : 'sepay';
+        if (!VALID_QR_TEMPLATES.has(rawTemplate as QrStudioTemplate)) {
+          return { result: toolErr('template phải là sepay, standee, compact, qronly hoặc halftone') };
+        }
+        const template = rawTemplate as QrStudioTemplate;
+
         const amountNum = typeof args.amount === 'number' && Number.isFinite(args.amount) && args.amount > 0 ? Math.round(args.amount) : 0;
         const content = typeof args.content === 'string' ? args.content.trim().slice(0, 50) : '';
         const emvPayload = generateVietQRPayload({
@@ -830,6 +1136,24 @@ async function executeMcpTool(
         if (amountNum > 0) qrSvgParams.set('amount', String(amountNum));
         if (content) qrSvgParams.set('des', content);
 
+        const imgParams = new URLSearchParams({ bank: bank.code, acc: accNumber, template });
+        if (amountNum > 0) imgParams.set('amount', String(amountNum));
+        if (content) imgParams.set('des', content);
+        if (typeof args.badge === 'string' && args.badge.trim()) imgParams.set('badge', args.badge.trim().slice(0, 24));
+        if (typeof args.dither === 'string' && args.dither.trim()) imgParams.set('dither', normalizeDitherMethod(args.dither));
+        if (typeof args.contrast === 'number' && Number.isFinite(args.contrast)) {
+          imgParams.set('contrast', String(Math.max(0.2, Math.min(3.0, args.contrast))));
+        }
+        if (typeof args.brightness === 'number' && Number.isFinite(args.brightness)) {
+          imgParams.set('brightness', String(Math.max(-0.8, Math.min(0.8, args.brightness))));
+        }
+        if (typeof args.color_mode === 'string' && args.color_mode.trim()) {
+          imgParams.set('colormode', normalizeColorMode(args.color_mode));
+        }
+        if (typeof args.fg === 'string' && args.fg.trim()) imgParams.set('fg', args.fg.trim());
+        if (typeof args.bg === 'string' && args.bg.trim()) imgParams.set('bg', args.bg.trim());
+        if (typeof args.preset === 'string' && args.preset.trim()) imgParams.set('preset', args.preset.trim());
+
         return {
           result: toolOk({
             bank_code: bank.code,
@@ -840,7 +1164,9 @@ async function executeMcpTool(
             amount_formatted: amountNum > 0 ? formatVND(amountNum) : 'Khách tự nhập',
             amount_in_words: amountNum > 0 ? amountToVietnameseWords(amountNum) : null,
             content,
+            template,
             emv_payload: emvPayload,
+            qr_png_url: `${origin}/img?${imgParams.toString()}`,
             qr_svg_url: `${origin}/api/qr/img?${qrSvgParams.toString()}`,
             vietqr_image_url: buildVietQRImageUrl({
               bankCode: bank.code,
@@ -940,7 +1266,9 @@ async function executeMcpTool(
 
         const created: PaymentLinkRecord = await createPaymentLink(env.DB, {
           title: typeof args.title === 'string' ? args.title : '',
-          expected_amount: typeof args.expected_amount === 'number' ? args.expected_amount : 0,
+          expected_amount: typeof args.expected_amount === 'number' ? args.expected_amount : undefined,
+          discount: typeof args.discount === 'number' ? args.discount : undefined,
+          items: Array.isArray(args.items) ? (args.items as OrderLineItem[]) : undefined,
           order_code: typeof args.order_code === 'string' ? args.order_code : undefined,
           customer_name: typeof args.customer_name === 'string' ? args.customer_name : undefined,
           expires_in_minutes:
@@ -954,6 +1282,7 @@ async function executeMcpTool(
           result: toolOk({
             payment_link: created,
             checkout_url: `${origin}/pay/${created.slug}`,
+            qr_png_url: `${origin}/img?bank=${encodeURIComponent(created.bank_code)}&acc=${encodeURIComponent(created.account_number)}&amount=${created.expected_amount}&des=${encodeURIComponent(created.order_code)}&template=sepay`,
             qr_svg_url: `${origin}/api/qr/img?bank=${encodeURIComponent(created.bank_code)}&acc=${encodeURIComponent(created.account_number)}&amount=${created.expected_amount}&des=${encodeURIComponent(created.order_code)}`,
             amount_in_words: created.expected_amount > 0 ? amountToVietnameseWords(created.expected_amount) : null,
           }),
@@ -973,6 +1302,36 @@ async function executeMcpTool(
         const updated = await cancelPaymentLink(env.DB, linkId);
         if (!updated) return { result: toolErr(`Không tìm thấy Link thanh toán #${linkId}`) };
         return { result: toolOk(updated) };
+      }
+
+      case 'delete_payment_link': {
+        let row: { id: number; order_code: string; slug: string } | null = null;
+        if (typeof args.id === 'number' && Number.isInteger(args.id) && args.id > 0) {
+          row = await env.DB
+            .prepare('SELECT id, order_code, slug FROM payment_links WHERE id = ? LIMIT 1')
+            .bind(args.id)
+            .first<{ id: number; order_code: string; slug: string }>();
+        } else if (typeof args.order_code === 'string' && args.order_code.trim()) {
+          const code = args.order_code.trim();
+          row = await env.DB
+            .prepare('SELECT id, order_code, slug FROM payment_links WHERE UPPER(order_code) = UPPER(?) OR LOWER(slug) = LOWER(?) LIMIT 1')
+            .bind(code, code)
+            .first<{ id: number; order_code: string; slug: string }>();
+        } else {
+          return { result: toolErr('Cần truyền id hoặc order_code của Payment Link cần xoá') };
+        }
+        if (!row) {
+          return { result: toolErr('Không tìm thấy Link thanh toán để xoá') };
+        }
+        await env.DB.prepare('DELETE FROM payment_links WHERE id = ?').bind(row.id).run();
+        return {
+          result: toolOk({
+            deleted: true,
+            id: Number(row.id),
+            order_code: String(row.order_code),
+            slug: String(row.slug),
+          }),
+        };
       }
 
       case 'upsert_bank_account': {
@@ -1330,6 +1689,294 @@ async function executeMcpTool(
         };
       }
 
+      case 'configure_receipt_style': {
+        const nextStyleDraft: Record<string, unknown> = { ...settings.receipt_style };
+        let styleTouched = false;
+
+        if (args.template !== undefined) {
+          const tpl = String(args.template).trim();
+          if (!(RECEIPT_TEMPLATE_IDS as readonly string[]).includes(tpl)) {
+            return { result: toolErr(`Mẫu hoá đơn không hợp lệ. Chọn 1 trong: ${RECEIPT_TEMPLATE_IDS.join(', ')}`) };
+          }
+          nextStyleDraft.template = tpl;
+          styleTouched = true;
+        }
+        if (args.accent_color !== undefined) {
+          const hex = String(args.accent_color).trim();
+          if (!/^#[0-9a-fA-F]{6}$/.test(hex)) {
+            return { result: toolErr('accent_color phải là mã màu hex 6 ký tự dạng #RRGGBB (VD: #1d4ed8)') };
+          }
+          nextStyleDraft.accent_color = hex.toLowerCase();
+          styleTouched = true;
+        }
+        if (args.font_style !== undefined) {
+          const fs = String(args.font_style).trim();
+          if (!VALID_RECEIPT_FONTS.has(fs as ReceiptFontStyle)) {
+            return { result: toolErr('font_style phải là sans, mono hoặc serif') };
+          }
+          nextStyleDraft.font_style = fs;
+          styleTouched = true;
+        }
+        if (args.header_align !== undefined) {
+          const ha = String(args.header_align).trim();
+          if (!VALID_HEADER_ALIGNS.has(ha as 'auto' | 'center' | 'left')) {
+            return { result: toolErr('header_align phải là auto, center hoặc left') };
+          }
+          nextStyleDraft.header_align = ha;
+          styleTouched = true;
+        }
+        if (args.divider_style !== undefined) {
+          const ds = String(args.divider_style).trim();
+          if (!VALID_DIVIDERS.has(ds as 'auto' | ReceiptDividerStyle)) {
+            return { result: toolErr('divider_style phải là auto, dashed, dotted, solid, double hoặc ornament') };
+          }
+          nextStyleDraft.divider_style = ds;
+          styleTouched = true;
+        }
+        if (args.show_logo !== undefined) {
+          nextStyleDraft.show_logo = Boolean(args.show_logo);
+          styleTouched = true;
+        }
+        if (args.logo_shape !== undefined) {
+          const ls = String(args.logo_shape).trim();
+          if (!VALID_LOGO_SHAPES.has(ls as ReceiptLogoShape)) {
+            return { result: toolErr('logo_shape phải là rounded, circle hoặc square') };
+          }
+          nextStyleDraft.logo_shape = ls;
+          styleTouched = true;
+        }
+        if (args.logo_size !== undefined) {
+          const sz = Number(args.logo_size);
+          if (!Number.isFinite(sz) || sz < 28 || sz > 96) {
+            return { result: toolErr('logo_size phải nằm trong khoảng 28 đến 96') };
+          }
+          nextStyleDraft.logo_size = Math.round(sz);
+          styleTouched = true;
+        }
+        if (args.custom_tagline !== undefined) {
+          nextStyleDraft.custom_tagline = String(args.custom_tagline);
+          styleTouched = true;
+        }
+        if (args.stamp_label !== undefined) {
+          nextStyleDraft.stamp_label = String(args.stamp_label);
+          styleTouched = true;
+        }
+
+        const patch: Partial<AppSettings> = {};
+        if (styleTouched) {
+          patch.receipt_style = sanitizeReceiptStyle(nextStyleDraft);
+        }
+        if (args.receipt_footer !== undefined) {
+          patch.receipt_footer = String(args.receipt_footer);
+        }
+        if (args.bill_prefix !== undefined) {
+          patch.bill_prefix = String(args.bill_prefix);
+        }
+        if (args.bill_seq_mode !== undefined) {
+          const mode = String(args.bill_seq_mode).trim();
+          if (!VALID_BILL_SEQ_MODES.has(mode as BillSeqMode)) {
+            return { result: toolErr('bill_seq_mode phải là date_random, counter hoặc random') };
+          }
+          patch.bill_seq_mode = mode as BillSeqMode;
+        }
+        if (args.bill_next_seq !== undefined) {
+          patch.bill_next_seq = Number(args.bill_next_seq);
+        }
+        if (args.clear_logo === true) {
+          patch.receipt_logo = '';
+        }
+
+        const updated = await updateSettings(env.DB, patch, env);
+        return { result: toolOk(toPublicMcpSettings(updated)) };
+      }
+
+      case 'configure_alerts_and_security': {
+        const patch: Partial<AppSettings> = {};
+        if (args.telegram_enabled !== undefined) patch.telegram_enabled = Boolean(args.telegram_enabled);
+        if (args.telegram_bot_token !== undefined) patch.telegram_bot_token = String(args.telegram_bot_token);
+        if (args.telegram_chat_id !== undefined) patch.telegram_chat_id = String(args.telegram_chat_id);
+        if (args.ai_fallback_enabled !== undefined) patch.ai_fallback_enabled = Boolean(args.ai_fallback_enabled);
+        if (args.ai_model !== undefined) patch.ai_model = String(args.ai_model);
+        if (args.strict_email_whitelist !== undefined) {
+          patch.strict_email_whitelist = Boolean(args.strict_email_whitelist);
+        }
+        if (args.inbound_email_address !== undefined) {
+          patch.inbound_email_address = String(args.inbound_email_address);
+        }
+        if (args.email_backup_forward_to !== undefined) {
+          patch.email_backup_forward_to = String(args.email_backup_forward_to);
+        }
+        if (args.staff_viewer_enabled !== undefined) {
+          patch.staff_viewer_enabled = Boolean(args.staff_viewer_enabled);
+        }
+        if (args.staff_allowed_banks !== undefined) {
+          if (!Array.isArray(args.staff_allowed_banks)) {
+            return { result: toolErr('staff_allowed_banks phải là mảng mã ngân hàng') };
+          }
+          patch.staff_allowed_banks = args.staff_allowed_banks.map((b) => String(b).trim().toUpperCase()).filter(Boolean);
+        }
+
+        const rawSenders = Array.isArray(args.senders)
+          ? args.senders
+          : Array.isArray(args.allowed_email_senders)
+            ? args.allowed_email_senders
+            : null;
+        if (args.senders_action !== undefined && rawSenders === null) {
+          return { result: toolErr('Cần truyền mảng senders (hoặc allowed_email_senders) khi dùng senders_action') };
+        }
+        if (rawSenders !== null) {
+          const action = typeof args.senders_action === 'string' ? args.senders_action.trim() : 'replace';
+          const normalized = rawSenders.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+          if (action === 'add') {
+            patch.allowed_email_senders = Array.from(new Set([...settings.allowed_email_senders, ...normalized]));
+          } else if (action === 'remove') {
+            const removeSet = new Set(normalized);
+            patch.allowed_email_senders = settings.allowed_email_senders.filter(
+              (s) => !removeSet.has(s.trim().toLowerCase()),
+            );
+          } else if (action === 'replace') {
+            patch.allowed_email_senders = Array.from(new Set(normalized));
+          } else {
+            return { result: toolErr('senders_action phải là replace, add hoặc remove') };
+          }
+        }
+
+        const updated = await updateSettings(env.DB, patch, env);
+        return { result: toolOk(toPublicMcpSettings(updated)) };
+      }
+
+      case 'manage_halftone_presets': {
+        const action = typeof args.action === 'string' ? args.action.trim() : '';
+        if (action === 'list') {
+          return {
+            result: toolOk({
+              action: 'list',
+              count: settings.halftone_presets.length,
+              presets: settings.halftone_presets.map(summarizeHalftonePreset),
+            }),
+          };
+        }
+        if (action === 'create_procedural') {
+          if (args.fg !== undefined && !parseHexRgb(String(args.fg))) {
+            return { result: toolErr('Màu fg phải là mã hex hợp lệ (VD: #0f172a)') };
+          }
+          if (args.bg !== undefined && !parseHexRgb(String(args.bg))) {
+            return { result: toolErr('Màu bg phải là mã hex hợp lệ (VD: #ffffff)') };
+          }
+          const gridW =
+            typeof args.grid_w === 'number' && Number.isFinite(args.grid_w)
+              ? Math.max(63, Math.min(270, Math.floor(args.grid_w)))
+              : CANONICAL_HALFTONE_GRID_W;
+          const dither = normalizeDitherMethod(typeof args.dither === 'string' ? args.dither : undefined);
+          const contrast =
+            typeof args.contrast === 'number' && Number.isFinite(args.contrast)
+              ? Math.max(0.2, Math.min(3.0, args.contrast))
+              : 1.25;
+          const brightness =
+            typeof args.brightness === 'number' && Number.isFinite(args.brightness)
+              ? Math.max(-0.8, Math.min(0.8, args.brightness))
+              : 0;
+          const colorMode = normalizeColorMode(typeof args.color_mode === 'string' ? args.color_mode : undefined);
+          const bits = buildDefaultHalftoneArtGrid(gridW, { dither, contrast, brightness });
+          const bitsPack = packDarkBits(bits);
+          const rawId = typeof args.preset_id === 'string' ? args.preset_id.trim() : '';
+          const presetId = rawId || `ht_${Date.now().toString(36)}_${Math.floor(100 + Math.random() * 900)}`;
+          const sanitized = sanitizeHalftonePreset({
+            preset_id: presetId,
+            name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : presetId,
+            grid_w: gridW,
+            dither,
+            contrast,
+            brightness,
+            color_mode: colorMode,
+            fg: typeof args.fg === 'string' && args.fg.trim() ? args.fg.trim() : '#0f172a',
+            bg: typeof args.bg === 'string' && args.bg.trim() ? args.bg.trim() : '#ffffff',
+            bits_pack: bitsPack,
+            created_at: new Date().toISOString(),
+          });
+          if (!sanitized) {
+            return { result: toolErr('Thông số Halftone Preset không hợp lệ (preset_id chỉ gồm chữ, số, _ hoặc -)') };
+          }
+          const nextList = [
+            sanitized,
+            ...settings.halftone_presets.filter((p) => p.preset_id !== sanitized.preset_id),
+          ].slice(0, 20);
+          const updated = await updateSettings(env.DB, { halftone_presets: nextList }, env);
+          return {
+            result: toolOk({
+              action: 'create_procedural',
+              preset: summarizeHalftonePreset(sanitized),
+              presets: updated.halftone_presets.map(summarizeHalftonePreset),
+            }),
+          };
+        }
+        if (action === 'delete') {
+          const targetId = typeof args.preset_id === 'string' ? args.preset_id.trim() : '';
+          if (!targetId) {
+            return { result: toolErr('Cần truyền preset_id muốn xoá') };
+          }
+          const exists = settings.halftone_presets.some((p) => p.preset_id === targetId);
+          if (!exists) {
+            return { result: toolErr(`Không tìm thấy mẫu Halftone "${targetId}"`) };
+          }
+          const nextList = settings.halftone_presets.filter((p) => p.preset_id !== targetId);
+          const updated = await updateSettings(env.DB, { halftone_presets: nextList }, env);
+          return {
+            result: toolOk({
+              action: 'delete',
+              deleted_preset_id: targetId,
+              presets: updated.halftone_presets.map(summarizeHalftonePreset),
+            }),
+          };
+        }
+        return { result: toolErr('action phải là list, create_procedural hoặc delete') };
+      }
+
+      case 'list_inbound_events': {
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit)
+            ? Math.min(100, Math.max(1, Math.floor(args.limit)))
+            : 20;
+        const status = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : undefined;
+        const channel = typeof args.channel === 'string' && args.channel.trim() ? args.channel.trim() : undefined;
+        const rows = await listInboundEvents(env.DB, { status, channel, limit, includePayload: true });
+        const events = rows.map((ev) => {
+          const mail = parseStoredMail(ev.payload_json);
+          const confirmation =
+            mail && (mail.confirmation_code || mail.confirmation_link || mail.requested_by)
+              ? {
+                  confirmation_code: mail.confirmation_code,
+                  confirmation_link: mail.confirmation_link,
+                  requested_by: mail.requested_by,
+                }
+              : null;
+          const summary = mail?.text ? mail.text.slice(0, 240) : ev.preview || null;
+          return {
+            id: ev.id,
+            channel: ev.channel,
+            external_event_id: ev.external_event_id,
+            status: ev.status,
+            sender: ev.sender,
+            recipient: ev.recipient,
+            subject: ev.subject,
+            preview: ev.preview,
+            summary,
+            has_body: ev.has_body ?? Boolean(ev.payload_json && ev.payload_json.length > 2),
+            confirmation,
+            error_message: ev.error_message,
+            transaction_id: ev.transaction_id,
+            received_at: ev.received_at,
+            processed_at: ev.processed_at,
+          };
+        });
+        return {
+          result: toolOk({
+            count: events.length,
+            events,
+          }),
+        };
+      }
+
       default:
         return { unknownTool: true as const };
     }
@@ -1363,6 +2010,26 @@ async function readMcpResource(uri: string, env: Env, settings: AppSettings) {
       );
     case 'pay://catalog/items':
       return JSON.stringify(await loadMergedCatalog(settings, env.ALLOW_LOCAL_WEBHOOKS === 'true'), null, 2);
+    case 'pay://receipt/templates':
+      return JSON.stringify(
+        {
+          receipt_templates: RECEIPT_TEMPLATES_META,
+          qr_studio_templates: QR_STUDIO_TEMPLATES_META,
+          enums: {
+            receipt_template_ids: RECEIPT_TEMPLATE_IDS,
+            font_styles: ['sans', 'mono', 'serif'],
+            header_aligns: ['auto', 'center', 'left'],
+            divider_styles: ['auto', 'dashed', 'dotted', 'solid', 'double', 'ornament'],
+            logo_shapes: ['rounded', 'circle', 'square'],
+            logo_size_range: { min: 28, max: 96 },
+            bill_seq_modes: ['date_random', 'counter', 'random'],
+            halftone_dither_methods: ['floyd', 'atkinson', 'bayer', 'threshold'],
+            halftone_color_modes: ['custom', 'bank', 'photo'],
+          },
+        },
+        null,
+        2,
+      );
     default:
       return null;
   }
@@ -1425,6 +2092,23 @@ function buildMcpPrompt(name: string, args: Record<string, unknown>) {
             content: {
               type: 'text',
               text: `Hãy làm theo 3 bước sau bằng Pay Personal MCP:\n1. Gọi configure_catalog_api với ${targetUrl ? `url="${targetUrl}", ` : ''}save=false để đọc detected_array_paths, sample_keys và raw_sample.\n2. Quan sát dữ liệu gốc để suy luận đúng đường dẫn (items_path, name_path, price_path, sku_path, category_path, unit_path và price_multiplier nếu giá lưu theo nghìn đồng).\n3. Gọi lại configure_catalog_api với mapping vừa suy luận và save=true để lưu vào D1, sau đó báo lại danh sách sản phẩm mẫu đã đọc được bằng tiếng Việt.`,
+            },
+          },
+        ],
+      };
+    }
+    case 'cau-hinh-cua-hang-tron-goi': {
+      const shopName = typeof args.shop_name === 'string' && args.shop_name.trim() ? args.shop_name.trim() : '';
+      const bizType = typeof args.business_type === 'string' && args.business_type.trim() ? args.business_type.trim() : '';
+      const hint = [shopName ? `tên "${shopName}"` : '', bizType ? `loại hình "${bizType}"` : ''].filter(Boolean).join(', ');
+      return {
+        description: 'Hướng dẫn AI kiểm tra hiện trạng và cấu hình toàn diện cửa hàng Pay Personal',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Hãy kiểm tra và cấu hình trọn gói cửa hàng Pay Personal giúp tôi${hint ? ` (${hint})` : ''} theo 5 bước:\n1. Đọc hiện trạng bằng get_shop_settings, list_bank_accounts, get_product_catalog, list_inbound_events và tài nguyên pay://receipt/templates.\n2. Báo ngắn gọn những gì đã có và hỏi hoặc cập nhật ngay thông tin cửa hàng (update_shop_settings) + tài khoản ngân hàng mặc định (upsert_bank_account).\n3. Đề xuất & lưu mẫu hoá đơn phù hợp (configure_receipt_style), kèm mẫu QR quầy hoặc Halftone nghệ thuật (manage_halftone_presets + generate_vietqr).\n4. Nhập hoặc chuẩn hoá bảng giá món/dịch vụ (manage_product_catalog / configure_catalog_api) nếu tôi cung cấp.\n5. Rà soát cảnh báo Telegram, Workers AI, whitelist email & quyền thu ngân (configure_alerts_and_security) và kiểm tra xem có email xác nhận chuyển tiếp Gmail (forward_confirmation) hay email lỗi nào trong list_inbound_events không.`,
             },
           },
         ],
