@@ -1,5 +1,9 @@
 const encoder = new TextEncoder();
 
+const PBKDF2_MIN_ITERATIONS = 10_000;
+const PBKDF2_MAX_ITERATIONS = 500_000;
+const PBKDF2_DEFAULT_ITERATIONS = 100_000;
+
 function toHex(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   let out = '';
@@ -7,6 +11,77 @@ function toHex(buffer: ArrayBuffer | Uint8Array): string {
     out += bytes[i].toString(16).padStart(2, '0');
   }
   return out;
+}
+
+function fromHex(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+async function derivePbkdf2Hex(password: string, salt: Uint8Array, iterations: number): Promise<string> {
+  const keyMaterial = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, [
+    'deriveBits',
+  ]);
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return toHex(derived);
+}
+
+/**
+ * Hash a password using Web Crypto PBKDF2-HMAC-SHA256 with a 16-byte random salt.
+ */
+export async function hashPasswordPbkdf2(
+  password: string,
+  iterations = PBKDF2_DEFAULT_ITERATIONS,
+): Promise<string> {
+  if (typeof password !== 'string' || !password) {
+    throw new Error('Password must not be empty');
+  }
+  const safeIter = Math.floor(iterations);
+  if (!Number.isFinite(safeIter) || safeIter < PBKDF2_MIN_ITERATIONS || safeIter > PBKDF2_MAX_ITERATIONS) {
+    throw new Error(`PBKDF2 iterations must be between ${PBKDF2_MIN_ITERATIONS} and ${PBKDF2_MAX_ITERATIONS}`);
+  }
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const hashHex = await derivePbkdf2Hex(password, salt, safeIter);
+  return `pbkdf2$${safeIter}$${toHex(salt)}$${hashHex}`;
+}
+
+/**
+ * Verify a plaintext password against a stored `pbkdf2$<iter>$<saltHex>$<hashHex>` hash.
+ */
+export async function verifyPasswordPbkdf2(password: string, stored: string): Promise<boolean> {
+  if (typeof password !== 'string' || !password || typeof stored !== 'string') {
+    return false;
+  }
+  const match = /^pbkdf2\$(\d+)\$([0-9a-f]{32})\$([0-9a-f]{64})$/i.exec(stored.trim());
+  if (!match) return false;
+  const iterations = Number(match[1]);
+  if (
+    !Number.isSafeInteger(iterations) ||
+    iterations < PBKDF2_MIN_ITERATIONS ||
+    iterations > PBKDF2_MAX_ITERATIONS
+  ) {
+    return false;
+  }
+  try {
+    const salt = fromHex(match[2].toLowerCase());
+    const computedHex = await derivePbkdf2Hex(password, salt, iterations);
+    return timingSafeEqualStr(computedHex, match[3].toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 function toBase64Url(str: string): string {
@@ -92,44 +167,89 @@ export async function verifyWebhookSignature(
   return timingSafeEqualStr(cleanedSig, expectedRaw);
 }
 
-export async function signAdminSession(secret: string, ttlSeconds = 7 * 24 * 3600): Promise<string> {
+export interface AdminSessionMeta {
+  jti?: string;
+  email?: string;
+  method?: 'password' | 'google';
+}
+
+export interface DecodedAdminSession {
+  valid: boolean;
+  jti?: string;
+  email?: string;
+  method?: 'password' | 'google';
+  exp?: number;
+}
+
+export async function signAdminSession(
+  secret: string,
+  ttlSeconds = 7 * 24 * 3600,
+  meta?: AdminSessionMeta,
+): Promise<string> {
   if (!secret || !secret.trim()) {
     throw new Error('Session secret must not be empty');
   }
   const now = Math.floor(Date.now() / 1000);
-  const payload = JSON.stringify({
+  const payloadObj: Record<string, unknown> = {
     sub: 'owner',
     iat: now,
     exp: now + ttlSeconds,
-  });
-  const encodedPayload = toBase64Url(payload);
+  };
+  if (meta?.jti) payloadObj.jti = meta.jti;
+  if (meta?.email) payloadObj.email = meta.email;
+  if (meta?.method) payloadObj.method = meta.method;
+
+  const encodedPayload = toBase64Url(JSON.stringify(payloadObj));
   const sig = await hmacSha256Hex(`session:${secret}`, encodedPayload);
   return `${encodedPayload}.${sig}`;
+}
+
+export async function verifyAdminSessionDecoded(
+  token: string | null | undefined,
+  secret: string | undefined,
+): Promise<DecodedAdminSession> {
+  if (!token || !secret || !secret.trim()) return { valid: false };
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return { valid: false };
+  const encodedPayload = token.slice(0, dotIdx);
+  const suppliedSig = token.slice(dotIdx + 1);
+  if (!/^[0-9a-f]{64}$/.test(suppliedSig)) return { valid: false };
+
+  const expectedSig = await hmacSha256Hex(`session:${secret}`, encodedPayload);
+  if (!(await timingSafeEqualStr(suppliedSig, expectedSig))) {
+    return { valid: false };
+  }
+
+  try {
+    const parsed = JSON.parse(fromBase64Url(encodedPayload)) as {
+      sub?: unknown;
+      exp?: unknown;
+      jti?: unknown;
+      email?: unknown;
+      method?: unknown;
+    };
+    const now = Math.floor(Date.now() / 1000);
+    if (parsed.sub !== 'owner' || typeof parsed.exp !== 'number' || parsed.exp <= now) {
+      return { valid: false };
+    }
+    return {
+      valid: true,
+      exp: parsed.exp,
+      ...(typeof parsed.jti === 'string' && parsed.jti ? { jti: parsed.jti } : {}),
+      ...(typeof parsed.email === 'string' && parsed.email ? { email: parsed.email } : {}),
+      ...(parsed.method === 'password' || parsed.method === 'google' ? { method: parsed.method } : {}),
+    };
+  } catch {
+    return { valid: false };
+  }
 }
 
 export async function verifyAdminSession(
   token: string | null | undefined,
   secret: string | undefined,
 ): Promise<boolean> {
-  if (!token || !secret || !secret.trim()) return false;
-  const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0) return false;
-  const encodedPayload = token.slice(0, dotIdx);
-  const suppliedSig = token.slice(dotIdx + 1);
-  if (!/^[0-9a-f]{64}$/.test(suppliedSig)) return false;
-
-  const expectedSig = await hmacSha256Hex(`session:${secret}`, encodedPayload);
-  if (!(await timingSafeEqualStr(suppliedSig, expectedSig))) {
-    return false;
-  }
-
-  try {
-    const parsed = JSON.parse(fromBase64Url(encodedPayload)) as { sub?: string; exp?: number };
-    const now = Math.floor(Date.now() / 1000);
-    return parsed.sub === 'owner' && typeof parsed.exp === 'number' && parsed.exp > now;
-  } catch {
-    return false;
-  }
+  const decoded = await verifyAdminSessionDecoded(token, secret);
+  return decoded.valid;
 }
 
 export function generateRandomSecret(prefix = '', byteCount = 16): string {

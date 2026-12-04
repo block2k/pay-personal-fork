@@ -1,13 +1,16 @@
 import type { Env } from './env';
 
-interface AccessJwk extends JsonWebKey {
+export interface AccessJwk extends JsonWebKey {
   kid?: string;
   use?: string;
   alg?: string;
 }
 
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
+const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const GOOGLE_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 const jwksCache = new Map<string, { fetchedAt: number; keys: AccessJwk[] }>();
+let googleJwksCache: { fetchedAt: number; keys: AccessJwk[] } | null = null;
 
 export function normalizeTeamDomain(raw: string): string {
   const cleaned = raw
@@ -59,6 +62,164 @@ async function fetchAccessJwks(teamHost: string): Promise<AccessJwk[]> {
   const keys = Array.isArray(data.keys) ? data.keys : [];
   jwksCache.set(teamHost, { fetchedAt: Date.now(), keys });
   return keys;
+}
+
+async function verifyRs256JwtSignature(
+  parts: string[],
+  candidateKeys: AccessJwk[],
+): Promise<boolean> {
+  if (candidateKeys.length === 0) return false;
+  const signedBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  const sigBytes = decodeBase64UrlBytes(parts[2]);
+
+  for (const jwk of candidateKeys) {
+    if (jwk.alg && jwk.alg !== 'RS256') continue;
+    try {
+      const cryptoKey = await crypto.subtle.importKey(
+        'jwk',
+        jwk,
+        { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+        false,
+        ['verify'],
+      );
+      const valid = await crypto.subtle.verify(
+        'RSASSA-PKCS1-v1_5',
+        cryptoKey,
+        sigBytes,
+        signedBytes,
+      );
+      if (valid) return true;
+    } catch {
+      // try next matching key
+    }
+  }
+  return false;
+}
+
+async function fetchGoogleJwks(
+  forceRefresh: boolean,
+  fetchFn: typeof fetch,
+): Promise<{ keys: AccessJwk[]; fromCache: boolean }> {
+  if (!forceRefresh && googleJwksCache && Date.now() - googleJwksCache.fetchedAt < GOOGLE_JWKS_CACHE_TTL_MS) {
+    return { keys: googleJwksCache.keys, fromCache: true };
+  }
+  const resp = await fetchFn(GOOGLE_JWKS_URL, {
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!resp.ok) {
+    throw new Error(`Google certs HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as { keys?: AccessJwk[] };
+  const keys = Array.isArray(data.keys) ? data.keys : [];
+  googleJwksCache = { fetchedAt: Date.now(), keys };
+  return { keys, fromCache: false };
+}
+
+/**
+ * Verify a Google Sign-In ID token (RS256) against Google's JWK set and expected client ID.
+ */
+export async function verifyGoogleIdToken(params: {
+  idToken: string;
+  expectedClientId: string;
+  jwksOverride?: AccessJwk[];
+  fetchFn?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  email?: string;
+  name?: string;
+  picture?: string;
+  sub?: string;
+  error?: string;
+}> {
+  const token = (params.idToken || '').trim();
+  const expectedAud = (params.expectedClientId || '').trim();
+  if (!token || token.length > 8192 || !expectedAud) {
+    return { ok: false, error: 'Thiếu Google ID token hoặc Client ID' };
+  }
+
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    return { ok: false, error: 'Google ID token không đúng định dạng JWT' };
+  }
+
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(parts[0]);
+  const payload = decodeBase64UrlJson<{
+    iss?: unknown;
+    aud?: unknown;
+    exp?: unknown;
+    iat?: unknown;
+    email?: unknown;
+    email_verified?: unknown;
+    name?: unknown;
+    picture?: unknown;
+    sub?: unknown;
+  }>(parts[1]);
+
+  if (!header || !payload || header.alg !== 'RS256') {
+    return { ok: false, error: 'Google ID token không sử dụng thuật toán RS256 hợp lệ' };
+  }
+
+  if (payload.iss !== 'https://accounts.google.com' && payload.iss !== 'accounts.google.com') {
+    return { ok: false, error: 'Google ID token có issuer không hợp lệ' };
+  }
+
+  if (typeof payload.aud !== 'string' || payload.aud !== expectedAud) {
+    return { ok: false, error: 'Google ID token không khớp Client ID' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    return { ok: false, error: 'Google ID token đã hết hạn' };
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    return { ok: false, error: 'Google ID token có thời gian phát hành không hợp lệ' };
+  }
+  if (payload.email_verified !== true) {
+    return { ok: false, error: 'Tài khoản Google chưa xác minh email' };
+  }
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return { ok: false, error: 'Google ID token không chứa địa chỉ email hợp lệ' };
+  }
+
+  let keys: AccessJwk[];
+  if (params.jwksOverride) {
+    keys = params.jwksOverride;
+  } else {
+    const fetchFn = params.fetchFn ?? fetch;
+    try {
+      const first = await fetchGoogleJwks(false, fetchFn);
+      keys = first.keys;
+      if (
+        header.kid &&
+        first.fromCache &&
+        !keys.some((k) => k.kid === header.kid && k.kty === 'RSA')
+      ) {
+        const refreshed = await fetchGoogleJwks(true, fetchFn);
+        keys = refreshed.keys;
+      }
+    } catch {
+      return { ok: false, error: 'Không thể tải khoá công khai từ Google OAuth' };
+    }
+  }
+
+  const candidateKeys = header.kid
+    ? keys.filter((k) => k.kid === header.kid && k.kty === 'RSA')
+    : keys.filter((k) => k.kty === 'RSA');
+
+  if (!(await verifyRs256JwtSignature(parts, candidateKeys))) {
+    return { ok: false, error: 'Chữ ký Google ID token không hợp lệ' };
+  }
+
+  return {
+    ok: true,
+    email,
+    ...(typeof payload.name === 'string' && payload.name.trim() ? { name: payload.name.trim() } : {}),
+    ...(typeof payload.picture === 'string' && payload.picture.trim()
+      ? { picture: payload.picture.trim() }
+      : {}),
+    ...(typeof payload.sub === 'string' && payload.sub.trim() ? { sub: payload.sub.trim() } : {}),
+  };
 }
 
 export async function verifyCloudflareAccessJwt(
@@ -120,32 +281,9 @@ export async function verifyCloudflareAccessJwt(
   const candidateKeys = header.kid
     ? keys.filter((k) => k.kid === header.kid && k.kty === 'RSA')
     : keys.filter((k) => k.kty === 'RSA');
-  if (candidateKeys.length === 0) return { ok: false };
 
-  const signedBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-  const sigBytes = decodeBase64UrlBytes(parts[2]);
-
-  for (const jwk of candidateKeys) {
-    try {
-      const cryptoKey = await crypto.subtle.importKey(
-        'jwk',
-        jwk,
-        { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-        false,
-        ['verify'],
-      );
-      const valid = await crypto.subtle.verify(
-        'RSASSA-PKCS1-v1_5',
-        cryptoKey,
-        sigBytes,
-        signedBytes,
-      );
-      if (valid) {
-        return { ok: true, email: typeof payload.email === 'string' ? payload.email : undefined };
-      }
-    } catch {
-      // try next matching key
-    }
+  if (await verifyRs256JwtSignature(parts, candidateKeys)) {
+    return { ok: true, email: typeof payload.email === 'string' ? payload.email : undefined };
   }
 
   return { ok: false };
@@ -202,4 +340,8 @@ export async function verifyTurnstileToken(params: {
 
 export function clearAccessJwksCache(): void {
   jwksCache.clear();
+}
+
+export function clearGoogleJwksCache(): void {
+  googleJwksCache = null;
 }

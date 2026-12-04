@@ -273,6 +273,33 @@ export interface ReceiptStyleConfig {
   stamp_label: string;
 }
 
+export type AdminAuthMethod = 'password' | 'google' | 'cf_access';
+export type AdminPasswordSource = 'env' | 'custom' | 'generated';
+export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
+
+export interface AdminSessionRecord {
+  id: number;
+  session_id: string;
+  auth_method: AdminAuthMethod;
+  user_email: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  created_at: string;
+  last_used_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface McpOauthClientRecord {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string[];
+  token_endpoint_auth_method: 'none' | 'client_secret_post' | 'client_secret_basic';
+  active_tokens: number;
+  last_used_at: string | null;
+  created_at: string;
+}
+
 export interface AppSettings {
   ingest_api_key: string;
   ingest_hmac_secret: string;
@@ -306,6 +333,10 @@ export interface AppSettings {
   mcp_enabled: boolean;
   mcp_allow_write: boolean;
   mcp_api_key: string;
+  mcp_disabled_groups: McpToolGroupId[];
+  google_auth_enabled: boolean;
+  google_client_id: string;
+  admin_allowed_emails: string[];
   inbound_email_address: string;
   email_backup_forward_to: string;
 }

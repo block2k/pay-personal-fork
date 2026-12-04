@@ -14,6 +14,8 @@ export interface Env {
   TURNSTILE_SECRET_KEY?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
+  GOOGLE_CLIENT_ID?: string;
+  ADMIN_ALLOWED_EMAILS?: string;
   GOOGLE_TTS_API_KEY?: string;
   CF_API_TOKEN?: string;
   WORKER_NAME?: string;

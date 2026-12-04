@@ -1,5 +1,8 @@
 import type {
   AccountBalanceSummary,
+  AdminAuthMethod,
+  AdminPasswordSource,
+  AdminSessionRecord,
   AppSettings,
   BankAccountRecord,
   BillSeqMode,
@@ -7,6 +10,8 @@ import type {
   DashboardSummary,
   HalftonePreset,
   InboundEventRecord,
+  McpOauthClientRecord,
+  McpToolGroupId,
   OrderLineItem,
   PaymentLinkRecord,
   PaymentLinkStatus,
@@ -26,7 +31,13 @@ import {
   sanitizeReceiptLogoDataUrl,
   sanitizeReceiptStyle,
 } from '../shared/catalog';
-import { generateRandomSecret, sha256Hex } from './crypto';
+import {
+  generateRandomSecret,
+  hashPasswordPbkdf2,
+  sha256Hex,
+  timingSafeEqualStr,
+  verifyPasswordPbkdf2,
+} from './crypto';
 import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
 
@@ -188,6 +199,20 @@ const BOOTSTRAP_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_expires ON mcp_oauth_codes(expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_active ON mcp_oauth_tokens(revoked_at, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS admin_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL UNIQUE,
+    session_token_hash TEXT NOT NULL UNIQUE,
+    auth_method TEXT NOT NULL DEFAULT 'password',
+    user_email TEXT,
+    ip_address TEXT,
+    user_agent TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_sessions_active ON admin_sessions(revoked_at, expires_at)`,
 ];
 
 const LOGIN_WINDOW_SEC = 15 * 60;
@@ -406,9 +431,38 @@ export async function getOrCreateInternalSessionSecret(db: D1Database): Promise<
 
 export interface RuntimeSecrets {
   adminPassword: string;
+  adminPasswordHash: string | null;
+  passwordSource: AdminPasswordSource;
   sessionSecret: string;
   adminPasswordGenerated: boolean;
   adminPasswordClaimed: boolean;
+}
+
+const VALID_MCP_TOOL_GROUPS = new Set<McpToolGroupId>(['ledger', 'pos_qr', 'studio', 'ops']);
+const ADMIN_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function normalizeEmailItems(raw: unknown): { valid: string[]; invalid: string[] } {
+  const list = Array.isArray(raw)
+    ? raw.map((item) => String(item))
+    : typeof raw === 'string'
+      ? raw.split(/[\s,;]+/)
+      : [];
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const item of list) {
+    const clean = item.trim().toLowerCase();
+    if (!clean) continue;
+    if (!ADMIN_EMAIL_REGEX.test(clean)) {
+      invalid.push(clean);
+      continue;
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      valid.push(clean);
+    }
+  }
+  return { valid, invalid };
 }
 
 async function readOrCreateSetting(db: D1Database, key: string, create: () => string): Promise<string> {
@@ -432,7 +486,7 @@ export async function markGeneratedAdminPasswordClaimed(db: D1Database): Promise
     .run();
 }
 
-/** Admin password and session key: env when set, otherwise generated once and kept in D1 (bound to pass digest). */
+/** Admin password and session key: env -> custom PBKDF2 hash -> generated once in D1. */
 export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<RuntimeSecrets> {
   await ensureSchema(db);
   const envAdmin = env.ADMIN_PASSWORD?.trim() || '';
@@ -442,9 +496,28 @@ export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<R
     const passDigest = await sha256Hex(`admin-pass-bind:${envAdmin}`);
     return {
       adminPassword: envAdmin,
+      adminPasswordHash: null,
+      passwordSource: 'env',
       sessionSecret: `${baseSecret}:${passDigest}`,
       adminPasswordGenerated: false,
       adminPasswordClaimed: false,
+    };
+  }
+
+  const customHashRow = await db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .bind('admin_password_hash')
+    .first<string>('value');
+  const customHash = customHashRow?.trim() || '';
+  if (customHash) {
+    const passDigest = await sha256Hex(`admin-pass-bind:${customHash}`);
+    return {
+      adminPassword: '__custom_hash__',
+      adminPasswordHash: customHash,
+      passwordSource: 'custom',
+      sessionSecret: `${baseSecret}:${passDigest}`,
+      adminPasswordGenerated: false,
+      adminPasswordClaimed: true,
     };
   }
 
@@ -458,10 +531,73 @@ export async function resolveRuntimeSecrets(db: D1Database, env: Env): Promise<R
   const passDigest = await sha256Hex(`admin-pass-bind:${adminPassword}`);
   return {
     adminPassword,
+    adminPasswordHash: null,
+    passwordSource: 'generated',
     sessionSecret: `${baseSecret}:${passDigest}`,
     adminPasswordGenerated: true,
     adminPasswordClaimed: claimedRow === 'true',
   };
+}
+
+export async function verifyAdminPasswordInput(
+  supplied: string,
+  secrets: RuntimeSecrets,
+): Promise<boolean> {
+  if (typeof supplied !== 'string' || !supplied) return false;
+  if (secrets.passwordSource === 'custom' && secrets.adminPasswordHash) {
+    return verifyPasswordPbkdf2(supplied, secrets.adminPasswordHash);
+  }
+  if (!secrets.adminPassword || secrets.adminPassword === '__custom_hash__') {
+    return false;
+  }
+  return timingSafeEqualStr(supplied, secrets.adminPassword);
+}
+
+export async function updateCustomAdminPassword(
+  db: D1Database,
+  env: Env,
+  newPassword: string,
+): Promise<void> {
+  await ensureSchema(db);
+  if (env.ADMIN_PASSWORD?.trim()) {
+    throw new Error('Mật khẩu quản trị đang được khoá bởi biến môi trường ADMIN_PASSWORD');
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    throw new Error('Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự');
+  }
+  const hash = await hashPasswordPbkdf2(newPassword);
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(
+        'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      )
+      .bind('admin_password_hash', hash, now),
+    db
+      .prepare(
+        'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      )
+      .bind('generated_admin_password_claimed', 'true', now),
+    db.prepare('DELETE FROM settings WHERE key = ?').bind('generated_admin_password'),
+  ]);
+}
+
+export function resolveAllowedAdminEmails(settings: AppSettings, env: Env): string[] {
+  const fromSettings = normalizeEmailItems(settings.admin_allowed_emails).valid;
+  const fromEnv = normalizeEmailItems(env.ADMIN_ALLOWED_EMAILS || '').valid;
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const email of [...fromSettings, ...fromEnv]) {
+    if (!seen.has(email)) {
+      seen.add(email);
+      merged.push(email);
+    }
+  }
+  return merged;
+}
+
+export function resolveGoogleClientId(settings: AppSettings, env: Env): string {
+  return settings.google_client_id.trim() || env.GOOGLE_CLIENT_ID?.trim() || '';
 }
 
 export async function getSettings(db: D1Database, env: Env): Promise<AppSettings> {
@@ -573,6 +709,18 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
   const halftonePresets = map.has('halftone_presets')
     ? parseHalftonePresets(map.get('halftone_presets'))
     : [];
+  const mcpDisabledGroups = map.has('mcp_disabled_groups')
+    ? Array.from(
+        new Set(
+          parseJsonArray(map.get('mcp_disabled_groups')).filter((g): g is McpToolGroupId =>
+            VALID_MCP_TOOL_GROUPS.has(g as McpToolGroupId),
+          ),
+        ),
+      )
+    : [];
+  const adminAllowedEmails = map.has('admin_allowed_emails')
+    ? normalizeEmailItems(parseJsonArray(map.get('admin_allowed_emails'))).valid
+    : [];
 
   return {
     ingest_api_key: apiKey,
@@ -613,6 +761,10 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     mcp_enabled: map.has('mcp_enabled') ? map.get('mcp_enabled') === 'true' : true,
     mcp_allow_write: map.has('mcp_allow_write') ? map.get('mcp_allow_write') === 'true' : true,
     mcp_api_key: mcpApiKey,
+    mcp_disabled_groups: mcpDisabledGroups,
+    google_auth_enabled: map.get('google_auth_enabled') === 'true',
+    google_client_id: (map.get('google_client_id') ?? '').trim(),
+    admin_allowed_emails: adminAllowedEmails,
     inbound_email_address: map.get('inbound_email_address') ?? '',
     email_backup_forward_to: map.get('email_backup_forward_to') ?? '',
   };
@@ -820,6 +972,47 @@ export async function updateSettings(
       throw new Error('Khoá MCP API Key phải có ít nhất 16 ký tự');
     }
     entries.push(['mcp_api_key', patch.mcp_api_key.trim()]);
+  }
+  if (patch.mcp_disabled_groups !== undefined) {
+    if (!Array.isArray(patch.mcp_disabled_groups)) {
+      throw new Error('Danh sách nhóm công cụ MCP bị tắt phải là một mảng');
+    }
+    const cleanGroups: McpToolGroupId[] = [];
+    const seenGroups = new Set<McpToolGroupId>();
+    for (const rawGroup of patch.mcp_disabled_groups) {
+      const group = String(rawGroup).trim() as McpToolGroupId;
+      if (!VALID_MCP_TOOL_GROUPS.has(group)) {
+        throw new Error(`Nhóm công cụ MCP không hợp lệ: ${group}`);
+      }
+      if (!seenGroups.has(group)) {
+        seenGroups.add(group);
+        cleanGroups.push(group);
+      }
+    }
+    entries.push(['mcp_disabled_groups', JSON.stringify(cleanGroups)]);
+  }
+  if (patch.google_auth_enabled !== undefined) {
+    entries.push(['google_auth_enabled', patch.google_auth_enabled ? 'true' : 'false']);
+  }
+  if (patch.google_client_id !== undefined) {
+    if (typeof patch.google_client_id !== 'string') {
+      throw new Error('Google Client ID không hợp lệ');
+    }
+    const cleanClientId = patch.google_client_id.trim();
+    if (cleanClientId && (cleanClientId.length > 256 || /[\s\u0000-\u001f\u007f]/.test(cleanClientId))) {
+      throw new Error('Google Client ID không hợp lệ');
+    }
+    entries.push(['google_client_id', cleanClientId]);
+  }
+  if (patch.admin_allowed_emails !== undefined) {
+    if (!Array.isArray(patch.admin_allowed_emails)) {
+      throw new Error('Danh sách email quản trị được phép phải là một mảng');
+    }
+    const { valid, invalid } = normalizeEmailItems(patch.admin_allowed_emails);
+    if (invalid.length > 0) {
+      throw new Error(`Email quản trị không hợp lệ: ${invalid[0]}`);
+    }
+    entries.push(['admin_allowed_emails', JSON.stringify(valid.slice(0, 50))]);
   }
   let nextInboundEmail: string | undefined;
   let nextBackupForward: string | undefined;
@@ -1835,6 +2028,324 @@ export async function revokeMcpOauthSession(db: D1Database, id: number): Promise
     .bind(nowIso, id)
     .run();
   return Number(res.meta.changes || 0) > 0;
+}
+
+function mapAdminSessionRow(
+  row: Record<string, unknown>,
+  currentSessionId?: string | null,
+): AdminSessionRecord {
+  const sessionId = String(row.session_id || '');
+  const rawMethod = String(row.auth_method || 'password');
+  const authMethod: AdminAuthMethod =
+    rawMethod === 'google' || rawMethod === 'cf_access' ? rawMethod : 'password';
+  return {
+    id: Number(row.id),
+    session_id: sessionId,
+    auth_method: authMethod,
+    user_email: row.user_email ? String(row.user_email) : null,
+    ip_address: row.ip_address ? String(row.ip_address) : null,
+    user_agent: row.user_agent ? String(row.user_agent) : null,
+    created_at: String(row.created_at || ''),
+    last_used_at: String(row.last_used_at || ''),
+    expires_at: String(row.expires_at || ''),
+    is_current: Boolean(currentSessionId && sessionId === currentSessionId),
+  };
+}
+
+export async function createAdminSessionRecord(
+  db: D1Database,
+  input: {
+    sessionId: string;
+    rawToken: string;
+    authMethod: AdminAuthMethod;
+    userEmail?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    ttlSeconds?: number;
+    expiresAt?: string;
+  },
+): Promise<AdminSessionRecord> {
+  await ensureSchema(db);
+  const sessionId = input.sessionId.trim();
+  if (!sessionId || !input.rawToken) {
+    throw new Error('sessionId và rawToken không được rỗng');
+  }
+  const tokenHash = await sha256Hex(input.rawToken);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const ttl = input.ttlSeconds ?? 7 * 24 * 3600;
+  const expiresAt = input.expiresAt ?? new Date(now.getTime() + ttl * 1000).toISOString();
+  const userEmail = input.userEmail ? input.userEmail.trim().toLowerCase().slice(0, 160) : null;
+  const ipAddress = input.ipAddress ? input.ipAddress.trim().slice(0, 128) : null;
+  const userAgent = input.userAgent ? input.userAgent.trim().slice(0, 512) : null;
+
+  const res = await db
+    .prepare(
+      `INSERT INTO admin_sessions (
+        session_id, session_token_hash, auth_method, user_email, ip_address, user_agent,
+        created_at, last_used_at, expires_at, revoked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    )
+    .bind(
+      sessionId,
+      tokenHash,
+      input.authMethod,
+      userEmail,
+      ipAddress,
+      userAgent,
+      nowIso,
+      nowIso,
+      expiresAt,
+    )
+    .run();
+
+  return {
+    id: Number(res.meta.last_row_id || 0),
+    session_id: sessionId,
+    auth_method: input.authMethod,
+    user_email: userEmail,
+    ip_address: ipAddress,
+    user_agent: userAgent,
+    created_at: nowIso,
+    last_used_at: nowIso,
+    expires_at: expiresAt,
+    is_current: true,
+  };
+}
+
+export async function validateTrackedAdminSession(
+  db: D1Database,
+  sessionId: string,
+  rawToken: string,
+): Promise<boolean> {
+  await ensureSchema(db);
+  const cleanId = (sessionId || '').trim();
+  if (!cleanId || !rawToken) return false;
+  const tokenHash = await sha256Hex(rawToken);
+  const nowIso = new Date().toISOString();
+  const row = await db
+    .prepare(
+      `SELECT id FROM admin_sessions
+       WHERE session_id = ? AND session_token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+       LIMIT 1`,
+    )
+    .bind(cleanId, tokenHash, nowIso)
+    .first<{ id: number }>();
+  return Boolean(row);
+}
+
+export async function touchAdminSession(db: D1Database, sessionId: string): Promise<void> {
+  await ensureSchema(db);
+  const cleanId = (sessionId || '').trim();
+  if (!cleanId) return;
+  await db
+    .prepare('UPDATE admin_sessions SET last_used_at = ? WHERE session_id = ? AND revoked_at IS NULL')
+    .bind(new Date().toISOString(), cleanId)
+    .run();
+}
+
+export async function listActiveAdminSessions(
+  db: D1Database,
+  currentSessionId?: string | null,
+): Promise<AdminSessionRecord[]> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  const { results } = await db
+    .prepare(
+      `SELECT id, session_id, auth_method, user_email, ip_address, user_agent, created_at, last_used_at, expires_at
+       FROM admin_sessions
+       WHERE revoked_at IS NULL AND expires_at > ?
+       ORDER BY last_used_at DESC, id DESC`,
+    )
+    .bind(nowIso)
+    .all<Record<string, unknown>>();
+  return results.map((row) => mapAdminSessionRow(row, currentSessionId));
+}
+
+export async function revokeAdminSessionById(db: D1Database, id: number): Promise<boolean> {
+  await ensureSchema(db);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare('UPDATE admin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+    .bind(nowIso, id)
+    .run();
+  return Number(res.meta.changes || 0) > 0;
+}
+
+export async function revokeAdminSessionBySessionId(db: D1Database, sessionId: string): Promise<boolean> {
+  await ensureSchema(db);
+  const cleanId = (sessionId || '').trim();
+  if (!cleanId) return false;
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare('UPDATE admin_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL')
+    .bind(nowIso, cleanId)
+    .run();
+  return Number(res.meta.changes || 0) > 0;
+}
+
+export async function revokeOtherAdminSessions(
+  db: D1Database,
+  keepSessionId?: string | null,
+): Promise<number> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  const keep = (keepSessionId || '').trim();
+  const res = keep
+    ? await db
+        .prepare('UPDATE admin_sessions SET revoked_at = ? WHERE revoked_at IS NULL AND session_id != ?')
+        .bind(nowIso, keep)
+        .run()
+    : await db
+        .prepare('UPDATE admin_sessions SET revoked_at = ? WHERE revoked_at IS NULL')
+        .bind(nowIso)
+        .run();
+  return Number(res.meta.changes || 0);
+}
+
+const VALID_OAUTH_CLIENT_AUTH_METHODS = new Set<McpOauthClientRecord['token_endpoint_auth_method']>([
+  'none',
+  'client_secret_post',
+  'client_secret_basic',
+]);
+
+function normalizeManualOauthRedirectUri(rawUri: string): string {
+  const trimmed = String(rawUri || '').trim();
+  if (!trimmed || trimmed.length > 512 || trimmed.includes('#') || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error('redirect_uri không hợp lệ');
+  }
+  if (trimmed === 'https://chatgpt.com/aip/*' || trimmed === 'https://chat.openai.com/aip/*') {
+    return trimmed;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('redirect_uri không đúng định dạng URL');
+  }
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new Error('redirect_uri không được chứa thông tin đăng nhập hoặc fragment');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+  if (parsed.protocol === 'https:') {
+    assertAllowedWebhookUrl(trimmed, false);
+    return parsed.toString();
+  }
+  if (parsed.protocol === 'http:' && isLoopback) {
+    return parsed.toString();
+  }
+  throw new Error('redirect_uri chỉ hỗ trợ https:// công khai hoặc http://127.0.0.1 / http://localhost');
+}
+
+export async function listMcpOauthClients(db: D1Database): Promise<McpOauthClientRecord[]> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  const { results } = await db
+    .prepare(
+      `SELECT
+         c.client_id,
+         c.client_name,
+         c.redirect_uris_json,
+         c.token_endpoint_auth_method,
+         c.created_at,
+         COUNT(t.id) AS active_tokens,
+         MAX(t.last_used_at) AS last_used_at
+       FROM mcp_oauth_clients c
+       LEFT JOIN mcp_oauth_tokens t
+         ON t.client_id = c.client_id AND t.revoked_at IS NULL AND t.expires_at > ?
+       GROUP BY c.client_id, c.client_name, c.redirect_uris_json, c.token_endpoint_auth_method, c.created_at
+       ORDER BY c.created_at DESC`,
+    )
+    .bind(nowIso)
+    .all<Record<string, unknown>>();
+
+  return results.map((r) => {
+    const rawMethod = String(r.token_endpoint_auth_method || 'none');
+    const authMethod: McpOauthClientRecord['token_endpoint_auth_method'] = VALID_OAUTH_CLIENT_AUTH_METHODS.has(
+      rawMethod as McpOauthClientRecord['token_endpoint_auth_method'],
+    )
+      ? (rawMethod as McpOauthClientRecord['token_endpoint_auth_method'])
+      : 'none';
+    return {
+      client_id: String(r.client_id || ''),
+      client_name: String(r.client_name || ''),
+      redirect_uris: parseJsonArray(r.redirect_uris_json),
+      token_endpoint_auth_method: authMethod,
+      active_tokens: Number(r.active_tokens || 0),
+      last_used_at: r.last_used_at ? String(r.last_used_at) : null,
+      created_at: String(r.created_at || ''),
+    };
+  });
+}
+
+export async function createManualMcpOauthClient(
+  db: D1Database,
+  input: {
+    client_name: string;
+    redirect_uris: string[];
+    token_endpoint_auth_method?: McpOauthClientRecord['token_endpoint_auth_method'];
+  },
+): Promise<{ client: McpOauthClientRecord; clientSecret?: string }> {
+  await ensureSchema(db);
+  const clientName = String(input.client_name || '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, 100);
+  if (!clientName) {
+    throw new Error('Tên OAuth Client không được để trống');
+  }
+  if (!Array.isArray(input.redirect_uris) || input.redirect_uris.length === 0 || input.redirect_uris.length > 20) {
+    throw new Error('Danh sách redirect_uris phải có từ 1 đến 20 đường dẫn hợp lệ');
+  }
+  const cleanUris = Array.from(new Set(input.redirect_uris.map(normalizeManualOauthRedirectUri)));
+  const authMethod = input.token_endpoint_auth_method ?? 'none';
+  if (!VALID_OAUTH_CLIENT_AUTH_METHODS.has(authMethod)) {
+    throw new Error('token_endpoint_auth_method không hợp lệ');
+  }
+
+  const clientId = generateRandomSecret('mcp_cli_', 12);
+  const clientSecret = authMethod === 'none' ? undefined : generateRandomSecret('mcp_sec_', 24);
+  const clientSecretHash = clientSecret ? await sha256Hex(clientSecret) : null;
+  const createdAt = new Date().toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO mcp_oauth_clients (
+        client_id, client_secret_hash, client_name, redirect_uris_json, token_endpoint_auth_method, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(clientId, clientSecretHash, clientName, JSON.stringify(cleanUris), authMethod, createdAt)
+    .run();
+
+  return {
+    client: {
+      client_id: clientId,
+      client_name: clientName,
+      redirect_uris: cleanUris,
+      token_endpoint_auth_method: authMethod,
+      active_tokens: 0,
+      last_used_at: null,
+      created_at: createdAt,
+    },
+    ...(clientSecret ? { clientSecret } : {}),
+  };
+}
+
+export async function deleteMcpOauthClient(db: D1Database, clientId: string): Promise<boolean> {
+  await ensureSchema(db);
+  const cleanId = (clientId || '').trim();
+  if (!cleanId) return false;
+  const nowIso = new Date().toISOString();
+  const [delClient] = await db.batch([
+    db.prepare('DELETE FROM mcp_oauth_clients WHERE client_id = ?').bind(cleanId),
+    db
+      .prepare('UPDATE mcp_oauth_tokens SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL')
+      .bind(nowIso, cleanId),
+    db.prepare('DELETE FROM mcp_oauth_codes WHERE client_id = ?').bind(cleanId),
+  ]);
+  return Number(delClient.meta.changes || 0) > 0;
 }
 
 export { mapDeliveryRow, mapTransactionRow, mapWebhookRow };
