@@ -5,11 +5,16 @@ import {
   Eye,
   EyeOff,
   Image as ImageIcon,
+  KeyRound,
   Landmark,
+  Laptop,
+  Lock,
+  LogOut,
   Palette,
   Play,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Save,
@@ -26,7 +31,6 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  AppSettings,
   BankAccountRecord,
   BillSeqMode,
   CatalogFieldMapping,
@@ -62,7 +66,13 @@ import {
 } from '../receipt-templates';
 import { formatVND } from '../../shared/vietqr';
 import { amountToVietnameseWords, buildTransactionTtsPrompt } from '../../shared/vn-speech';
-import { api } from '../api';
+import {
+  api,
+  type AdminAuthMethod,
+  type AdminPasswordSource,
+  type AdminSessionRecord,
+  type AppSettingsWithOtter,
+} from '../api';
 import {
   getVietnameseVoices,
   playTingTingSound,
@@ -91,10 +101,62 @@ const AI_MODEL_OPTIONS = [
 
 const DEFAULT_QR_TAGS = ['THANH TOAN', 'BAN 01', 'BAN 02', 'MANG VE'];
 
+function summarizeUserAgent(ua: string | null): string {
+  if (!ua || !ua.trim()) return 'Trình duyệt không rõ';
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /OPR\//i.test(ua) || /Opera/i.test(ua)
+      ? 'Opera'
+      : /Chrome\//i.test(ua) && !/Chromium/i.test(ua)
+        ? 'Chrome'
+        : /Firefox\//i.test(ua)
+          ? 'Firefox'
+          : /Safari\//i.test(ua) && !/Chrome/i.test(ua)
+            ? 'Safari'
+            : /curl\//i.test(ua)
+              ? 'cURL'
+              : 'Trình duyệt khác';
+  const os = /iPhone/i.test(ua)
+    ? 'iPhone'
+    : /iPad/i.test(ua)
+      ? 'iPad'
+      : /Android/i.test(ua)
+        ? 'Android'
+        : /Windows/i.test(ua)
+          ? 'Windows'
+          : /Mac OS X|Macintosh/i.test(ua)
+            ? 'macOS'
+            : /Linux/i.test(ua)
+              ? 'Linux'
+              : 'Thiết bị khác';
+  return `${browser} · ${os}`;
+}
+
+function formatSessionTime(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('vi-VN', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function authMethodLabel(method: AdminAuthMethod | null | undefined): string {
+  if (method === 'google') return 'Google';
+  if (method === 'cf_access') return 'Cloudflare Access';
+  return 'Mật khẩu quản trị';
+}
+
 export function SettingsView({
   refreshTrigger = 0,
   edgeCapabilities,
   accessEmail,
+  authMethod = null,
+  userEmail = null,
+  passwordSource,
   initialSection = 'accounts',
   onSettingsSaved,
   onNavigate,
@@ -102,6 +164,9 @@ export function SettingsView({
   refreshTrigger?: number;
   edgeCapabilities?: EdgeCapabilities;
   accessEmail?: string | null;
+  authMethod?: AdminAuthMethod | null;
+  userEmail?: string | null;
+  passwordSource?: AdminPasswordSource;
   initialSection?: SettingsSection;
   onSettingsSaved?: () => void;
   onNavigate?: (tab: string) => void;
@@ -113,7 +178,7 @@ export function SettingsView({
   }, [initialSection]);
 
   // D1 Settings state
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [settings, setSettings] = useState<AppSettingsWithOtter | null>(null);
   const [shopName, setShopName] = useState('');
   const [shopPhone, setShopPhone] = useState('');
   const [shopAddress, setShopAddress] = useState('');
@@ -206,9 +271,24 @@ export function SettingsView({
   const [confirmRotate, setConfirmRotate] = useState<'api_key' | 'hmac' | 'staff_token' | null>(null);
   const [rotating, setRotating] = useState(false);
 
+  // Admin auth, Google Sign-In & Active Sessions state
+  const [googleAuthEnabled, setGoogleAuthEnabled] = useState(false);
+  const [googleClientId, setGoogleClientId] = useState('');
+  const [adminAllowedEmailsText, setAdminAllowedEmailsText] = useState('');
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [showAdminPwFields, setShowAdminPwFields] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState('');
+  const [adminSessions, setAdminSessions] = useState<AdminSessionRecord[]>([]);
+  const [loadingAdminSessions, setLoadingAdminSessions] = useState(false);
+  const [revokingAdminSessionId, setRevokingAdminSessionId] = useState<number | null>(null);
+  const [revokingOtherSessions, setRevokingOtherSessions] = useState(false);
+
   const { notify } = useToast();
 
-  const applyLoaded = (s: AppSettings) => {
+  const applyLoaded = (s: AppSettingsWithOtter) => {
     setSettings(s);
     setShopName(s.shop_name || '');
     setShopPhone(s.shop_phone || '');
@@ -237,6 +317,9 @@ export function SettingsView({
     setReceiptStyle(s.receipt_style || DEFAULT_RECEIPT_STYLE);
     setReceiptLogo(s.receipt_logo || '');
     setActivePresetEmblem(null);
+    setGoogleAuthEnabled(Boolean(s.google_auth_enabled));
+    setGoogleClientId(s.google_client_id || '');
+    setAdminAllowedEmailsText(Array.isArray(s.admin_allowed_emails) ? s.admin_allowed_emails.join('\n') : '');
   };
 
   const load = useCallback(async () => {
@@ -255,9 +338,27 @@ export function SettingsView({
     }
   }, [notify]);
 
+  const loadAdminSessions = useCallback(async () => {
+    setLoadingAdminSessions(true);
+    try {
+      const res = await api.listAdminSessions();
+      setAdminSessions(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      setAdminSessions([]);
+    } finally {
+      setLoadingAdminSessions(false);
+    }
+  }, []);
+
   useEffect(() => {
     void load();
   }, [load, refreshTrigger]);
+
+  useEffect(() => {
+    if (subTab === 'security') {
+      void loadAdminSessions();
+    }
+  }, [subTab, loadAdminSessions, refreshTrigger]);
 
   useEffect(() => {
     const syncVoice = (e: Event) => {
@@ -289,6 +390,15 @@ export function SettingsView({
     [allowedSendersText],
   );
 
+  const parsedAdminAllowedEmails = useMemo(
+    () =>
+      adminAllowedEmailsText
+        .split(/\r?\n|,/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    [adminAllowedEmailsText],
+  );
+
   const isDirty = useMemo(() => {
     if (!settings) return false;
     return (
@@ -317,7 +427,10 @@ export function SettingsView({
       staffViewerEnabled !== settings.staff_viewer_enabled ||
       staffAllowedBanks.join(',') !== (settings.staff_allowed_banks || []).join(',') ||
       receiptLogo !== (settings.receipt_logo || '') ||
-      JSON.stringify(receiptStyle) !== JSON.stringify(settings.receipt_style || DEFAULT_RECEIPT_STYLE)
+      JSON.stringify(receiptStyle) !== JSON.stringify(settings.receipt_style || DEFAULT_RECEIPT_STYLE) ||
+      googleAuthEnabled !== Boolean(settings.google_auth_enabled) ||
+      googleClientId.trim() !== (settings.google_client_id || '') ||
+      parsedAdminAllowedEmails.join('\n') !== (settings.admin_allowed_emails || []).join('\n')
     );
   }, [
     settings,
@@ -346,6 +459,9 @@ export function SettingsView({
     staffAllowedBanks,
     receiptLogo,
     receiptStyle,
+    googleAuthEnabled,
+    googleClientId,
+    parsedAdminAllowedEmails,
   ]);
 
   const addQrTag = () => {
@@ -590,6 +706,9 @@ export function SettingsView({
         ai_model: aiModel.trim(),
         staff_viewer_enabled: staffViewerEnabled,
         staff_allowed_banks: staffAllowedBanks,
+        google_auth_enabled: googleAuthEnabled,
+        google_client_id: googleClientId.trim(),
+        admin_allowed_emails: parsedAdminAllowedEmails,
       });
       applyLoaded(res.data);
       onSettingsSaved?.();
@@ -738,6 +857,64 @@ export function SettingsView({
       notify(err instanceof Error ? err.message : 'Lỗi kết nối Telegram', 'error');
     } finally {
       setTestingTele(false);
+    }
+  };
+
+  const handleChangePassword = async () => {
+    setPasswordError('');
+    if (!currentPasswordInput) {
+      setPasswordError('Vui lòng nhập mật khẩu hiện tại.');
+      return;
+    }
+    if (newPasswordInput.length < 8 || newPasswordInput.length > 128) {
+      setPasswordError('Mật khẩu mới cần dài từ 8 đến 128 ký tự.');
+      return;
+    }
+    if (newPasswordInput !== confirmPasswordInput) {
+      setPasswordError('Mật khẩu xác nhận không khớp với mật khẩu mới.');
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      await api.changePassword(currentPasswordInput, newPasswordInput);
+      setCurrentPasswordInput('');
+      setNewPasswordInput('');
+      setConfirmPasswordInput('');
+      notify('Đã đổi mật khẩu quản trị và làm mới phiên hiện tại');
+      onSettingsSaved?.();
+      void loadAdminSessions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể đổi mật khẩu quản trị';
+      setPasswordError(msg);
+      notify(msg, 'error');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const handleRevokeAdminSession = async (id: number) => {
+    setRevokingAdminSessionId(id);
+    try {
+      await api.revokeAdminSession(id);
+      notify('Đã thu hồi phiên đăng nhập thiết bị');
+      await loadAdminSessions();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể thu hồi phiên đăng nhập', 'error');
+    } finally {
+      setRevokingAdminSessionId(null);
+    }
+  };
+
+  const handleRevokeOtherAdminSessions = async () => {
+    setRevokingOtherSessions(true);
+    try {
+      await api.revokeOtherAdminSessions();
+      notify('Đã đăng xuất toàn bộ các thiết bị khác');
+      await loadAdminSessions();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể đăng xuất các thiết bị khác', 'error');
+    } finally {
+      setRevokingOtherSessions(false);
     }
   };
 
@@ -2658,6 +2835,327 @@ export function SettingsView({
 
         {subTab === 'security' && (
           <>
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2>Tài khoản Quản trị &amp; Đăng nhập Google</h2>
+                  <p className="panel-sub">
+                    Đổi mật khẩu quản trị (lưu dạng băm PBKDF2 trong D1) và bật đăng nhập nhanh bằng tài khoản Google được cấp phép.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className={authMethod === 'google' || authMethod === 'cf_access' ? 'badge badge-success' : 'badge badge-brand'}>
+                    Đang đăng nhập: {authMethodLabel(authMethod)}
+                  </span>
+                  {(userEmail || accessEmail) && (
+                    <span className="badge badge-neutral mono">{userEmail || accessEmail}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div
+                  className="flat-well"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    padding: '11px 14px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                    <Lock size={16} style={{ flexShrink: 0, color: 'var(--brand-ink)' }} aria-hidden="true" />
+                    <div style={{ fontSize: '13px' }}>
+                      <strong>Nguồn mật khẩu quản trị: </strong>
+                      {passwordSource === 'env' ? (
+                        <span>Biến môi trường <code className="mono">ADMIN_PASSWORD</code> (đã khoá chỉnh sửa trên web)</span>
+                      ) : passwordSource === 'custom' ? (
+                        <span>Mật khẩu tuỳ chỉnh (PBKDF2 SHA-256 trong D1)</span>
+                      ) : (
+                        <span>Mật khẩu khởi tạo tự động (có thể đổi sang mật khẩu riêng bên dưới)</span>
+                      )}
+                    </div>
+                  </div>
+                  <span className={passwordSource === 'env' ? 'badge badge-neutral' : 'badge badge-success'}>
+                    {passwordSource === 'env' ? 'Khoá bởi env' : passwordSource === 'custom' ? 'PBKDF2' : 'Khởi tạo'}
+                  </span>
+                </div>
+
+                {passwordSource === 'env' ? (
+                  <div className="notice notice-info" style={{ marginBottom: 0 }}>
+                    <span style={{ fontSize: '13px', lineHeight: 1.5 }}>
+                      Mật khẩu đang được cố định bởi secret <code className="mono">ADMIN_PASSWORD</code> trên máy chủ Cloudflare Workers. Để đổi hoặc mở khoá đổi mật khẩu trên web, hãy xoá hoặc cập nhật secret qua <code className="mono">wrangler secret</code>.
+                    </span>
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: '13.5px', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <KeyRound size={15} aria-hidden="true" />
+                        <span>Đổi mật khẩu quản trị</span>
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setShowAdminPwFields((v) => !v)}
+                      >
+                        {showAdminPwFields ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                        <span>{showAdminPwFields ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}</span>
+                      </button>
+                    </div>
+
+                    <div className="form-grid-3">
+                      <label className="field">
+                        <span className="field-label">Mật khẩu hiện tại</span>
+                        <input
+                          type={showAdminPwFields ? 'text' : 'password'}
+                          className="input"
+                          autoComplete="current-password"
+                          placeholder="Nhập mật khẩu đang dùng..."
+                          value={currentPasswordInput}
+                          onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleChangePassword();
+                            }
+                          }}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Mật khẩu mới (tối thiểu 8 ký tự)</span>
+                        <input
+                          type={showAdminPwFields ? 'text' : 'password'}
+                          className="input"
+                          autoComplete="new-password"
+                          placeholder="Tối thiểu 8 ký tự..."
+                          value={newPasswordInput}
+                          onChange={(e) => setNewPasswordInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleChangePassword();
+                            }
+                          }}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Xác nhận mật khẩu mới</span>
+                        <input
+                          type={showAdminPwFields ? 'text' : 'password'}
+                          className="input"
+                          autoComplete="new-password"
+                          placeholder="Nhập lại mật khẩu mới..."
+                          value={confirmPasswordInput}
+                          onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleChangePassword();
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    {passwordError && (
+                      <div role="alert" className="notice notice-danger" style={{ marginBottom: 0, padding: '9px 12px' }}>
+                        <span style={{ fontSize: '13px', fontWeight: 500 }}>{passwordError}</span>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                      <span className="field-hint">
+                        Sau khi đổi mật khẩu, phiên đang mở được giữ lại và các thiết bị khác sẽ tự động đăng xuất.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={changingPassword || !currentPasswordInput || !newPasswordInput || !confirmPasswordInput}
+                        onClick={() => void handleChangePassword()}
+                      >
+                        <KeyRound size={14} aria-hidden="true" />
+                        <span>{changingPassword ? 'Đang cập nhật...' : 'Đổi mật khẩu quản trị'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <hr className="section-divider" />
+
+                <label className="switch-row" style={{ cursor: 'pointer' }}>
+                  <div className="switch-copy">
+                    <strong>Bật đăng nhập bằng Google (Google Identity Services)</strong>
+                    <span>Cho phép mở trang quản trị bằng tài khoản Google có email thuộc danh sách cho phép bên dưới.</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={googleAuthEnabled}
+                    onChange={(e) => setGoogleAuthEnabled(e.target.checked)}
+                  />
+                </label>
+
+                <div className="form-grid">
+                  <label className="field">
+                    <span className="field-label">Google OAuth Client ID</span>
+                    <input
+                      className="input mono"
+                      placeholder="1234567890-abc....apps.googleusercontent.com"
+                      value={googleClientId}
+                      onChange={(e) => setGoogleClientId(e.target.value)}
+                    />
+                    <span className="field-hint">
+                      Có thể bỏ trống nếu đã cấu hình qua biến môi trường <code className="mono">GOOGLE_CLIENT_ID</code>.
+                    </span>
+                  </label>
+
+                  <label className="field">
+                    <span className="field-label">
+                      Email quản trị được phép đăng nhập ({parsedAdminAllowedEmails.length} email)
+                    </span>
+                    <textarea
+                      className="textarea mono"
+                      rows={3}
+                      placeholder={'ban@gmail.com\nquanly@cuahang.vn'}
+                      value={adminAllowedEmailsText}
+                      onChange={(e) => setAdminAllowedEmailsText(e.target.value)}
+                    />
+                    <span className="field-hint">
+                      Mỗi dòng 1 email hoặc ngăn cách bằng dấu phẩy (tự ghép cùng <code className="mono">ADMIN_ALLOWED_EMAILS</code> nếu có).
+                    </span>
+                  </label>
+                </div>
+
+                <details className="raw-details">
+                  <summary>
+                    <span>Hướng dẫn lấy Google OAuth Client ID (không cần Redirect URI)</span>
+                  </summary>
+                  <div className="raw-details-body" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.6 }}>
+                    <ol style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                      <li>Mở Google Cloud Console &rarr; <strong>APIs &amp; Services &rarr; Credentials</strong> &rarr; <strong>Create Credentials &rarr; OAuth client ID</strong> (loại <strong>Web application</strong>).</li>
+                      <li>
+                        Tại mục <strong>Authorized JavaScript origins</strong>, thêm domain hiện tại:{' '}
+                        <code className="mono">{typeof window !== 'undefined' ? window.location.origin : 'https://your-domain'}</code>.
+                      </li>
+                      <li>
+                        Không cần điền Authorized redirect URIs vì Pay Personal xác thực trực tiếp bằng <strong>Google ID Token (RS256 JWKS)</strong> ngay trên trang đăng nhập.
+                      </li>
+                      <li>Dán Client ID và thêm ít nhất 1 email vào danh sách cho phép, rồi bấm <strong>Lưu cài đặt</strong> bên dưới.</li>
+                    </ol>
+                  </div>
+                </details>
+              </div>
+            </section>
+
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2>Thiết bị đang đăng nhập ({adminSessions.length})</h2>
+                  <p className="panel-sub">
+                    Theo dõi các phiên trình duyệt đang có quyền quản trị và thu hồi ngay thiết bị lạ hoặc không còn sử dụng.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={loadingAdminSessions}
+                    onClick={() => void loadAdminSessions()}
+                  >
+                    <RefreshCw size={13} className={loadingAdminSessions ? 'spin-icon' : ''} aria-hidden="true" />
+                    <span>Làm mới</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={revokingOtherSessions || adminSessions.filter((s) => !s.is_current).length === 0}
+                    onClick={() => void handleRevokeOtherAdminSessions()}
+                  >
+                    <LogOut size={13} aria-hidden="true" />
+                    <span>{revokingOtherSessions ? 'Đang đăng xuất...' : 'Đăng xuất mọi thiết bị khác'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="panel-body">
+                {adminSessions.length === 0 ? (
+                  <div className="empty-state" style={{ padding: '22px 14px' }}>
+                    <div className="empty-state-icon" aria-hidden="true">
+                      <Laptop size={18} />
+                    </div>
+                    <h3>Chưa ghi nhận phiên đăng nhập nào</h3>
+                    <p style={{ marginBottom: 0 }}>
+                      {loadingAdminSessions
+                        ? 'Đang tải danh sách thiết bị đang hoạt động...'
+                        : 'Các phiên đăng nhập bằng mật khẩu hoặc Google sẽ hiển thị tại đây để bạn kiểm soát và thu hồi bất kỳ lúc nào.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Thiết bị / Trình duyệt</th>
+                          <th>Phương thức</th>
+                          <th>Địa chỉ IP</th>
+                          <th>Hoạt động gần nhất</th>
+                          <th className="align-right">Thao tác</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {adminSessions.map((session) => {
+                          const isRevoking = revokingAdminSessionId === session.id;
+                          return (
+                            <tr key={session.id}>
+                              <td>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                  <strong title={session.user_agent || undefined}>
+                                    {summarizeUserAgent(session.user_agent)}
+                                  </strong>
+                                  {session.is_current && (
+                                    <span className="badge badge-success">Thiết bị này</span>
+                                  )}
+                                </div>
+                                {session.user_email && (
+                                  <div className="mono" style={{ fontSize: '12px', color: 'var(--ink-muted)', marginTop: 2 }}>
+                                    {session.user_email}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <span className={session.auth_method === 'google' ? 'badge badge-success' : 'badge badge-brand'}>
+                                  {authMethodLabel(session.auth_method)}
+                                </span>
+                              </td>
+                              <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                                {session.ip_address || '—'}
+                              </td>
+                              <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                                {formatSessionTime(session.last_used_at)}
+                              </td>
+                              <td className="align-right">
+                                <button
+                                  type="button"
+                                  className="btn btn-danger btn-sm"
+                                  disabled={isRevoking}
+                                  onClick={() => void handleRevokeAdminSession(session.id)}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" />
+                                  <span>{isRevoking ? 'Đang thu hồi...' : 'Thu hồi'}</span>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </section>
+
             <section className="panel">
               <div className="panel-header">
                 <div>

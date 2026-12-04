@@ -32,6 +32,29 @@ declare global {
       reset: (widgetId?: string) => void;
       remove: (widgetId?: string) => void;
     };
+    google?: {
+      accounts?: {
+        id?: {
+          initialize: (opts: {
+            client_id: string;
+            callback: (response: { credential?: string }) => void;
+            auto_select?: boolean;
+          }) => void;
+          renderButton: (
+            parent: HTMLElement,
+            options: {
+              theme?: 'outline' | 'filled_blue' | 'filled_black';
+              size?: 'large' | 'medium' | 'small';
+              text?: 'signin_with' | 'signup_with' | 'continue_with' | 'signin';
+              shape?: 'rectangular' | 'pill' | 'circle' | 'square';
+              width?: number;
+              locale?: string;
+            },
+          ) => void;
+          cancel?: () => void;
+        };
+      };
+    };
   }
 }
 
@@ -40,6 +63,8 @@ interface LoginViewProps {
   passwordConfigured: boolean;
   turnstileSiteKey?: string | null;
   generatedPassword?: string | null;
+  googleAuthEnabled?: boolean;
+  googleClientId?: string | null;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   onSuccess: () => void;
@@ -50,6 +75,8 @@ export function LoginView({
   passwordConfigured,
   turnstileSiteKey,
   generatedPassword = null,
+  googleAuthEnabled = false,
+  googleClientId = null,
   theme = 'light',
   onToggleTheme,
   onSuccess,
@@ -58,10 +85,23 @@ export function LoginView({
   const [showPassword, setShowPassword] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [loading, setLoading] = useState(false);
+  const [googleReady, setGoogleReady] = useState(false);
   const [error, setError] = useState('');
   const widgetContainerRef = useRef<HTMLDivElement>(null);
   const widgetIdRef = useRef<string | undefined>(undefined);
+  const googleBtnRef = useRef<HTMLDivElement>(null);
+  const turnstileTokenRef = useRef(turnstileToken);
+  const turnstileSiteKeyRef = useRef(turnstileSiteKey);
+  const onSuccessRef = useRef(onSuccess);
   const { notify } = useToast();
+  const notifyRef = useRef(notify);
+
+  turnstileTokenRef.current = turnstileToken;
+  turnstileSiteKeyRef.current = turnstileSiteKey;
+  onSuccessRef.current = onSuccess;
+  notifyRef.current = notify;
+
+  const canUseGoogle = Boolean(googleAuthEnabled && googleClientId && googleClientId.trim());
 
   useEffect(() => {
     if (generatedPassword) {
@@ -116,6 +156,102 @@ export function LoginView({
       }
     };
   }, [turnstileSiteKey, theme]);
+
+  useEffect(() => {
+    const clientId = googleClientId?.trim() || '';
+    if (!googleAuthEnabled || !clientId) {
+      setGoogleReady(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const handleGoogleCredential = async (response: { credential?: string }) => {
+      const credential = response?.credential?.trim() || '';
+      if (!credential) {
+        setError('Không nhận được mã xác thực từ Google. Vui lòng thử lại.');
+        return;
+      }
+      if (turnstileSiteKeyRef.current && !turnstileTokenRef.current) {
+        setError('Vui lòng bấm ô xác minh bảo mật trước khi đăng nhập bằng Google.');
+        return;
+      }
+      setLoading(true);
+      setError('');
+      try {
+        await api.loginWithGoogle(credential, turnstileTokenRef.current || undefined);
+        notifyRef.current('Đăng nhập bằng Google thành công');
+        onSuccessRef.current();
+      } catch (err) {
+        if (widgetIdRef.current && window.turnstile) {
+          window.turnstile.reset(widgetIdRef.current);
+          setTurnstileToken('');
+        }
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Đăng nhập Google thất bại hoặc email chưa được cấp quyền quản trị.',
+        );
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const initGoogleButton = () => {
+      const gsi = window.google?.accounts?.id;
+      const container = googleBtnRef.current;
+      if (cancelled || !gsi || !container) return;
+      container.innerHTML = '';
+      gsi.initialize({
+        client_id: clientId,
+        callback: (res) => {
+          void handleGoogleCredential(res);
+        },
+        auto_select: false,
+      });
+      const targetWidth = Math.min(360, Math.max(240, container.clientWidth || 320));
+      gsi.renderButton(container, {
+        theme: theme === 'dark' ? 'filled_black' : 'outline',
+        size: 'large',
+        text: 'signin_with',
+        shape: 'rectangular',
+        width: targetWidth,
+        locale: 'vi',
+      });
+      setGoogleReady(true);
+    };
+
+    if (window.google?.accounts?.id) {
+      initGoogleButton();
+    } else {
+      const existing = document.querySelector<HTMLScriptElement>('script[data-google-gsi="1"]');
+      if (existing) {
+        existing.addEventListener('load', initGoogleButton, { once: true });
+      } else {
+        const script = document.createElement('script');
+        script.src = 'https://accounts.google.com/gsi/client';
+        script.async = true;
+        script.defer = true;
+        script.dataset.googleGsi = '1';
+        script.addEventListener('load', initGoogleButton, { once: true });
+        script.addEventListener(
+          'error',
+          () => {
+            if (!cancelled) {
+              setGoogleReady(false);
+            }
+          },
+          { once: true },
+        );
+        document.head.appendChild(script);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      window.google?.accounts?.id?.cancel?.();
+    };
+  }, [googleAuthEnabled, googleClientId, theme]);
 
   const secretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD';
 
@@ -251,6 +387,33 @@ export function LoginView({
               <div className="copy-row" style={{ width: '100%' }}>
                 <input readOnly className="input mono" value={secretCmd} aria-label="Lệnh cấu hình mật khẩu" />
                 <CopyButton value={secretCmd} label="lệnh đặt mật khẩu" text="Chép" size="sm" />
+              </div>
+            </div>
+          )}
+
+          {canUseGoogle && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 14 }}>
+              <div
+                ref={googleBtnRef}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'center',
+                  minHeight: 42,
+                  alignItems: 'center',
+                }}
+              >
+                {!googleReady && (
+                  <span style={{ fontSize: '12.5px', color: 'var(--ink-muted)' }}>
+                    Đang tải nút đăng nhập Google...
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }} aria-hidden="true">
+                <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+                <span style={{ fontSize: '12px', color: 'var(--ink-muted)', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                  hoặc dùng mật khẩu quản trị
+                </span>
+                <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
               </div>
             </div>
           )}

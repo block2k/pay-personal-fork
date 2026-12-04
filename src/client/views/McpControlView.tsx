@@ -10,20 +10,78 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Layers,
   Lock,
   Moon,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Terminal,
   Trash2,
 } from 'lucide-react';
-import type { AppSettings, McpOauthSessionRecord } from '../../shared/types';
-import { api } from '../api';
+import type { McpOauthSessionRecord } from '../../shared/types';
+import {
+  api,
+  type AppSettingsWithOtter,
+  type McpOauthClientRecord,
+  type McpToolGroupId,
+} from '../api';
 import { CopyButton, useToast } from '../components/Toast';
+
+interface McpToolGroupDef {
+  id: McpToolGroupId;
+  label: string;
+  desc: string;
+  toolCount: number;
+  approxTokens: number;
+}
+
+const MCP_TOOL_GROUP_META: readonly McpToolGroupDef[] = [
+  {
+    id: 'ledger',
+    label: 'Sổ thu chi & Đối soát',
+    desc: 'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng và bóc tách tin nhắn ngân hàng.',
+    toolCount: 6,
+    approxTokens: 1650,
+  },
+  {
+    id: 'pos_qr',
+    label: 'Thu ngân, VietQR & Link thu tiền',
+    desc: 'Tạo mã VietQR, quản lý link thanh toán và danh sách tài khoản ngân hàng nhận tiền.',
+    toolCount: 9,
+    approxTokens: 2550,
+  },
+  {
+    id: 'studio',
+    label: 'Cửa hàng, Mẫu bill & Bảng giá',
+    desc: 'Cấu hình cửa hàng, 10 mẫu hoá đơn, QR Halftone và danh mục sản phẩm.',
+    toolCount: 5,
+    approxTokens: 1950,
+  },
+  {
+    id: 'ops',
+    label: 'Hộp thư, Webhook & Bảo mật',
+    desc: 'Xem hộp thư đến, quản lý webhook báo đơn, cảnh báo Telegram và bộ lọc AI.',
+    toolCount: 6,
+    approxTokens: 1750,
+  },
+];
+
+const DEFAULT_CHATGPT_REDIRECT_URIS = [
+  'https://chatgpt.com/aip/*',
+  'https://chat.openai.com/aip/*',
+];
+
+function authMethodBadgeLabel(method: McpOauthClientRecord['token_endpoint_auth_method']): string {
+  if (method === 'client_secret_basic') return 'Basic Secret';
+  if (method === 'client_secret_post') return 'POST Secret';
+  return 'PKCE Public (none)';
+}
 
 interface McpToolItem {
   name: string;
@@ -278,11 +336,12 @@ export function McpControlView({
   refreshTrigger?: number;
   onMutated?: () => void;
 }) {
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [settings, setSettings] = useState<AppSettingsWithOtter | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [savingToggle, setSavingToggle] = useState(false);
+  const [savingToolGroups, setSavingToolGroups] = useState(false);
 
   const [clientTab, setClientTab] = useState<ClientTab>('chatgpt');
   const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
@@ -291,6 +350,24 @@ export function McpControlView({
   const [oauthSessions, setOauthSessions] = useState<McpOauthSessionRecord[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [revokingSessionId, setRevokingSessionId] = useState<number | null>(null);
+
+  const [oauthClients, setOauthClients] = useState<McpOauthClientRecord[]>([]);
+  const [loadingClients, setLoadingClients] = useState(false);
+  const [deletingClientId, setDeletingClientId] = useState<string | null>(null);
+  const [newClientName, setNewClientName] = useState('ChatGPT Custom GPT');
+  const [newClientAuthMethod, setNewClientAuthMethod] = useState<
+    'none' | 'client_secret_post' | 'client_secret_basic'
+  >('client_secret_basic');
+  const [newClientRedirectsText, setNewClientRedirectsText] = useState(
+    DEFAULT_CHATGPT_REDIRECT_URIS.join('\n'),
+  );
+  const [creatingClient, setCreatingClient] = useState(false);
+  const [createdClientSecretInfo, setCreatedClientSecretInfo] = useState<{
+    client_id: string;
+    client_name: string;
+    client_secret?: string;
+    auth_method: McpOauthClientRecord['token_endpoint_auth_method'];
+  } | null>(null);
 
   const [tools, setTools] = useState<McpToolItem[]>([]);
   const [resources, setResources] = useState<McpResourceItem[]>([]);
@@ -336,6 +413,9 @@ export function McpControlView({
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://pay-personal.workers.dev';
   const mcpUrl = `${origin}/mcp`;
+  const openApiUrl = `${origin}/openapi.json`;
+  const oauthAuthorizeUrl = `${origin}/oauth/authorize`;
+  const oauthTokenUrl = `${origin}/oauth/token`;
   const oauthDiscoveryUrl = `${origin}/.well-known/oauth-protected-resource`;
   const codexAddCommand = `codex mcp add pay-personal --url ${mcpUrl}`;
 
@@ -367,15 +447,40 @@ export function McpControlView({
     }
   }, []);
 
+  const loadOauthClients = useCallback(async () => {
+    setLoadingClients(true);
+    try {
+      const res = await api.listMcpOauthClients();
+      setOauthClients(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      setOauthClients([]);
+    } finally {
+      setLoadingClients(false);
+    }
+  }, []);
+
+  const refreshToolsList = useCallback(async () => {
+    const toolsRes = await api.callMcpRpc({ jsonrpc: '2.0', id: Date.now(), method: 'tools/list' });
+    const tResult = (toolsRes.result || {}) as { tools?: McpToolItem[] };
+    const nextTools = Array.isArray(tResult.tools) ? tResult.tools : [];
+    setTools(nextTools);
+    if (nextTools.length > 0 && !nextTools.some((t) => t.name === selectedTool)) {
+      const first = nextTools[0].name;
+      setSelectedTool(first);
+      setArgsJsonText(JSON.stringify(SAMPLE_ARGS_BY_TOOL[first] ?? {}, null, 2));
+    }
+  }, [selectedTool]);
+
   const loadAll = useCallback(async () => {
     setLoadingRegistry(true);
     try {
-      const [setRes, toolsRes, resRes, promptsRes, sessionsRes] = await Promise.all([
+      const [setRes, toolsRes, resRes, promptsRes, sessionsRes, clientsRes] = await Promise.all([
         api.getSettings(),
         api.callMcpRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
         api.callMcpRpc({ jsonrpc: '2.0', id: 2, method: 'resources/list' }),
         api.callMcpRpc({ jsonrpc: '2.0', id: 3, method: 'prompts/list' }),
         api.listMcpOauthSessions().catch(() => ({ data: [] as McpOauthSessionRecord[] })),
+        api.listMcpOauthClients().catch(() => ({ data: [] as McpOauthClientRecord[] })),
       ]);
       setSettings(setRes.data);
       const tResult = (toolsRes.result || {}) as { tools?: McpToolItem[] };
@@ -385,6 +490,7 @@ export function McpControlView({
       setResources(Array.isArray(rResult.resources) ? rResult.resources : []);
       setPrompts(Array.isArray(pResult.prompts) ? pResult.prompts : []);
       setOauthSessions(Array.isArray(sessionsRes.data) ? sessionsRes.data : []);
+      setOauthClients(Array.isArray(clientsRes.data) ? clientsRes.data : []);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không tải được cài đặt Trợ lý AI', 'error');
     } finally {
@@ -631,7 +737,7 @@ export function McpControlView({
     return () => window.removeEventListener('message', handleMessage);
   }, [pushPendingToolPayloadToIframe]);
 
-  const handleToggleSetting = async (patch: Partial<Pick<AppSettings, 'mcp_enabled' | 'mcp_allow_write'>>) => {
+  const handleToggleSetting = async (patch: Partial<Pick<AppSettingsWithOtter, 'mcp_enabled' | 'mcp_allow_write'>>) => {
     setSavingToggle(true);
     try {
       const res = await api.updateSettings(patch);
@@ -641,6 +747,95 @@ export function McpControlView({
       notify(err instanceof Error ? err.message : 'Cập nhật thất bại', 'error');
     } finally {
       setSavingToggle(false);
+    }
+  };
+
+  const disabledToolGroups = useMemo<McpToolGroupId[]>(
+    () => (Array.isArray(settings?.mcp_disabled_groups) ? settings.mcp_disabled_groups : []),
+    [settings],
+  );
+
+  const enabledGroupStats = useMemo(() => {
+    const activeGroups = MCP_TOOL_GROUP_META.filter((g) => !disabledToolGroups.includes(g.id));
+    return {
+      groupCount: activeGroups.length,
+      toolCount: activeGroups.reduce((acc, g) => acc + g.toolCount, 0),
+      approxTokens: activeGroups.reduce((acc, g) => acc + g.approxTokens, 0),
+    };
+  }, [disabledToolGroups]);
+
+  const applyDisabledToolGroups = async (nextDisabled: McpToolGroupId[], label?: string) => {
+    setSavingToolGroups(true);
+    try {
+      const res = await api.updateSettings({ mcp_disabled_groups: nextDisabled });
+      setSettings(res.data);
+      await refreshToolsList();
+      notify(label ? `Đã áp dụng nhóm công cụ: ${label}` : 'Đã cập nhật nhóm công cụ AI');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể cập nhật nhóm công cụ AI', 'error');
+    } finally {
+      setSavingToolGroups(false);
+    }
+  };
+
+  const handleToggleToolGroup = (groupId: McpToolGroupId) => {
+    const currentlyDisabled = disabledToolGroups.includes(groupId);
+    const nextDisabled = currentlyDisabled
+      ? disabledToolGroups.filter((g) => g !== groupId)
+      : [...disabledToolGroups, groupId];
+    void applyDisabledToolGroups(nextDisabled);
+  };
+
+  const handleCreateOauthClient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clientName = newClientName.trim();
+    const redirectUris = newClientRedirectsText
+      .split(/\r?\n|,/)
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (!clientName) {
+      notify('Vui lòng nhập tên ứng dụng / OAuth Client', 'error');
+      return;
+    }
+    if (redirectUris.length === 0) {
+      notify('Vui lòng nhập ít nhất 1 Callback Redirect URI', 'error');
+      return;
+    }
+    setCreatingClient(true);
+    try {
+      const res = await api.createMcpOauthClient({
+        client_name: clientName,
+        redirect_uris: redirectUris,
+        token_endpoint_auth_method: newClientAuthMethod,
+      });
+      setCreatedClientSecretInfo({
+        client_id: res.data.client_id,
+        client_name: res.data.client_name,
+        client_secret: res.client_secret,
+        auth_method: res.data.token_endpoint_auth_method,
+      });
+      await loadOauthClients();
+      notify(`Đã tạo OAuth Client "${res.data.client_name}"`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể tạo OAuth Client', 'error');
+    } finally {
+      setCreatingClient(false);
+    }
+  };
+
+  const handleDeleteOauthClient = async (client: McpOauthClientRecord) => {
+    setDeletingClientId(client.client_id);
+    try {
+      await api.deleteMcpOauthClient(client.client_id);
+      if (createdClientSecretInfo?.client_id === client.client_id) {
+        setCreatedClientSecretInfo(null);
+      }
+      await Promise.all([loadOauthClients(), loadOauthSessions()]);
+      notify(`Đã xoá OAuth Client "${client.client_name}" và thu hồi các token liên quan`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể xoá OAuth Client', 'error');
+    } finally {
+      setDeletingClientId(null);
     }
   };
 
@@ -1116,6 +1311,334 @@ export function McpControlView({
           </div>
         </section>
       </div>
+
+      {/* Tool Groups (Context & Token Optimization) */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <SlidersHorizontal size={16} aria-hidden="true" />
+              <span>Nhóm công cụ AI (Tool Groups)</span>
+            </h2>
+            <p className="panel-sub">
+              Bật đúng nhóm công cụ cần dùng để giảm tải ngữ cảnh cho ChatGPT / Claude và giới hạn phạm vi thao tác của AI.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="badge badge-brand mono">
+              {tools.length > 0 ? tools.length : enabledGroupStats.toolCount}/26 công cụ đang mở
+            </span>
+            <span className="badge badge-neutral mono">
+              ~{enabledGroupStats.approxTokens.toLocaleString('vi-VN')} tokens
+            </span>
+          </div>
+        </div>
+
+        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Layers size={14} aria-hidden="true" />
+              <span>Cấu hình nhanh theo nhu cầu</span>
+            </span>
+            <div className="chip-group">
+              <button
+                type="button"
+                className={`filter-chip${disabledToolGroups.length === 0 ? ' is-active' : ''}`}
+                disabled={savingToolGroups || !settings}
+                onClick={() => void applyDisabledToolGroups([], 'Bật tất cả (26)')}
+              >
+                Bật tất cả (26)
+              </button>
+              <button
+                type="button"
+                className={`filter-chip${
+                  disabledToolGroups.length === 2 &&
+                  disabledToolGroups.includes('studio') &&
+                  disabledToolGroups.includes('ops')
+                    ? ' is-active'
+                    : ''
+                }`}
+                disabled={savingToolGroups || !settings}
+                onClick={() => void applyDisabledToolGroups(['studio', 'ops'], 'Thu ngân & QR (15)')}
+              >
+                Thu ngân &amp; QR (15)
+              </button>
+              <button
+                type="button"
+                className={`filter-chip${
+                  disabledToolGroups.length === 3 &&
+                  disabledToolGroups.includes('pos_qr') &&
+                  disabledToolGroups.includes('studio') &&
+                  disabledToolGroups.includes('ops')
+                    ? ' is-active'
+                    : ''
+                }`}
+                disabled={savingToolGroups || !settings}
+                onClick={() => void applyDisabledToolGroups(['pos_qr', 'studio', 'ops'], 'Chỉ tra cứu sổ (6)')}
+              >
+                Chỉ tra cứu sổ (6)
+              </button>
+            </div>
+          </div>
+
+          <div className="form-grid">
+            {MCP_TOOL_GROUP_META.map((group) => {
+              const enabled = !disabledToolGroups.includes(group.id);
+              return (
+                <label key={group.id} className="switch-row" style={{ cursor: 'pointer' }}>
+                  <div className="switch-copy">
+                    <strong style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                      <span>{group.label}</span>
+                      <span className="badge badge-neutral mono" style={{ fontSize: '11px' }}>
+                        {group.toolCount} lệnh · ~{group.approxTokens.toLocaleString('vi-VN')}t
+                      </span>
+                    </strong>
+                    <span>{group.desc}</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={savingToolGroups || !settings}
+                    checked={enabled}
+                    onChange={() => handleToggleToolGroup(group.id)}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Custom GPT Actions (/openapi.json) & Registered OAuth Clients */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Custom GPT Actions (/openapi.json) &amp; Quản lý OAuth Clients</h2>
+            <p className="panel-sub">
+              Tạo OpenAPI Action cho Custom GPT hoặc các hệ thống tích hợp OAuth 2.1 không hỗ trợ Dynamic Client Registration.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loadingClients}
+            onClick={() => void loadOauthClients()}
+          >
+            <RefreshCw size={13} className={loadingClients ? 'spin-icon' : ''} aria-hidden="true" />
+            <span>Làm mới Clients</span>
+          </button>
+        </div>
+
+        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="form-grid">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <span className="field-label">OpenAPI Schema URL (dán vào Import from URL trong GPT Actions)</span>
+                <div className="copy-row">
+                  <input readOnly className="input mono" value={openApiUrl} aria-label="OpenAPI Schema URL" />
+                  <CopyButton value={openApiUrl} label="OpenAPI URL" text="Chép URL" />
+                </div>
+              </div>
+
+              <div className="flat-well" style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--ink-primary)' }}>
+                  Thông số OAuth khi cấu hình ChatGPT Custom GPT Actions
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: '12.5px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ color: 'var(--ink-muted)' }}>Authorization URL:</span>
+                    <div className="copy-row" style={{ flex: 1, minWidth: 200 }}>
+                      <input readOnly className="input mono" style={{ height: 30, fontSize: '12px' }} value={oauthAuthorizeUrl} aria-label="Authorization URL" />
+                      <CopyButton value={oauthAuthorizeUrl} label="Authorization URL" text="Chép" size="sm" />
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ color: 'var(--ink-muted)' }}>Token URL:</span>
+                    <div className="copy-row" style={{ flex: 1, minWidth: 200 }}>
+                      <input readOnly className="input mono" style={{ height: 30, fontSize: '12px' }} value={oauthTokenUrl} aria-label="Token URL" />
+                      <CopyButton value={oauthTokenUrl} label="Token URL" text="Chép" size="sm" />
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ color: 'var(--ink-muted)' }}>Scope:</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <code className="mono" style={{ fontSize: '12px' }}>mcp:read mcp:write</code>
+                      <CopyButton value="mcp:read mcp:write" label="OAuth Scope" text="Chép" size="sm" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <form onSubmit={handleCreateOauthClient} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontSize: '13.5px', fontWeight: 600 }}>Tạo nhanh OAuth Client</div>
+              <div className="form-grid">
+                <label className="field">
+                  <span className="field-label">Tên Client</span>
+                  <input
+                    className="input"
+                    placeholder="VD: ChatGPT Custom GPT"
+                    value={newClientName}
+                    onChange={(e) => setNewClientName(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Phương thức xác thực</span>
+                  <select
+                    className="select"
+                    value={newClientAuthMethod}
+                    onChange={(e) =>
+                      setNewClientAuthMethod(
+                        e.target.value as 'none' | 'client_secret_post' | 'client_secret_basic',
+                      )
+                    }
+                  >
+                    <option value="client_secret_basic">client_secret_basic (Khuyên dùng cho GPT)</option>
+                    <option value="client_secret_post">client_secret_post</option>
+                    <option value="none">none (PKCE public)</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="field">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span className="field-label">Callback Redirect URIs (mỗi dòng 1 URI)</span>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => setNewClientRedirectsText(DEFAULT_CHATGPT_REDIRECT_URIS.join('\n'))}
+                  >
+                    Đặt lại URI ChatGPT
+                  </button>
+                </div>
+                <textarea
+                  className="textarea mono"
+                  rows={2}
+                  value={newClientRedirectsText}
+                  onChange={(e) => setNewClientRedirectsText(e.target.value)}
+                  required
+                />
+              </label>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={creatingClient}>
+                  <Plus size={14} aria-hidden="true" />
+                  <span>{creatingClient ? 'Đang tạo...' : 'Tạo OAuth Client'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {createdClientSecretInfo && (
+            <div className="notice notice-success" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10, marginBottom: 0 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: '13.5px' }}>
+                  Đã tạo Client: {createdClientSecretInfo.client_name}
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setCreatedClientSecretInfo(null)}
+                >
+                  Đóng thông báo
+                </button>
+              </div>
+              <div className="form-grid">
+                <div className="field">
+                  <span className="field-label">Client ID</span>
+                  <div className="copy-row">
+                    <input readOnly className="input mono" value={createdClientSecretInfo.client_id} aria-label="Created Client ID" />
+                    <CopyButton value={createdClientSecretInfo.client_id} label="Client ID" text="Chép" size="sm" />
+                  </div>
+                </div>
+                {createdClientSecretInfo.client_secret ? (
+                  <div className="field">
+                    <span className="field-label">Client Secret (chỉ hiển thị 1 lần duy nhất)</span>
+                    <div className="copy-row">
+                      <input readOnly className="input mono" value={createdClientSecretInfo.client_secret} aria-label="Created Client Secret" />
+                      <CopyButton value={createdClientSecretInfo.client_secret} label="Client Secret" text="Chép Secret" size="sm" />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="field">
+                    <span className="field-label">Client Secret</span>
+                    <div className="flat-well" style={{ padding: '7px 10px', fontSize: '12.5px' }}>
+                      Không có secret (chế độ <code className="mono">{createdClientSecretInfo.auth_method}</code>).
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="field-label" style={{ marginBottom: 8 }}>
+              Danh sách OAuth Clients đã đăng ký ({oauthClients.length})
+            </div>
+            {oauthClients.length === 0 ? (
+              <div className="flat-well" style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
+                {loadingClients
+                  ? 'Đang tải danh sách OAuth Clients...'
+                  : 'Chưa có OAuth Client nào được tạo. Tạo Client ở khung bên trên hoặc kết nối qua ChatGPT/Codex DCR.'}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Client</th>
+                      <th>Auth Method</th>
+                      <th>Token đang hoạt động</th>
+                      <th>Dùng gần nhất</th>
+                      <th className="align-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {oauthClients.map((client) => {
+                      const isDeleting = deletingClientId === client.client_id;
+                      return (
+                        <tr key={client.client_id}>
+                          <td>
+                            <div style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>{client.client_name}</div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2, flexWrap: 'wrap' }}>
+                              <code className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
+                                {client.client_id}
+                              </code>
+                              <CopyButton value={client.client_id} label="Client ID" text="Chép" size="sm" />
+                            </div>
+                          </td>
+                          <td>
+                            <span className="badge badge-neutral mono">
+                              {authMethodBadgeLabel(client.token_endpoint_auth_method)}
+                            </span>
+                          </td>
+                          <td className="mono" style={{ fontSize: '12.5px' }}>
+                            {client.active_tokens}
+                          </td>
+                          <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                            {formatSessionDate(client.last_used_at)}
+                          </td>
+                          <td className="align-right">
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              disabled={isDeleting}
+                              onClick={() => void handleDeleteOauthClient(client)}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                              <span>{isDeleting ? 'Đang xoá...' : 'Xoá & Thu hồi'}</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Connected OAuth 2.1 Sessions Manager */}
       <section className="panel">

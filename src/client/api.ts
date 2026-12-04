@@ -18,6 +18,40 @@ import type {
   WebhookRule,
 } from '../shared/types';
 
+export type AdminAuthMethod = 'password' | 'google' | 'cf_access';
+export type AdminPasswordSource = 'env' | 'custom' | 'generated';
+export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
+
+export interface AdminSessionRecord {
+  id: number;
+  session_id: string;
+  auth_method: AdminAuthMethod;
+  user_email: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  created_at: string;
+  last_used_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface McpOauthClientRecord {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string[];
+  token_endpoint_auth_method: 'none' | 'client_secret_post' | 'client_secret_basic';
+  active_tokens: number;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export type AppSettingsWithOtter = AppSettings & {
+  google_auth_enabled?: boolean;
+  google_client_id?: string;
+  admin_allowed_emails?: string[];
+  mcp_disabled_groups?: McpToolGroupId[];
+};
+
 export class UnauthorizedError extends Error {
   constructor(message = 'Phiên đăng nhập hết hạn') {
     super(message);
@@ -59,6 +93,11 @@ export const api = {
     requestJson<{
       authenticated: boolean;
       access_email?: string | null;
+      auth_method?: AdminAuthMethod | null;
+      user_email?: string | null;
+      password_source?: AdminPasswordSource;
+      google_auth_enabled?: boolean;
+      google_client_id?: string | null;
       app_title: string;
       password_configured: boolean;
       generated_admin_password: string | null;
@@ -70,6 +109,31 @@ export const api = {
     requestJson<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ password, turnstile_token: turnstileToken || undefined }),
+    }),
+
+  loginWithGoogle: (credential: string, turnstileToken?: string) =>
+    requestJson<{ ok: boolean; email?: string }>('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ credential, turnstile_token: turnstileToken || undefined }),
+    }),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    requestJson<{ ok: boolean }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
+
+  listAdminSessions: () =>
+    requestJson<{ data: AdminSessionRecord[] }>('/api/auth/sessions'),
+
+  revokeAdminSession: (id: number) =>
+    requestJson<{ ok: boolean; data?: AdminSessionRecord[] }>(`/api/auth/sessions/${id}`, {
+      method: 'DELETE',
+    }),
+
+  revokeOtherAdminSessions: () =>
+    requestJson<{ ok: boolean; revoked?: number }>('/api/auth/sessions/revoke-others', {
+      method: 'POST',
     }),
 
   logout: () =>
@@ -205,16 +269,16 @@ export const api = {
   deleteBankAccount: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/bank-accounts/${id}`, { method: 'DELETE' }),
 
-  getSettings: () => requestJson<{ data: AppSettings }>('/api/settings'),
+  getSettings: () => requestJson<{ data: AppSettingsWithOtter }>('/api/settings'),
 
-  updateSettings: (patch: Partial<AppSettings>) =>
-    requestJson<{ data: AppSettings }>('/api/settings', {
+  updateSettings: (patch: Partial<AppSettingsWithOtter>) =>
+    requestJson<{ data: AppSettingsWithOtter }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
 
   rotateKeys: (target: 'api_key' | 'hmac' | 'both' | 'staff_token' | 'mcp_key') =>
-    requestJson<{ data: AppSettings }>('/api/settings/rotate-keys', {
+    requestJson<{ data: AppSettingsWithOtter }>('/api/settings/rotate-keys', {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
@@ -230,6 +294,24 @@ export const api = {
 
   revokeMcpOauthSession: (id: number) =>
     requestJson<{ ok: boolean; data: McpOauthSessionRecord[] }>(`/api/mcp/oauth/sessions/${id}`, {
+      method: 'DELETE',
+    }),
+
+  listMcpOauthClients: () =>
+    requestJson<{ data: McpOauthClientRecord[] }>('/api/mcp/oauth/clients'),
+
+  createMcpOauthClient: (payload: {
+    client_name: string;
+    redirect_uris: string[];
+    token_endpoint_auth_method: 'none' | 'client_secret_post' | 'client_secret_basic';
+  }) =>
+    requestJson<{ data: McpOauthClientRecord; client_secret?: string }>('/api/mcp/oauth/clients', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMcpOauthClient: (clientId: string) =>
+    requestJson<{ ok: boolean }>(`/api/mcp/oauth/clients/${encodeURIComponent(clientId)}`, {
       method: 'DELETE',
     }),
 
