@@ -8,6 +8,7 @@ import type {
   EdgeCapabilities,
   HalftonePreset,
   InboundEventRecord,
+  McpOauthSessionRecord,
   OrderLineItem,
   ParsedTransactionResult,
   PaymentLinkRecord,
@@ -222,6 +223,14 @@ export const api = {
     requestJson<Record<string, unknown>>('/api/mcp', {
       method: 'POST',
       body: JSON.stringify(rpcBody),
+    }),
+
+  listMcpOauthSessions: () =>
+    requestJson<{ data: McpOauthSessionRecord[] }>('/api/mcp/oauth/sessions'),
+
+  revokeMcpOauthSession: (id: number) =>
+    requestJson<{ ok: boolean; data: McpOauthSessionRecord[] }>(`/api/mcp/oauth/sessions/${id}`, {
+      method: 'DELETE',
     }),
 
   autoBindEmailDomain: (payload: {

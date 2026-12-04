@@ -346,3 +346,13 @@ export interface DashboardSummary {
   recent_transactions: TransactionRecord[];
   account_summaries: AccountBalanceSummary[];
 }
+
+export interface McpOauthSessionRecord {
+  id: number;
+  client_id: string;
+  client_name: string;
+  scope: string;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+}

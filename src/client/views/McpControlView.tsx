@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AppWindow,
   BookOpen,
   Bot,
   Check,
@@ -8,15 +9,19 @@ import {
   Copy,
   Eye,
   EyeOff,
+  KeyRound,
   Lock,
+  Moon,
   Play,
   RefreshCw,
   RotateCw,
   ShieldCheck,
   Sparkles,
+  Sun,
   Terminal,
+  Trash2,
 } from 'lucide-react';
-import type { AppSettings } from '../../shared/types';
+import type { AppSettings, McpOauthSessionRecord } from '../../shared/types';
 import { api } from '../api';
 import { CopyButton, useToast } from '../components/Toast';
 
@@ -42,6 +47,46 @@ interface McpPromptItem {
   title?: string;
   description?: string;
 }
+
+type ClientTab = 'chatgpt' | 'antigravity' | 'claude' | 'curl';
+type WidgetTab = 'qr-checkout' | 'dashboard' | 'shop-studio';
+type PreviewTheme = 'light' | 'dark';
+
+interface WidgetPreviewSpec {
+  id: WidgetTab;
+  label: string;
+  uri: string;
+  toolName: string;
+  toolArgs: Record<string, unknown>;
+  caption: string;
+}
+
+const WIDGET_SPECS: readonly WidgetPreviewSpec[] = [
+  {
+    id: 'qr-checkout',
+    label: 'Thẻ VietQR & Đối soát',
+    uri: 'ui://pay-personal/qr-checkout.html',
+    toolName: 'generate_vietqr',
+    toolArgs: { amount: 150000, content: 'DH1024', template: 'standee', badge: 'PAY' },
+    caption: 'Đổi mẫu QR trực tiếp hoặc bấm Kiểm tra tiền về để gọi MCP tools/call thật.',
+  },
+  {
+    id: 'dashboard',
+    label: 'Bảng Doanh thu 7 ngày',
+    uri: 'ui://pay-personal/dashboard.html',
+    toolName: 'get_dashboard_summary',
+    toolArgs: {},
+    caption: 'Biểu đồ thu/chi 7 ngày, số dư tài khoản và lọc giao dịch trực tiếp từ D1.',
+  },
+  {
+    id: 'shop-studio',
+    label: 'Xưởng Mẫu hoá đơn',
+    uri: 'ui://pay-personal/shop-studio.html',
+    toolName: 'get_shop_settings',
+    toolArgs: {},
+    caption: 'Chọn 1 trong 10 mẫu hoá đơn và màu chủ đạo rồi lưu cấu hình qua MCP.',
+  },
+];
 
 const QUICK_AI_PROMPTS = [
   {
@@ -177,6 +222,55 @@ const SAMPLE_ARGS_BY_TOOL: Record<string, Record<string, unknown>> = {
   },
 };
 
+function buildWidgetHostContext(theme: PreviewTheme) {
+  const isDark = theme === 'dark';
+  return {
+    theme,
+    platform: 'web',
+    displayMode: 'inline',
+    locale: 'vi-VN',
+    timeZone: 'Asia/Ho_Chi_Minh',
+    containerDimensions: { maxHeight: 760 },
+    styles: {
+      variables: {
+        '--color-background-primary': isDark ? '#0f192d' : '#ffffff',
+        '--color-background-secondary': isDark ? '#14213a' : '#f8fafc',
+        '--color-background-tertiary': isDark ? '#0b1324' : '#f1f5f9',
+        '--color-background-success': isDark ? 'rgba(16, 185, 129, 0.16)' : '#ecfdf5',
+        '--color-background-danger': isDark ? 'rgba(239, 68, 68, 0.16)' : '#fef2f2',
+        '--color-text-primary': isDark ? '#f1f5f9' : '#0f172a',
+        '--color-text-secondary': isDark ? '#cbd5e1' : '#334155',
+        '--color-text-tertiary': isDark ? '#9fb0c7' : '#526071',
+        '--color-text-success': isDark ? '#34d399' : '#0b6b43',
+        '--color-text-danger': isDark ? '#f87171' : '#b91c1c',
+        '--color-border-primary': isDark ? '#2b4168' : '#cbd5e1',
+        '--color-border-secondary': isDark ? '#1e2f4d' : '#e2e8f0',
+        '--color-ring-primary': isDark ? 'rgba(96, 165, 250, 0.35)' : 'rgba(29, 112, 232, 0.25)',
+        '--font-sans': "'Be Vietnam Pro', system-ui, sans-serif",
+      },
+    },
+  };
+}
+
+function formatSessionDate(iso: string | null): string {
+  if (!iso) return 'Chưa phát sinh';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('vi-VN', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function hasWriteScope(scope: string): boolean {
+  return scope
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .includes('mcp:write');
+}
+
 export function McpControlView({
   refreshTrigger = 0,
   onMutated,
@@ -190,8 +284,14 @@ export function McpControlView({
   const [rotating, setRotating] = useState(false);
   const [savingToggle, setSavingToggle] = useState(false);
 
-  const [clientTab, setClientTab] = useState<'antigravity' | 'claude'>('antigravity');
+  const [clientTab, setClientTab] = useState<ClientTab>('chatgpt');
   const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
+  const [copiedCreatorPrompt, setCopiedCreatorPrompt] = useState(false);
+
+  const [oauthSessions, setOauthSessions] = useState<McpOauthSessionRecord[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState<number | null>(null);
+
   const [tools, setTools] = useState<McpToolItem[]>([]);
   const [resources, setResources] = useState<McpResourceItem[]>([]);
   const [prompts, setPrompts] = useState<McpPromptItem[]>([]);
@@ -207,19 +307,74 @@ export function McpControlView({
   const [toolFailed, setToolFailed] = useState(false);
   const [showRawWorkbench, setShowRawWorkbench] = useState(false);
 
+  const [activeWidget, setActiveWidget] = useState<WidgetTab>('qr-checkout');
+  const [previewTheme, setPreviewTheme] = useState<PreviewTheme>(() =>
+    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'
+      ? 'dark'
+      : 'light',
+  );
+  const [widgetHtml, setWidgetHtml] = useState<string>('');
+  const [widgetError, setWidgetError] = useState<string | null>(null);
+  const [loadingWidget, setLoadingWidget] = useState(false);
+  const [iframeHeight, setIframeHeight] = useState(500);
+  const [lastWidgetEvent, setLastWidgetEvent] = useState<string>('');
+
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const widgetInitializedRef = useRef(false);
+  const pendingToolPayloadRef = useRef<{
+    arguments: Record<string, unknown>;
+    result: Record<string, unknown>;
+  } | null>(null);
+  const previewThemeRef = useRef<PreviewTheme>(previewTheme);
+  const onMutatedRef = useRef(onMutated);
+
+  previewThemeRef.current = previewTheme;
+  onMutatedRef.current = onMutated;
+
   const { notify, copyText } = useToast();
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-worker.workers.dev';
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://pay-personal.workers.dev';
   const mcpUrl = `${origin}/mcp`;
+  const oauthDiscoveryUrl = `${origin}/.well-known/oauth-protected-resource`;
+  const codexAddCommand = `codex mcp add pay-personal --url ${mcpUrl}`;
+
+  const pluginCreatorPrompt = useMemo(
+    () =>
+      [
+        'Create a ChatGPT Plugin / MCP Connector named "Pay Personal — VietQR & Sổ Thu Chi".',
+        `- Streamable HTTP MCP endpoint: ${mcpUrl}`,
+        `- Authentication: OAuth 2.1 + PKCE (auto-discovered via ${oauthDiscoveryUrl}, scopes: mcp:read mcp:write).`,
+        '- Core workflows to expose clearly:',
+        '  1) Daily revenue & bank transfer reconciliation (get_dashboard_summary, list_transactions, check_order_payment, list_inbound_events).',
+        '  2) Itemized VietQR payment links & studio QR cards (list_bank_accounts, get_product_catalog, create_payment_link, generate_vietqr).',
+        '  3) Catalog API JSON inspection & mapping (configure_catalog_api dry-run first, manage_product_catalog).',
+        '  4) Customizing the 10 receipt templates & shop settings (pay://receipt/templates, get_shop_settings, configure_receipt_style, update_shop_settings).',
+        '- Render interactive MCP Apps UI widgets (ui://pay-personal/qr-checkout.html, ui://pay-personal/dashboard.html, ui://pay-personal/shop-studio.html) whenever returned in _meta.ui.resourceUri.',
+      ].join('\n'),
+    [mcpUrl, oauthDiscoveryUrl],
+  );
+
+  const loadOauthSessions = useCallback(async () => {
+    setLoadingSessions(true);
+    try {
+      const res = await api.listMcpOauthSessions();
+      setOauthSessions(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      setOauthSessions([]);
+    } finally {
+      setLoadingSessions(false);
+    }
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoadingRegistry(true);
     try {
-      const [setRes, toolsRes, resRes, promptsRes] = await Promise.all([
+      const [setRes, toolsRes, resRes, promptsRes, sessionsRes] = await Promise.all([
         api.getSettings(),
         api.callMcpRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
         api.callMcpRpc({ jsonrpc: '2.0', id: 2, method: 'resources/list' }),
         api.callMcpRpc({ jsonrpc: '2.0', id: 3, method: 'prompts/list' }),
+        api.listMcpOauthSessions().catch(() => ({ data: [] as McpOauthSessionRecord[] })),
       ]);
       setSettings(setRes.data);
       const tResult = (toolsRes.result || {}) as { tools?: McpToolItem[] };
@@ -228,6 +383,7 @@ export function McpControlView({
       setTools(Array.isArray(tResult.tools) ? tResult.tools : []);
       setResources(Array.isArray(rResult.resources) ? rResult.resources : []);
       setPrompts(Array.isArray(pResult.prompts) ? pResult.prompts : []);
+      setOauthSessions(Array.isArray(sessionsRes.data) ? sessionsRes.data : []);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không tải được cài đặt Trợ lý AI', 'error');
     } finally {
@@ -238,6 +394,240 @@ export function McpControlView({
   useEffect(() => {
     void loadAll();
   }, [loadAll, refreshTrigger]);
+
+  const activeWidgetSpec = useMemo(
+    () => WIDGET_SPECS.find((w) => w.id === activeWidget) || WIDGET_SPECS[0],
+    [activeWidget],
+  );
+
+  const pushPendingToolPayloadToIframe = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    const payload = pendingToolPayloadRef.current;
+    if (!win || !widgetInitializedRef.current || !payload) return;
+    win.postMessage(
+      {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-input',
+        params: { arguments: payload.arguments },
+      },
+      '*',
+    );
+    win.postMessage(
+      {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: payload.result,
+      },
+      '*',
+    );
+  }, []);
+
+  const loadWidgetPreview = useCallback(
+    async (spec: WidgetPreviewSpec) => {
+      setLoadingWidget(true);
+      setWidgetError(null);
+      setLastWidgetEvent('');
+      widgetInitializedRef.current = false;
+      pendingToolPayloadRef.current = null;
+      try {
+        const [resourceRes, toolRes] = await Promise.all([
+          api.callMcpRpc({
+            jsonrpc: '2.0',
+            id: 901,
+            method: 'resources/read',
+            params: { uri: spec.uri },
+          }),
+          api.callMcpRpc({
+            jsonrpc: '2.0',
+            id: 902,
+            method: 'tools/call',
+            params: { name: spec.toolName, arguments: spec.toolArgs },
+          }),
+        ]);
+
+        if (resourceRes.error) {
+          const errObj = resourceRes.error as { message?: string };
+          throw new Error(errObj.message || 'Widget giao diện chưa sẵn sàng trên máy chủ MCP');
+        }
+
+        const rResult = (resourceRes.result || {}) as { contents?: Array<{ text?: string }> };
+        const html = rResult.contents?.[0]?.text || '';
+        if (!html) {
+          throw new Error(`Không tìm thấy nội dung HTML cho ${spec.uri}`);
+        }
+
+        const tResult = (toolRes.result || {
+          content: [{ type: 'text', text: 'Không tải được dữ liệu mẫu' }],
+          isError: Boolean(toolRes.error),
+        }) as Record<string, unknown>;
+
+        pendingToolPayloadRef.current = {
+          arguments: spec.toolArgs,
+          result: tResult,
+        };
+        setWidgetHtml(html);
+        setIframeHeight(520);
+        setLastWidgetEvent(`Đã nạp dữ liệu thật từ ${spec.toolName}`);
+        pushPendingToolPayloadToIframe();
+      } catch (err) {
+        setWidgetHtml('');
+        setWidgetError(err instanceof Error ? err.message : 'Không tải được widget xem trước');
+      } finally {
+        setLoadingWidget(false);
+      }
+    },
+    [pushPendingToolPayloadToIframe],
+  );
+
+  useEffect(() => {
+    void loadWidgetPreview(activeWidgetSpec);
+  }, [activeWidgetSpec, loadWidgetPreview, refreshTrigger]);
+
+  useEffect(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win || !widgetInitializedRef.current) return;
+    win.postMessage(
+      {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/host-context-changed',
+        params: buildWidgetHostContext(previewTheme),
+      },
+      '*',
+    );
+  }, [previewTheme]);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const win = iframeRef.current?.contentWindow;
+      if (!win || event.source !== win) return;
+      const msg = event.data as
+        | {
+            jsonrpc?: string;
+            id?: string | number | null;
+            method?: string;
+            params?: Record<string, unknown>;
+          }
+        | null
+        | undefined;
+      if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') return;
+
+      if (msg.method === 'ui/initialize') {
+        win.postMessage(
+          {
+            jsonrpc: '2.0',
+            id: msg.id ?? null,
+            result: {
+              protocolVersion: '2025-03-26',
+              hostInfo: { name: 'pay-personal-preview', version: '1.0.0' },
+              hostCapabilities: {
+                openLinks: {},
+                serverTools: {},
+              },
+              hostContext: buildWidgetHostContext(previewThemeRef.current),
+            },
+          },
+          '*',
+        );
+        return;
+      }
+
+      if (msg.method === 'ui/notifications/initialized') {
+        widgetInitializedRef.current = true;
+        win.postMessage(
+          {
+            jsonrpc: '2.0',
+            method: 'ui/notifications/host-context-changed',
+            params: buildWidgetHostContext(previewThemeRef.current),
+          },
+          '*',
+        );
+        pushPendingToolPayloadToIframe();
+        return;
+      }
+
+      if (msg.method === 'ui/notifications/size-changed') {
+        const h = Number(msg.params?.height);
+        if (Number.isFinite(h) && h > 0) {
+          setIframeHeight(Math.max(420, Math.min(820, Math.ceil(h) + 12)));
+        }
+        return;
+      }
+
+      if (msg.method === 'ping') {
+        if (msg.id !== undefined) {
+          win.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+        }
+        return;
+      }
+
+      if (msg.method === 'ui/open-link') {
+        const rawUrl = typeof msg.params?.url === 'string' ? msg.params.url.trim() : '';
+        let resolvedUrl = '';
+        try {
+          const parsed = new URL(rawUrl, window.location.origin);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            resolvedUrl = parsed.toString();
+          }
+        } catch {
+          resolvedUrl = '';
+        }
+        if (resolvedUrl) {
+          window.open(resolvedUrl, '_blank', 'noopener,noreferrer');
+        }
+        if (msg.id !== undefined) {
+          win.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+        }
+        return;
+      }
+
+      if (msg.method === 'tools/call') {
+        const callParams = msg.params || {};
+        const toolName = typeof callParams.name === 'string' ? callParams.name : '';
+        const callId = msg.id;
+        void api
+          .callMcpRpc({
+            jsonrpc: '2.0',
+            id: typeof callId === 'number' || typeof callId === 'string' ? callId : Date.now(),
+            method: 'tools/call',
+            params: callParams,
+          })
+          .then((rpcRes) => {
+            const resultObj = rpcRes.result as { isError?: boolean } | undefined;
+            const hasErr = Boolean(rpcRes.error || resultObj?.isError);
+            if (!hasErr && toolName && toolName !== 'generate_vietqr' && toolName !== 'get_dashboard_summary' && toolName !== 'get_shop_settings' && toolName !== 'list_transactions' && toolName !== 'check_order_payment') {
+              onMutatedRef.current?.();
+            }
+            setLastWidgetEvent(
+              toolName ? `Widget vừa gọi ${toolName} (${hasErr ? 'bị chặn / lỗi' : 'thành công'})` : 'Đã xử lý tools/call',
+            );
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                jsonrpc: '2.0',
+                id: callId ?? null,
+                ...(rpcRes.error ? { error: rpcRes.error } : { result: rpcRes.result }),
+              },
+              '*',
+            );
+          })
+          .catch((err) => {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                jsonrpc: '2.0',
+                id: callId ?? null,
+                error: {
+                  code: -32000,
+                  message: err instanceof Error ? err.message : 'Lỗi gọi MCP tool từ widget',
+                },
+              },
+              '*',
+            );
+          });
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [pushPendingToolPayloadToIframe]);
 
   const handleToggleSetting = async (patch: Partial<Pick<AppSettings, 'mcp_enabled' | 'mcp_allow_write'>>) => {
     setSavingToggle(true);
@@ -266,12 +656,31 @@ export function McpControlView({
     }
   };
 
+  const handleRevokeOauthSession = async (id: number) => {
+    setRevokingSessionId(id);
+    try {
+      const res = await api.revokeMcpOauthSession(id);
+      setOauthSessions(Array.isArray(res.data) ? res.data : []);
+      notify('Đã thu hồi phiên OAuth 2.1');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể thu hồi phiên OAuth', 'error');
+    } finally {
+      setRevokingSessionId(null);
+    }
+  };
+
   const handleCopyQuickPrompt = (id: string, text: string) => {
     copyText(text, 'câu lệnh mẫu AI');
     setCopiedPromptId(id);
     window.setTimeout(() => {
       setCopiedPromptId((prev) => (prev === id ? null : prev));
     }, 1800);
+  };
+
+  const handleCopyCreatorPrompt = () => {
+    copyText(pluginCreatorPrompt, 'câu lệnh @Plugin Creator');
+    setCopiedCreatorPrompt(true);
+    window.setTimeout(() => setCopiedCreatorPrompt(false), 1800);
   };
 
   const selectTool = (toolName: string) => {
@@ -394,32 +803,30 @@ export function McpControlView({
         2,
       );
     }
-    return JSON.stringify(
-      {
-        mcpServers: {
-          'pay-personal': {
-            command: 'node',
-            args: ['scripts/mcp-stdio.mjs'],
-            env: {
-              PAY_PERSONAL_URL: mcpUrl,
-              PAY_PERSONAL_MCP_KEY: tokenDisplay,
+    if (clientTab === 'claude') {
+      return JSON.stringify(
+        {
+          mcpServers: {
+            'pay-personal': {
+              command: 'node',
+              args: ['scripts/mcp-stdio.mjs'],
+              env: {
+                PAY_PERSONAL_URL: mcpUrl,
+                PAY_PERSONAL_MCP_KEY: tokenDisplay,
+              },
             },
           },
         },
-      },
-      null,
-      2,
-    );
-  }, [clientTab, mcpUrl, mcpKey]);
-
-  const curlSnippet = useMemo(() => {
-    const tokenDisplay = mcpKey || 'mcp_live_your_key';
+        null,
+        2,
+      );
+    }
     return `curl -X POST "${mcpUrl}" \\
   -H "Content-Type: application/json" \\
   -H "Accept: application/json" \\
   -H "Authorization: Bearer ${tokenDisplay}" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
-  }, [mcpUrl, mcpKey]);
+  }, [clientTab, mcpUrl, mcpKey]);
 
   const readCount = tools.filter((t) => t.annotations?.readOnlyHint).length;
   const writeCount = tools.length - readCount;
@@ -430,7 +837,7 @@ export function McpControlView({
         <div>
           <h1>Trợ lý AI quản lý cửa hàng (MCP)</h1>
           <p>
-            Kết nối Antigravity, Claude hoặc Cursor để AI tự thiết lập thông tin cửa hàng, mẫu hoá đơn, mã QR quầy, bảng giá và tạo đơn thu tiền an toàn.
+            Kết nối ChatGPT, Codex, Antigravity, Claude hoặc Cursor qua OAuth 2.1 hoặc Bearer Key để AI đối soát doanh thu, tạo VietQR tương tác và tuỳ biến hoá đơn an toàn.
           </p>
         </div>
         <div className="header-actions">
@@ -444,7 +851,7 @@ export function McpControlView({
         </div>
       </header>
 
-      {/* Top Grid: Quick Connection + Client Config & 1-Tap Prompts */}
+      {/* Top Grid: Quick Connection + Client Config (ChatGPT OAuth 2.1 featured) */}
       <div className="grid-2">
         <section className="panel">
           <div className="panel-header">
@@ -482,7 +889,7 @@ export function McpControlView({
             </label>
 
             <div className="field">
-              <span className="field-label">Đường dẫn MCP</span>
+              <span className="field-label">Đường dẫn MCP (OAuth 2.1 + Streamable HTTP)</span>
               <div className="copy-row">
                 <input readOnly className="input mono" value={mcpUrl} aria-label="Đường dẫn kết nối MCP" />
                 <CopyButton value={mcpUrl} label="đường dẫn MCP" text="Chép link" />
@@ -490,7 +897,7 @@ export function McpControlView({
             </div>
 
             <div className="field">
-              <span className="field-label">Mã kết nối bí mật</span>
+              <span className="field-label">Mã kết nối bí mật (cho Antigravity / Cursor / cURL)</span>
               <div className="copy-row">
                 <div className="input-with-action" style={{ flex: 1 }}>
                   <input
@@ -561,9 +968,16 @@ export function McpControlView({
           <div className="panel-header">
             <div>
               <h2>Gắn vào ứng dụng AI &amp; Lệnh mẫu</h2>
-              <p className="panel-sub">Chép cấu hình dán vào phần mềm AI, rồi bấm chép câu lệnh mẫu bên dưới.</p>
+              <p className="panel-sub">ChatGPT dùng OAuth 2.1 tự động (không cần chép khoá tay), hoặc chọn cấu hình từng app.</p>
             </div>
             <div className="segmented">
+              <button
+                type="button"
+                className={clientTab === 'chatgpt' ? 'is-active' : ''}
+                onClick={() => setClientTab('chatgpt')}
+              >
+                ChatGPT Web &amp; App (OAuth 2.1)
+              </button>
               <button
                 type="button"
                 className={clientTab === 'antigravity' ? 'is-active' : ''}
@@ -578,40 +992,96 @@ export function McpControlView({
               >
                 Claude Desktop
               </button>
+              <button
+                type="button"
+                className={clientTab === 'curl' ? 'is-active' : ''}
+                onClick={() => setClientTab('curl')}
+              >
+                cURL / n8n
+              </button>
             </div>
           </div>
 
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-              {clientTab === 'antigravity' ? (
-                <>
-                  Dán vào <code className="mono">mcp_config.json</code> (Antigravity / Windsurf) hoặc <code className="mono">.cursor/mcp.json</code> (Cursor).
-                </>
-              ) : (
-                <>Dán vào file cấu hình MCP của ứng dụng Claude Desktop trên máy tính.</>
-              )}
-            </div>
+            {clientTab === 'chatgpt' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="flat-well" style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--ink-primary)' }}>
+                    3 bước kết nối ChatGPT Web &amp; ChatGPT Desktop App
+                  </div>
+                  <ol style={{ margin: 0, paddingLeft: 18, fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+                    <li>
+                      <strong>ChatGPT Web:</strong> Mở <code className="mono">chatgpt.com/plugins</code> &rarr; bấm <strong>+</strong> &rarr; <strong>Add custom MCP server</strong> &rarr; dán <code className="mono">{mcpUrl}</code>.
+                    </li>
+                    <li>
+                      <strong>ChatGPT Desktop App:</strong> Vào <strong>Settings &rarr; MCP servers &rarr; Add server</strong> &rarr; chọn <strong>Streamable HTTP</strong> &rarr; dán <code className="mono">{mcpUrl}</code> &rarr; bấm <strong>Authenticate</strong>.
+                    </li>
+                    <li>
+                      Đăng nhập bằng mật khẩu quản trị trên màn hình OAuth 2.1 và chọn quyền <strong>Chỉ đọc</strong> hoặc <strong>Đọc &amp; Cấu hình</strong>.
+                    </li>
+                  </ol>
+                </div>
 
-            <pre
-              className="flat-well mono"
-              style={{
-                margin: 0,
-                padding: '10px 12px',
-                fontSize: '11.5px',
-                lineHeight: 1.45,
-                overflowX: 'auto',
-                whiteSpace: 'pre',
-              }}
-            >
-              {configSnippet}
-            </pre>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={handleCopyCreatorPrompt}
+                  >
+                    {copiedCreatorPrompt ? <Check size={14} aria-hidden="true" /> : <Sparkles size={14} aria-hidden="true" />}
+                    <span>{copiedCreatorPrompt ? 'Đã chép câu lệnh @Plugin Creator' : 'Chép câu lệnh gửi @Plugin Creator'}</span>
+                  </button>
+                  <CopyButton value={oauthDiscoveryUrl} label="link OAuth discovery" text="Chép OAuth Discovery" />
+                </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                Sẵn sàng: {tools.length} lệnh ({readCount} xem · {writeCount} cấu hình) · {resources.length} dữ liệu · {prompts.length} hướng dẫn
-              </span>
-              <CopyButton value={configSnippet} label="cấu hình kết nối AI" text="Chép cấu hình" />
-            </div>
+                <div className="field">
+                  <span className="field-label">Codex CLI (OAuth 2.1 + PKCE tự động)</span>
+                  <div className="copy-row">
+                    <input readOnly className="input mono" value={codexAddCommand} aria-label="Lệnh Codex CLI thêm MCP" />
+                    <CopyButton value={codexAddCommand} label="lệnh Codex CLI" text="Chép lệnh" />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+                  {clientTab === 'antigravity' ? (
+                    <>
+                      Dán vào <code className="mono">mcp_config.json</code> (Antigravity / Windsurf) hoặc <code className="mono">.cursor/mcp.json</code> (Cursor).
+                    </>
+                  ) : clientTab === 'claude' ? (
+                    <>Dán vào file cấu hình MCP của ứng dụng Claude Desktop trên máy tính.</>
+                  ) : (
+                    <>Gọi trực tiếp JSON-RPC qua HTTP POST từ cURL, n8n hoặc script nội bộ.</>
+                  )}
+                </div>
+
+                <pre
+                  className="flat-well mono"
+                  style={{
+                    margin: 0,
+                    padding: '10px 12px',
+                    fontSize: '11.5px',
+                    lineHeight: 1.45,
+                    overflowX: 'auto',
+                    whiteSpace: 'pre',
+                  }}
+                >
+                  {configSnippet}
+                </pre>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
+                    Sẵn sàng: {tools.length} lệnh ({readCount} xem · {writeCount} cấu hình) · {resources.length} dữ liệu · {prompts.length} hướng dẫn
+                  </span>
+                  <CopyButton
+                    value={configSnippet}
+                    label={clientTab === 'curl' ? 'lệnh cURL MCP' : 'cấu hình kết nối AI'}
+                    text={clientTab === 'curl' ? 'Chép cURL' : 'Chép cấu hình'}
+                  />
+                </div>
+              </>
+            )}
 
             <hr className="section-divider" />
 
@@ -638,37 +1108,205 @@ export function McpControlView({
                 })}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                Mẹo: Chép câu <strong style={{ color: 'var(--ink-secondary)' }}>&ldquo;Hãy kiểm tra và cấu hình trọn gói cửa hàng giúp tôi&rdquo;</strong> để AI tự rà soát từ A-Z.
+                Sẵn sàng: {tools.length} lệnh ({readCount} xem · {writeCount} cấu hình) · {resources.length} tài nguyên · {prompts.length} hướng dẫn.
               </div>
             </div>
-
-            <details className="raw-details">
-              <summary>
-                <span>Lệnh cURL / n8n (Dành cho lập trình viên)</span>
-                <span style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>HTTP POST JSON-RPC</span>
-              </summary>
-              <div className="raw-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <pre
-                  className="flat-well mono"
-                  style={{
-                    margin: 0,
-                    padding: 10,
-                    fontSize: '11.5px',
-                    lineHeight: 1.45,
-                    overflowX: 'auto',
-                    whiteSpace: 'pre',
-                  }}
-                >
-                  {curlSnippet}
-                </pre>
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <CopyButton value={curlSnippet} label="lệnh cURL MCP" text="Chép cURL" />
-                </div>
-              </div>
-            </details>
           </div>
         </section>
       </div>
+
+      {/* Connected OAuth 2.1 Sessions Manager */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Phiên OAuth 2.1 đang kết nối ({oauthSessions.length})</h2>
+            <p className="panel-sub">
+              Danh sách ứng dụng ChatGPT / Codex đã đăng nhập qua OAuth 2.1 + PKCE. Thu hồi ngay nếu ngừng sử dụng thiết bị.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void loadOauthSessions()}
+            disabled={loadingSessions}
+          >
+            <RefreshCw size={13} className={loadingSessions ? 'spin-icon' : ''} aria-hidden="true" />
+            <span>Làm mới phiên</span>
+          </button>
+        </div>
+
+        <div className="panel-body">
+          {oauthSessions.length === 0 ? (
+            <div className="empty-state" style={{ padding: '24px 16px' }}>
+              <div className="empty-state-icon" aria-hidden="true">
+                <KeyRound size={18} />
+              </div>
+              <h3>Chưa có ứng dụng OAuth 2.1 nào kết nối</h3>
+              <p style={{ marginBottom: 0 }}>
+                Khi bạn kết nối qua ChatGPT Web, ChatGPT App hoặc Codex CLI bằng OAuth 2.1, phiên đang hoạt động sẽ hiển thị tại đây để bạn kiểm soát và thu hồi 1 chạm.
+              </p>
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Ứng dụng / Client</th>
+                    <th>Phạm vi quyền</th>
+                    <th>Kết nối lúc</th>
+                    <th>Dùng gần nhất</th>
+                    <th className="align-right">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {oauthSessions.map((session) => {
+                    const canWrite = hasWriteScope(session.scope);
+                    const isRevoking = revokingSessionId === session.id;
+                    return (
+                      <tr key={session.id}>
+                        <td>
+                          <div style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>{session.client_name}</div>
+                          <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
+                            {session.client_id}
+                          </div>
+                        </td>
+                        <td>
+                          <span className={canWrite ? 'badge badge-brand' : 'badge badge-success'}>
+                            {canWrite ? 'Đọc & Ghi' : 'Chỉ đọc'}
+                          </span>
+                        </td>
+                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                          {formatSessionDate(session.created_at)}
+                        </td>
+                        <td className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                          {formatSessionDate(session.last_used_at)}
+                        </td>
+                        <td className="align-right">
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={isRevoking}
+                            onClick={() => void handleRevokeOauthSession(session.id)}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            <span>{isRevoking ? 'Đang thu hồi...' : 'Thu hồi'}</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Live 3-Widget MCP Apps Previewer */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Xem trước 3 Widget giao diện trong khung chat (MCP Apps UI)</h2>
+            <p className="panel-sub">
+              Chạy thử trực tiếp 3 thẻ giao diện <code className="mono">ui://pay-personal/*.html</code> với dữ liệu thật và tương tác <code className="mono">tools/call</code> qua <code className="mono">postMessage</code>.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div className="segmented">
+              {WIDGET_SPECS.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  className={activeWidget === w.id ? 'is-active' : ''}
+                  onClick={() => setActiveWidget(w.id)}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setPreviewTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              aria-label={previewTheme === 'light' ? 'Chuyển khung xem trước sang nền tối' : 'Chuyển khung xem trước sang nền sáng'}
+            >
+              {previewTheme === 'light' ? <Moon size={13} aria-hidden="true" /> : <Sun size={13} aria-hidden="true" />}
+              <span>{previewTheme === 'light' ? 'Nền tối' : 'Nền sáng'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void loadWidgetPreview(activeWidgetSpec)}
+              disabled={loadingWidget}
+            >
+              <RefreshCw size={13} className={loadingWidget ? 'spin-icon' : ''} aria-hidden="true" />
+              <span>Làm mới</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <AppWindow size={14} style={{ color: 'var(--brand-ink)' }} aria-hidden="true" />
+              <code className="mono">{activeWidgetSpec.uri}</code>
+              <span>· {activeWidgetSpec.caption}</span>
+            </div>
+            {lastWidgetEvent && (
+              <span className="badge badge-neutral" style={{ fontSize: '11.5px' }}>
+                {lastWidgetEvent}
+              </span>
+            )}
+          </div>
+
+          {widgetError ? (
+            <div className="empty-state" style={{ padding: '28px 16px' }}>
+              <div className="empty-state-icon" aria-hidden="true">
+                <AlertTriangle size={18} />
+              </div>
+              <h3>Chưa tải được widget xem trước</h3>
+              <p>{widgetError}</p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void loadWidgetPreview(activeWidgetSpec)}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                <span>Thử nạp lại</span>
+              </button>
+            </div>
+          ) : (
+            <div
+              className="flat-well"
+              style={{
+                padding: 10,
+                background: previewTheme === 'dark' ? '#09101d' : '#f1f5f9',
+              }}
+            >
+              {widgetHtml ? (
+                <iframe
+                  ref={iframeRef}
+                  title={`Xem trước MCP Widget: ${activeWidgetSpec.label}`}
+                  sandbox="allow-scripts"
+                  srcDoc={widgetHtml}
+                  style={{
+                    width: '100%',
+                    height: iframeHeight,
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-md)',
+                    background: previewTheme === 'dark' ? '#0f192d' : '#ffffff',
+                    display: 'block',
+                  }}
+                />
+              ) : (
+                <div style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)', fontSize: '13px' }}>
+                  Đang tải giao diện MCP App...
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Interactive MCP Tool Explorer & Calm Testbench */}
       <section className="panel">
