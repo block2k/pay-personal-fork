@@ -28,7 +28,7 @@ import {
 import type { CounterOrderDraft, EdgeCapabilities, TransactionRecord } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../shared/vn-speech';
-import { api, setOnUnauthorized } from './api';
+import { api, setOnUnauthorized, type AdminAuthMethod, type AdminPasswordSource } from './api';
 import { playTingTingSound, speakVietnamese, unlockAudioEngine } from './audio';
 import { ToastProvider, useToast } from './components/Toast';
 import { TransactionDetailDrawer } from './components/TransactionDetailDrawer';
@@ -168,6 +168,11 @@ function WorkspaceShell() {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [accessEmail, setAccessEmail] = useState<string | null>(null);
+  const [authMethod, setAuthMethod] = useState<AdminAuthMethod | null>(null);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [passwordSource, setPasswordSource] = useState<AdminPasswordSource | undefined>(undefined);
+  const [googleAuthEnabled, setGoogleAuthEnabled] = useState(false);
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
   const [edgeCapabilities, setEdgeCapabilities] = useState<EdgeCapabilities | undefined>(undefined);
   const [appTitle, setAppTitle] = useState('Pay Personal');
@@ -235,12 +240,17 @@ function WorkspaceShell() {
     }
   };
 
-  const checkSession = useCallback(async () => {
-    setCheckingAuth(true);
+  const checkSession = useCallback(async (silent = false) => {
+    if (!silent) setCheckingAuth(true);
     try {
       const res = await api.authMe();
       setAuthenticated(res.authenticated);
       setAccessEmail(res.access_email || null);
+      setAuthMethod(res.auth_method ?? null);
+      setUserEmail(res.user_email ?? res.access_email ?? null);
+      setPasswordSource(res.password_source);
+      setGoogleAuthEnabled(Boolean(res.google_auth_enabled));
+      setGoogleClientId(res.google_client_id || null);
       setTurnstileSiteKey(res.turnstile_site_key || null);
       setEdgeCapabilities(res.edge_capabilities);
       setAppTitle(normalizeDisplayTitle(res.app_title));
@@ -250,9 +260,11 @@ function WorkspaceShell() {
       setLastSyncClock(formatClock(new Date()));
     } catch {
       setAuthenticated(false);
+      setAuthMethod(null);
+      setUserEmail(null);
       setRuntimeOnline(false);
     } finally {
-      setCheckingAuth(false);
+      if (!silent) setCheckingAuth(false);
     }
   }, []);
 
@@ -379,6 +391,8 @@ function WorkspaceShell() {
   const handleLogout = async () => {
     await api.logout();
     setAuthenticated(false);
+    setAuthMethod(null);
+    setUserEmail(null);
     notify('Đã đăng xuất tài khoản quản trị');
   };
 
@@ -414,9 +428,11 @@ function WorkspaceShell() {
         passwordConfigured={passwordConfigured}
         turnstileSiteKey={turnstileSiteKey}
         generatedPassword={generatedPassword}
+        googleAuthEnabled={googleAuthEnabled}
+        googleClientId={googleClientId}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onSuccess={() => void checkSession()}
+        onSuccess={() => void checkSession(true)}
       />
     );
   }
@@ -534,10 +550,10 @@ function WorkspaceShell() {
               )}
             </>
           )}
-          {accessEmail && (
-            <div className="rail-email-pill" title={accessEmail}>
+          {(userEmail || accessEmail) && (
+            <div className="rail-email-pill" title={userEmail || accessEmail || ''}>
               <Database size={13} aria-hidden="true" />
-              <span>{accessEmail}</span>
+              <span>{userEmail || accessEmail}</span>
             </div>
           )}
           <button type="button" className="nav-btn nav-btn-logout" onClick={() => void handleLogout()}>
@@ -727,8 +743,14 @@ function WorkspaceShell() {
                 refreshTrigger={refreshTick}
                 edgeCapabilities={edgeCapabilities}
                 accessEmail={accessEmail}
+                authMethod={authMethod}
+                userEmail={userEmail}
+                passwordSource={passwordSource}
                 initialSection={settingsSection}
-                onSettingsSaved={() => setRefreshTick((n) => n + 1)}
+                onSettingsSaved={() => {
+                  setRefreshTick((n) => n + 1);
+                  void checkSession(true);
+                }}
                 onNavigate={navigate}
               />
             )}
