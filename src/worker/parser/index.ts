@@ -67,6 +67,15 @@ function foldVietnamese(str: string): string {
     .toLowerCase();
 }
 
+function stripCardProductNames(folded: string): string {
+  return folded
+    .replace(
+      /\b(?:visa|mastercard|master|jcb|amex|unionpay|napas|the(?:\s+(?:quoc\s+te|thanh\s+toan|ghi\s+no|tin\s+dung|ngan\s+hang|tpbank|vib|vpbank|acb|vcb|mbbank|techcombank|sacombank|bidv|vietinbank|hdbank|msb|ocb|timo|cake))?|card)\s+(?:debit|credit)\b/gi,
+      'the_nh',
+    )
+    .replace(/\b(?:debit|credit)\s+card\b/gi, 'the_nh');
+}
+
 export function stripNoiseForBankParsing(text: string): string {
   if (!text) return '';
   return text
@@ -631,8 +640,14 @@ function detectGenericBank(sender: string, subject: string, text: string): { cod
 
 const NON_TRANSACTION_NOTICE_RE = new RegExp(
   [
-    // Promotions, vouchers, ads, loan/credit offers
+    // Promotions, cashback rates/caps, card marketing CTAs, vouchers, ads, loan/credit offers
     'uu dai|khuyen mai|mo the|hoan tien len den|khong phai giao dich',
+    '(?:duoc\\s+)?hoan(?:\\s+tien)?\\s+\\d{1,3}\\s*%|(?:hoan(?:\\s+tien)?|giam(?:\\s+gia)?|thuong|tang)\\s+(?:toi\\s+da|len\\s+den)\\b',
+    '(?:-\\s*)?\\b(?:toi\\s+da|len\\s+den)\\s+[0-9]{1,3}(?:[.,][0-9]{3})*\\s*(?:d|vnd)\\b',
+    '[0-9]{1,3}(?:[.,][0-9]{3})+\\s*(?:d|vnd)\\s*\\/\\s*(?:thang|tuan|ngay|nam|ky|luot|hoa\\s+don|don)\\b',
+    '\\b(?:kham\\s+pha|dang\\s+ky|tham\\s+gia|mo|san|trai\\s+nghiem)\\s+ngay\\b|\\b(?:xem\\s+)?chi\\s+tiet\\s+tai\\b',
+    '\\b(?:xai|chi\\s+tieu|dung|quet)\\s+the\\b[^.\\n]{0,80}\\b(?:de\\s+duoc\\s+hoan|nhan\\s+hoan|moi\\s+ngay)\\b',
+    '\\bcho\\s+(?:hoa\\s+don|don(?:\\s+hang)?)\\s+tu\\s+[0-9]{1,3}(?:[.,][0-9]{3})*\\s*(?:d|vnd)\\b',
     'tang ban|nhan ngay|giam ngay|\\bvoucher\\b|the qua|ma giam gia|co hoi trung|han muc vay|vay nhanh|mo vi tra sau',
     // Bill-due reminders, unpaid call-to-action notices, payment requests, statements
     'den (?:ky|han) thanh toan|(?:sap|qua) (?:den )?han(?: thanh toan)?|han thanh toan',
@@ -649,17 +664,41 @@ const NON_TRANSACTION_NOTICE_RE = new RegExp(
 );
 
 const STRONG_BALANCE_SIGNAL_RE =
-  /(?:sd tk|so du (?:tk|moi|cuoi|hien tai|sau giao dich)|giao dich moi nhat|\bgd\s*:\s*[+-]|\bps\s*:\s*[+-]|[+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+\s*(?:vnd|d)\b|(?:(?:vua|da) nhan(?: duoc)?|nhan tien thanh cong|nap tien thanh cong|chuyen tien thanh cong|thanh toan thanh cong)\s+[0-9])/i;
+  /(?:sd tk|\bsd(?:\s+kha\s+dung)?\s*:\s*[0-9]|so du (?:tk|moi|cuoi|hien tai|sau giao dich|kha dung)|giao dich moi nhat|\bgd\s*:\s*[+-]|\bps\s*:\s*[+-]|[+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+\s*(?:vnd|d)\b|(?:(?:vua|da) nhan(?: duoc)?|nhan tien thanh cong|nap tien thanh cong|chuyen tien thanh cong|thanh toan thanh cong|giao dich[^\n.]{0,40}thanh cong)\s*:?\s*[+-]?\s*[0-9])/i;
 
 const UNSIGNED_TX_CONTEXT_RE =
   /(?:(?:vua|da) nhan|nhan duoc|nhan tien|cong tien|nap tien|ghi co|chuyen tien|chuyen khoan|(?:vua|da) chuyen|thanh toan thanh cong|giao dich thanh cong|(?:vua|da) thanh toan|rut tien|tru tien|ghi no|hoan tien thanh cong|bien dong|so du|\b(?:tk|stk|sd|gd|ps|nd)\b|tai khoan|\bcredit\b|\bdebit\b)/i;
 
+const UNSIGNED_VND_RE =
+  /(?<![A-Za-z0-9_=-])([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)\s*(?:VND|vnd|đ|Đ)(?![A-Za-z0-9_=-])/gi;
+
+const CAP_OR_MIN_PREFIX_RE =
+  /(?:toi\s+da|len\s+den|len\s+toi|(?:hoa\s+)?don\s+tu|chi\s+tu|gia\s+tu|han\s+muc(?:\s+len\s+den)?)\s*[:-]?\s*$/i;
+
+const PERIODIC_RATE_SUFFIX_RE =
+  /^\s*\/\s*(?:thang|tuan|ngay|nam|ky|luot|hoa\s+don|don|nguoi|the)\b/i;
+
+function extractUnsignedVndAmount(clean: string): string | null {
+  for (const m of clean.matchAll(UNSIGNED_VND_RE)) {
+    const idx = m.index ?? 0;
+    const prefix = foldVietnamese(clean.slice(Math.max(0, idx - 32), idx));
+    const suffix = foldVietnamese(clean.slice(idx + m[0].length, idx + m[0].length + 24));
+    if (CAP_OR_MIN_PREFIX_RE.test(prefix) || PERIODIC_RATE_SUFFIX_RE.test(suffix)) {
+      continue;
+    }
+    return m[1];
+  }
+  return null;
+}
+
 export function isExplicitNonTransactionNotice(subject: string, text: string): boolean {
   const clean = normalizePushNotificationText(stripNoiseForBankParsing(decodeHtmlEntities(text || '')));
   const foldedClean = foldVietnamese(clean);
+  const strippedFoldedClean = stripCardProductNames(foldedClean);
   const foldedNoticeProbe =
     foldedClean.split(/(?:\|nd|\bnd|noi\s+dung(?:\s+giao\s+dich)?|loi\s+nhan|mo\s+ta)\s*:/i)[0] ||
     foldedClean;
+  const strippedNoticeProbe = stripCardProductNames(foldedNoticeProbe);
   const foldedHeaderAndNotice = `${foldVietnamese(subject || '')} ${foldedNoticeProbe}`;
   return NON_TRANSACTION_NOTICE_RE.test(foldedHeaderAndNotice) && !STRONG_BALANCE_SIGNAL_RE.test(foldedClean);
 }
@@ -679,9 +718,11 @@ function parseGenericBankContent(
   res.raw_fields = { ...tableFields };
 
   const foldedClean = foldVietnamese(clean);
+  const strippedFoldedClean = stripCardProductNames(foldedClean);
   const foldedNoticeProbe =
     foldedClean.split(/(?:\|nd|\bnd|noi\s+dung(?:\s+giao\s+dich)?|loi\s+nhan|mo\s+ta)\s*:/i)[0] ||
     foldedClean;
+  const strippedNoticeProbe = stripCardProductNames(foldedNoticeProbe);
 
   if (isExplicitNonTransactionNotice(subject, clean)) {
     return res;
@@ -706,7 +747,7 @@ function parseGenericBankContent(
   }
 
   if (!rawAmount) {
-    const hasUnsignedTxContext = UNSIGNED_TX_CONTEXT_RE.test(foldedClean);
+    const hasUnsignedTxContext = UNSIGNED_TX_CONTEXT_RE.test(strippedFoldedClean);
     const m =
       // 1. Explicit labeled transaction amount
       clean.match(
@@ -718,19 +759,17 @@ function parseGenericBankContent(
       ) ||
       clean.match(
         /(?<![A-Za-z0-9_=-])([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)(?![0-9.,A-Za-z_=-])/i,
-      ) ||
-      // 3. Unsigned formatted VND amount with explicit currency (only when message has real transaction context)
-      (hasUnsignedTxContext
-        ? clean.match(
-            /(?<![A-Za-z0-9_=-])([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)\s*(?:VND|vnd|đ|Đ)(?![A-Za-z0-9_=-])/i,
-          )
-        : null);
+      );
     if (m) rawAmount = m[1];
+    // 3. Unsigned formatted VND amount with explicit currency (only when message has real transaction context & is not a cap/rate)
+    else if (hasUnsignedTxContext) {
+      rawAmount = extractUnsignedVndAmount(clean);
+    }
   }
 
   if (!rawBalance) {
     const bm = clean.match(
-      /(?:SD|s[oố]\s*d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i|\s+sau\s+giao\s+d[iị]ch)?|so\s*du(?:\s+cuoi|\s+moi|\s+hien\s+tai)?)[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|vnd|đ|d)?/i,
+      /(?:SD(?:\s+kh[aả]\s+d[uụ]ng|\s+kha\s+dung)?|s[oố]\s*d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i|\s+sau\s+giao\s+d[iị]ch|\s+kh[aả]\s+d[uụ]ng)?|so\s*du(?:\s+cuoi|\s+moi|\s+hien\s+tai|\s+kha\s+dung)?)[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|vnd|đ|d)?/i,
     );
     if (bm) rawBalance = bm[1];
   }
@@ -769,11 +808,11 @@ function parseGenericBankContent(
 
   const hasCreditCue =
     /(?:ghi co|\bcredit\b|(?:vua|da)\s+nhan|nhan duoc|nhan tien|cong tien|nap tien|hoan tien|tra lai|vua tang)/i.test(
-      foldedNoticeProbe,
+      strippedNoticeProbe,
     );
   const hasDebitCue =
     /(?:ghi no|\bdebit\b|rut tien|tru tien|chuyen tien di|phi dich vu|thanh toan thanh cong|(?:vua|da)\s+thanh toan|(?:ban\s+)?(?:vua|da)\s+chuyen\b|chuyen tien thanh cong)/i.test(
-      foldedNoticeProbe,
+      strippedNoticeProbe,
     );
 
   if (parsedAmt.direction) {

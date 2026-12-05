@@ -383,4 +383,77 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(momoOutPaid.transaction_type).toBe('debit');
     expect(momoOutPaid.amount).toBe(284416);
   });
+
+  it('rejects TPBank Visa Debit cashback promos and card marketing notices while preserving real card spend & cashback credits', () => {
+    const tpbankPromo = parseBankNotification({
+      sender: 'TPBank',
+      text: 'HOÀN 10% siêu thị, ẩm thực Xài thẻ TPBank Visa Debit mỗi ngày để được hoàn 10% - TỐI ĐA 130.000đ/ tháng khi chi tiêu siêu thị và nhà hàng trên toàn quốc nha! Khám phá ngay!',
+    });
+    expect(tpbankPromo.is_transaction).toBe(false);
+    expect(tpbankPromo.amount).toBe(0);
+
+    const siblingPromos = [
+      {
+        sender: 'VIB',
+        text: 'Chi tiêu thẻ VIB Mastercard Debit hoàn tiền tối đa 500.000đ/kỳ sao kê. Đăng ký ngay!',
+      },
+      {
+        sender: 'VPBank',
+        text: 'Giảm 50.000đ cho đơn từ 200.000đ khi quét thẻ Visa Credit tại nhà hàng. Tham gia ngay!',
+      },
+      {
+        sender: 'TPBank',
+        text: 'Chuyển tiền quốc tế phí chỉ từ 50.000đ, hạn mức tối đa 130.000đ/ tháng với thẻ TPBank Visa Debit',
+      },
+    ];
+    for (const sample of siblingPromos) {
+      const parsed = parseBankNotification(sample);
+      expect(parsed.is_transaction).toBe(false);
+      expect(parsed.amount).toBe(0);
+    }
+
+    const realTpbankDebit = parseBankNotification({
+      sender: 'TPBank',
+      text: '(TPBank): 05/12/26;11:18 TK: xxxx6888 PS:-130.000VND SD: 5.000.000VND ND: Sieu thi Winmart',
+    });
+    expect(realTpbankDebit.is_transaction).toBe(true);
+    expect(realTpbankDebit.bank_code).toBe('TPB');
+    expect(realTpbankDebit.transaction_type).toBe('debit');
+    expect(realTpbankDebit.amount).toBe(130000);
+    expect(realTpbankDebit.balance_after).toBe(5000000);
+
+    const realVisaDebitSpend = parseBankNotification({
+      sender: 'TPBank',
+      text: 'Giao dịch thẻ TPBank Visa Debit thành công: -130.000 VND tại Co.opmart. SD khả dụng: 2.000.000 VND',
+    });
+    expect(realVisaDebitSpend.is_transaction).toBe(true);
+    expect(realVisaDebitSpend.transaction_type).toBe('debit');
+    expect(realVisaDebitSpend.amount).toBe(130000);
+    expect(realVisaDebitSpend.balance_after).toBe(2000000);
+
+    const realUnsignedVisaCreditSpend = parseBankNotification({
+      sender: 'TPBank',
+      text: 'Thanh toán thành công 130.000 VND bằng thẻ Visa Credit tại Co.opmart',
+    });
+    expect(realUnsignedVisaCreditSpend.is_transaction).toBe(true);
+    expect(realUnsignedVisaCreditSpend.transaction_type).toBe('debit');
+    expect(realUnsignedVisaCreditSpend.amount).toBe(130000);
+
+    const realCashbackCredit = parseBankNotification({
+      sender: 'TPBank',
+      text: 'TPBank: Tài khoản xxxx6888 vừa nhận hoàn tiền +130.000đ chương trình Visa Debit. SD: 5.130.000đ',
+    });
+    expect(realCashbackCredit.is_transaction).toBe(true);
+    expect(realCashbackCredit.transaction_type).toBe('credit');
+    expect(realCashbackCredit.amount).toBe(130000);
+    expect(realCashbackCredit.balance_after).toBe(5130000);
+
+    const realTransferWithPromoNote = parseBankNotification({
+      sender: 'TPBank',
+      text: '(TPBank): 05/12/26;11:20 TK: xxxx6888 PS:+130.000VND SD: 5.130.000VND ND: hoan 10% tien an trua',
+    });
+    expect(realTransferWithPromoNote.is_transaction).toBe(true);
+    expect(realTransferWithPromoNote.transaction_type).toBe('credit');
+    expect(realTransferWithPromoNote.amount).toBe(130000);
+  });
 });

@@ -6,6 +6,9 @@ export const DEFAULT_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8';
 
 const AI_TIMEOUT_MS = 4500;
 
+const COMPLETED_TX_VERB_AMOUNT_RE =
+  /(?:(?:vừa|vua|đã|da)\s+nhận(?:\s+được|\s+duoc)?|nhận\s+tiền\s+thành\s+công|nhan\s+tien\s+thanh\s+cong|thanh\s+toán\s+thành\s+công|thanh\s+toan\s+thanh\s+cong|chuyển\s+tiền\s+thành\s+công|chuyen\s+tien\s+thanh\s+cong|giao\s+dịch\s+thành\s+công|giao\s+dich\s+thanh\s+cong)\s*:?\s*[+-]?\s*[0-9]/i;
+
 interface AiClassifierPayload {
   is_transaction?: unknown;
   transaction_type?: unknown;
@@ -29,13 +32,16 @@ export function shouldInvokeAiFallback(
   if (!cleanText) return false;
   if (isExplicitNonTransactionNotice(subject, cleanText)) return false;
 
-  // High-confidence regex match from a known bank or explicit +/- or balance snapshot -> skip AI
-  if (
-    regexResult.is_transaction &&
-    (regexResult.bank_code !== 'OTHER' ||
-      regexResult.balance_after !== null ||
-      /[+-]\s*[0-9]/.test(cleanText))
-  ) {
+  // High-confidence regex match requires structural anchors (balance snapshot, +/- sign, or known bank with account/ref/completed verb+amount)
+  const hasStructuralAnchor =
+    regexResult.balance_after !== null ||
+    /[+-]\s*[0-9]/.test(cleanText) ||
+    (regexResult.bank_code !== 'OTHER' &&
+      (regexResult.account_number !== null ||
+        regexResult.reference_code !== null ||
+        COMPLETED_TX_VERB_AMOUNT_RE.test(cleanText)));
+
+  if (regexResult.is_transaction && hasStructuralAnchor) {
     return false;
   }
 
@@ -97,7 +103,7 @@ export async function classifyWithWorkersAi(params: {
     'Return ONLY a JSON object with keys:',
     '{"is_transaction":boolean,"transaction_type":"credit"|"debit","amount":number,"bank_code":string|null,"bank_name":string|null,"account_number":string|null,"order_id":string|null,"reference_code":string|null,"sender_name":string|null,"description":string|null,"reason":string}',
     'Rules:',
-    '- Mark is_transaction=false for bill-due reminders (hóa đơn đến kỳ, chưa thanh toán, chạm để thanh toán), payment requests (yêu cầu chuyển tiền), promos/vouchers (tặng quà, hoàn tiền lên đến, ưu đãi), OTP, or failed/cancelled transactions.',
+    '- Mark is_transaction=false for bill-due reminders (hóa đơn đến kỳ, chưa thanh toán, chạm để thanh toán), payment requests (yêu cầu chuyển tiền), promos/cashback/card ads (tặng quà, hoàn X% tối đa ...đ/tháng, hoàn tiền lên đến, ưu đãi, xài/mở thẻ Visa Debit nhận ưu đãi, khám phá ngay), OTP, or failed/cancelled transactions.',
     '- Only mark is_transaction=true when money actually entered ("credit") or left ("debit") an account/wallet.',
     '- "amount" must be a positive integer in VND (no dots/commas).',
   ].join('\n');

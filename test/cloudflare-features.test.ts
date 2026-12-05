@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { shouldInvokeAiFallback } from '../src/worker/ai-classifier';
 import worker, { RealtimeHub } from '../src/worker/index';
 import type { Env } from '../src/worker/env';
+import { parseBankNotification } from '../src/worker/parser';
 import { clearAccessJwksCache } from '../src/worker/security';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 
@@ -173,6 +175,70 @@ describe('Cloudflare Workers AI, Durable Objects Realtime, Turnstile & Access', 
     const disabledJson = (await disabledRes.json()) as { status: string };
     expect(disabledJson.status).toBe('skipped');
     expect(aiRunMock.mock.calls.length).toBe(prevCalls);
+  });
+
+  it('requires structural anchors to skip Workers AI on known banks and verifies ambiguous known-bank notices via AI', async () => {
+    const ambiguousText = 'TPBank thông báo hạn mức chi tiêu thẻ của bạn là 130.000đ';
+    expect(
+      shouldInvokeAiFallback(
+        {
+          is_transaction: true,
+          bank_code: 'TPB',
+          bank_name: 'TPBank',
+          amount: 130000,
+          transaction_type: 'credit',
+          order_id: null,
+          reference_code: null,
+          account_number: null,
+          sender_name: null,
+          sender_account: null,
+          sender_bank: null,
+          transaction_date: null,
+          balance_after: null,
+          description: ambiguousText,
+          raw_fields: {},
+        },
+        '',
+        ambiguousText,
+      ),
+    ).toBe(true);
+
+    const acbText = 'ACB: TK 10203040 +425.000 VND ND: DH7788';
+    const acbParsed = parseBankNotification({ sender: 'ACB', text: acbText });
+    expect(shouldInvokeAiFallback(acbParsed, '', acbText)).toBe(false);
+
+    const momoText = 'MoMo: Bạn vừa nhận được 200.000đ từ NGUYEN VAN A';
+    const momoParsed = parseBankNotification({ sender: 'MoMo', text: momoText });
+    expect(shouldInvokeAiFallback(momoParsed, '', momoText)).toBe(false);
+
+    const aiRunMock = vi.fn().mockResolvedValueOnce({
+      response: JSON.stringify({
+        is_transaction: false,
+        transaction_type: 'credit',
+        amount: 0,
+        reason: 'Thông báo hạn mức thẻ, không phải biến động số dư',
+      }),
+    });
+    const aiEnv: Env = {
+      ...env,
+      AI: { run: aiRunMock } as unknown as Ai,
+    };
+    const ambiguousRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Api-Key': 'pp_live_test_ingest_key' },
+        body: JSON.stringify({
+          sender: 'TPBank',
+          message: 'TPBank: Tài khoản nhận thông báo hạn mức chi tiêu 130.000 VND',
+        }),
+      }),
+      aiEnv,
+    );
+    expect(ambiguousRes.status).toBe(200);
+    const ambiguousJson = (await ambiguousRes.json()) as { status: string; processed_count: number };
+    expect(ambiguousJson.status).toBe('skipped');
+    expect(ambiguousJson.processed_count).toBe(0);
+    expect(aiRunMock).toHaveBeenCalledTimes(1);
   });
 
   it('broadcasts transactions through Durable Object RealtimeHub and guards /api/realtime/ws', async () => {
