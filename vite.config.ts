@@ -43,6 +43,22 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
+      '/userapi': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: true,
+      },
+      '/img': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: true,
+      },
+      '/qr.png': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: true,
+      },
+      '/openapi.json': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: true,
+      },
     },
   },
 });

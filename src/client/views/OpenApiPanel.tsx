@@ -671,7 +671,7 @@ export function OpenApiPanel({ refreshTrigger = 0 }: { refreshTrigger?: number }
               <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--ink-muted)' }}>
                 Điểm kết nối công khai
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start', width: '100%', minWidth: 0 }}>
                 <CopyChip
                   value={streamUrl}
                   label="URL WebSocket Stream"
@@ -1217,6 +1217,7 @@ export function OpenApiPanel({ refreshTrigger = 0 }: { refreshTrigger?: number }
         ref={secretDialogRef}
         className="modal-box"
         aria-label="API Key vừa tạo"
+        onClose={() => setCreatedSecret(null)}
         onClick={(e) => {
           if (e.target === secretDialogRef.current) secretDialogRef.current.close();
         }}

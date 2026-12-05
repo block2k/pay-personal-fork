@@ -27,41 +27,20 @@ import type {
   WebhookRule,
 } from '../shared/types';
 
+import type { OpenApiKeyRecord, OpenApiKeysMeta, OpenApiScope } from '../shared/open-api';
+
 export type {
   AdminAuthMethod,
   AdminPasswordSource,
   AdminSessionRecord,
   McpOauthClientRecord,
   McpToolGroupId,
+  OpenApiKeyRecord,
+  OpenApiKeysMeta,
+  OpenApiScope,
 };
 
 export type AppSettingsWithOtter = AppSettings;
-
-export type OpenApiScope = 'events:stream' | 'transactions:read' | 'links:read' | 'links:write';
-
-export interface OpenApiKeyRecord {
-  id: number;
-  name: string;
-  key_prefix: string;
-  scopes: OpenApiScope[];
-  allowed_banks: string[];
-  order_prefixes: string[];
-  allowed_origins: string[];
-  allow_sensitive: boolean;
-  is_active: boolean;
-  online_sockets: number;
-  last_used_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface OpenApiKeysMeta {
-  total_online_sockets: number;
-  latest_event_id: number;
-  stream_url: string;
-  openapi_url: string;
-  docs_url: string;
-}
 
 export class UnauthorizedError extends Error {
   constructor(message = 'Phiên đăng nhập hết hạn') {

@@ -120,7 +120,7 @@ import {
 } from './web-push';
 import { matchesImageMagicBytes, scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
 import { checkSystemVersion } from './updater';
-import { isTxVisibleToKey } from '../shared/open-api';
+import { isTxVisibleToKey, matchesIfNoneMatch } from '../shared/open-api';
 import {
   authenticateOpenApiKey,
   createOpenApiKeyAdmin,
@@ -272,15 +272,6 @@ function buildEdgeCacheHitResponse(
     statusText: cached.statusText,
     headers,
   });
-}
-
-function matchesIfNoneMatch(header: string | null, etag: string): boolean {
-  if (!header) return false;
-  const trimmed = header.trim();
-  if (trimmed === '*') return true;
-  const normalizeTag = (t: string) => t.trim().replace(/^W\//i, '');
-  const target = normalizeTag(etag);
-  return trimmed.split(',').some((part) => normalizeTag(part) === target);
 }
 
 async function enforceTokenRateLimit(db: D1Database, request: Request): Promise<void> {
@@ -592,8 +583,8 @@ async function verifySepayPullAuth(
   env: Env,
   waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<
-  | { ok: true; apiKey?: CachedApiKey }
-  | { ok: false; status: number; reason: string; extraHeaders?: Record<string, string> }
+  | { ok: true; apiKey?: CachedApiKey; corsOrigin?: string | null }
+  | { ok: false; status: number; reason: string; extraHeaders?: Record<string, string>; corsOrigin?: string | null }
 > {
   const extracted = extractOpenApiToken(request, false);
   if (extracted.queryForbidden) {
@@ -607,15 +598,31 @@ async function verifySepayPullAuth(
       recordTokenFailure,
     });
     if (!res.ok) {
-      return { ok: false, status: res.status, reason: res.body.error, extraHeaders: res.headers };
+      return {
+        ok: false,
+        status: res.status,
+        reason: res.body.error,
+        extraHeaders: res.headers,
+        corsOrigin: res.corsOrigin,
+      };
     }
-    return { ok: true, apiKey: res.key };
+    return { ok: true, apiKey: res.key, corsOrigin: res.corsOrigin };
   }
   const legacy = await verifyApiKeyAuth(request, env);
   if (!legacy.ok) {
     return { ok: false, status: 401, reason: legacy.reason || 'Unauthorized' };
   }
   return { ok: true };
+}
+
+function buildSepayCorsHeaders(corsOrigin?: string | null, extraHeaders?: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = { ...extraHeaders };
+  if (corsOrigin) {
+    out['Access-Control-Allow-Origin'] = corsOrigin;
+    out['Access-Control-Expose-Headers'] = 'X-RateLimit-Remaining';
+    out['Vary'] = 'Origin';
+  }
+  return out;
 }
 
 async function verifyStaffToken(
@@ -1285,6 +1292,21 @@ async function handleApiRequest(
   }
 
   // ─── SePay-Compatible Pull API (/api/sepay/* & /userapi/*) ───────────────
+  if (method === 'OPTIONS' && (path.startsWith('/api/sepay/') || path.startsWith('/userapi/'))) {
+    const reqOrigin = request.headers.get('origin')?.trim() || '*';
+    return new Response(null, {
+      status: 204,
+      headers: {
+        ...SECURITY_HEADERS,
+        'Access-Control-Allow-Origin': reqOrigin,
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Authorization, X-Api-Key, Content-Type',
+        'Access-Control-Max-Age': '86400',
+        Vary: 'Origin',
+      },
+    });
+  }
+
   if (
     method === 'GET' &&
     (path === '/api/sepay/transactions/list' ||
@@ -1292,7 +1314,13 @@ async function handleApiRequest(
       path === '/userapi/v2/transactions')
   ) {
     const auth = await verifySepayPullAuth(request, env, waitUntil);
-    if (!auth.ok) return json({ status: auth.status, error: auth.reason }, auth.status, auth.extraHeaders);
+    if (!auth.ok) {
+      return json(
+        { status: auth.status, error: auth.reason },
+        auth.status,
+        buildSepayCorsHeaders(auth.corsOrigin, auth.extraHeaders),
+      );
+    }
     const sinceIdRaw = url.searchParams.get('since_id');
     const amtInRaw = url.searchParams.get('amount_in');
     const amtOutRaw = url.searchParams.get('amount_out');
@@ -1312,28 +1340,46 @@ async function handleApiRequest(
       ? rawList.filter((tx) => isTxVisibleToKey(tx, auth.apiKey!)).slice(0, reqLimit)
       : rawList;
     const allowSensitive = auth.apiKey ? auth.apiKey.allow_sensitive : true;
-    return json({
-      status: 200,
-      error: null,
-      messages: { success: true },
-      transactions: list.map((tx) => toSepayTransactionDto(tx, allowSensitive)),
-    });
+    return json(
+      {
+        status: 200,
+        error: null,
+        messages: { success: true },
+        transactions: list.map((tx) => toSepayTransactionDto(tx, allowSensitive)),
+      },
+      200,
+      buildSepayCorsHeaders(auth.corsOrigin),
+    );
   }
 
   const sepayDetailMatch = path.match(/^\/(?:api\/sepay|userapi)\/transactions\/details\/(\d+)$/);
   if (method === 'GET' && sepayDetailMatch) {
     const auth = await verifySepayPullAuth(request, env, waitUntil);
-    if (!auth.ok) return json({ status: auth.status, error: auth.reason }, auth.status, auth.extraHeaders);
+    if (!auth.ok) {
+      return json(
+        { status: auth.status, error: auth.reason },
+        auth.status,
+        buildSepayCorsHeaders(auth.corsOrigin, auth.extraHeaders),
+      );
+    }
     const tx = await getTransactionDetail(env.DB, Number(sepayDetailMatch[1]));
     if (!tx || (auth.apiKey && !isTxVisibleToKey(tx, auth.apiKey))) {
-      return json({ status: 404, error: 'Transaction not found' }, 404);
+      return json(
+        { status: 404, error: 'Transaction not found' },
+        404,
+        buildSepayCorsHeaders(auth.corsOrigin),
+      );
     }
-    return json({
-      status: 200,
-      error: null,
-      messages: { success: true },
-      transaction: toSepayTransactionDto(tx, auth.apiKey ? auth.apiKey.allow_sensitive : true),
-    });
+    return json(
+      {
+        status: 200,
+        error: null,
+        messages: { success: true },
+        transaction: toSepayTransactionDto(tx, auth.apiKey ? auth.apiKey.allow_sensitive : true),
+      },
+      200,
+      buildSepayCorsHeaders(auth.corsOrigin),
+    );
   }
 
   if (
@@ -1341,25 +1387,35 @@ async function handleApiRequest(
     (path === '/api/sepay/bankaccounts/list' || path === '/userapi/bankaccounts/list')
   ) {
     const auth = await verifySepayPullAuth(request, env, waitUntil);
-    if (!auth.ok) return json({ status: auth.status, error: auth.reason }, auth.status, auth.extraHeaders);
+    if (!auth.ok) {
+      return json(
+        { status: auth.status, error: auth.reason },
+        auth.status,
+        buildSepayCorsHeaders(auth.corsOrigin, auth.extraHeaders),
+      );
+    }
     const allAccounts = await listBankAccounts(env.DB);
     const accounts =
       auth.apiKey && auth.apiKey.allowed_banks.length > 0
         ? allAccounts.filter((a) => auth.apiKey!.allowed_banks.includes(a.bank_code.trim().toUpperCase()))
         : allAccounts;
-    return json({
-      status: 200,
-      error: null,
-      messages: { success: true },
-      bankaccounts: accounts.map((a) => ({
-        id: String(a.id),
-        bank_short_name: a.bank_name,
-        bank_code: a.bank_code,
-        account_number: a.account_number,
-        account_holder_name: a.account_holder,
-        active: '1',
-      })),
-    });
+    return json(
+      {
+        status: 200,
+        error: null,
+        messages: { success: true },
+        bankaccounts: accounts.map((a) => ({
+          id: String(a.id),
+          bank_short_name: a.bank_name,
+          bank_code: a.bank_code,
+          account_number: a.account_number,
+          account_holder_name: a.account_holder,
+          active: '1',
+        })),
+      },
+      200,
+      buildSepayCorsHeaders(auth.corsOrigin),
+    );
   }
 
   // ─── Staff / Cashier Read-Only Feed (Hides balance_after & debits) ───────

@@ -1,13 +1,14 @@
 import { findBank } from '../shared/banks';
 import {
   computeEffectivePaymentLinkStatus,
+  formatStoredOpenApiEventRow,
   hasOpenApiScope,
   isLinkVisibleToKey,
   isTxVisibleToKey,
+  matchesIfNoneMatch,
   OPEN_API_SCOPES,
   toOpenApiBankAccount,
   toOpenApiPaymentLink,
-  toOpenApiPaymentLinkSnapshot,
   toOpenApiTransaction,
   type OpenApiBankAccount,
   type OpenApiErrorResponse,
@@ -16,11 +17,11 @@ import {
   type OpenApiKeyRecord,
   type OpenApiKeysMeta,
   type OpenApiPaymentLink,
-  type OpenApiPaymentLinkSnapshot,
   type OpenApiScope,
   type OpenApiTransaction,
 } from '../shared/open-api';
-import type { PaymentLinkRecord, TransactionRecord } from '../shared/types';
+import { APP_VERSION } from '../shared/version';
+import type { TransactionRecord } from '../shared/types';
 import { normalizeAccountNumber } from '../shared/vietqr';
 import { generateRandomSecret, sha256Hex } from './crypto';
 import {
@@ -48,6 +49,14 @@ const LAST_USED_THROTTLE_MS = 15 * 60 * 1000;
 const REST_RATE_LIMIT_MAX = 120;
 const WS_RATE_LIMIT_MAX = 20;
 const RATE_WINDOW_MS = 60_000;
+const MAX_OPEN_API_JSON_BYTES = 16 * 1024;
+const MAX_PAYMENT_LINK_AMOUNT = 10_000_000_000;
+const MAX_PAYMENT_LINK_EXPIRES_MINUTES = 43_200;
+const MAX_RATE_ENTRIES_BEFORE_PRUNE = 500;
+const SUBPROTOCOL_KEY_RE = /^ppk_[A-Za-z0-9_-]{12,96}$/;
+const FORBIDDEN_QUERY_PARAM_RE = /^(?:api_?key|access_?token|token|key)$/i;
+
+const openApiSpecCache = new Map<string, { bodyStr: string; etag: string }>();
 
 export interface CachedApiKey extends OpenApiKeyFilterConfig {
   key_prefix: string;
@@ -152,6 +161,10 @@ function checkInMemoryRateLimit(
   if (!map) {
     map = new Map();
     store.set(db, map);
+  } else if (map.size > MAX_RATE_ENTRIES_BEFORE_PRUNE) {
+    for (const [k, entry] of map) {
+      if (entry.resetAt <= now) map.delete(k);
+    }
   }
   const existing = map.get(keyId);
   if (!existing || existing.resetAt <= now) {
@@ -176,6 +189,10 @@ function touchApiKeyLastUsedThrottled(
   if (!map) {
     map = new Map();
     lastUsedThrottle.set(db, map);
+  } else if (map.size > MAX_RATE_ENTRIES_BEFORE_PRUNE) {
+    for (const [k, ts] of map) {
+      if (now - ts >= LAST_USED_THROTTLE_MS) map.delete(k);
+    }
   }
   const last = map.get(keyId) || 0;
   if (now - last < LAST_USED_THROTTLE_MS) return;
@@ -188,13 +205,32 @@ function touchApiKeyLastUsedThrottled(
   if (waitUntil) waitUntil(p);
 }
 
+export async function getActiveApiKeyOrderPrefixes(db: D1Database): Promise<string[]> {
+  try {
+    const byHash = await loadActiveApiKeysByHash(db);
+    if (byHash.size === 0) return [];
+    const seen = new Set<string>();
+    for (const key of byHash.values()) {
+      for (const prefix of key.order_prefixes) {
+        const clean = prefix.trim().toUpperCase();
+        if (clean) seen.add(clean);
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
 export function extractOpenApiToken(
   request: Request,
   isStreamWs = false,
 ): { token: string; queryForbidden: boolean; usedSubprotocol: boolean } {
   const url = new URL(request.url);
-  if (url.searchParams.has('api_key')) {
-    return { token: '', queryForbidden: true, usedSubprotocol: false };
+  for (const [paramKey, paramVal] of url.searchParams.entries()) {
+    if (FORBIDDEN_QUERY_PARAM_RE.test(paramKey) || paramVal.trim().startsWith('ppk_')) {
+      return { token: '', queryForbidden: true, usedSubprotocol: false };
+    }
   }
   const xApiKey = request.headers.get('x-api-key')?.trim() || '';
   if (xApiKey) {
@@ -213,8 +249,8 @@ export function extractOpenApiToken(
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const keyPart = parts.find((p) => p.startsWith('ppk_'));
-    if (keyPart) {
+    const keyPart = parts.find((p) => SUBPROTOCOL_KEY_RE.test(p));
+    if (keyPart && parts.includes('pay-v1')) {
       return { token: keyPart, queryForbidden: false, usedSubprotocol: true };
     }
   }
@@ -707,7 +743,7 @@ export function buildOpenApiV1Spec(origin: string, appTitle: string): Record<str
     openapi: '3.1.0',
     info: {
       title: `${appTitle} — Open API & Realtime Stream v1`,
-      version: '1.3.0',
+      version: APP_VERSION,
       description:
         'Scoped REST & WebSocket Hibernation API for Pay Personal. Zero idle compute on Cloudflare Free.',
     },
@@ -880,17 +916,8 @@ function escapeSqlLike(val: string): string {
   return val.replace(/[\\%_]/g, '\\$&');
 }
 
-function matchesIfNoneMatch(header: string | null, etag: string): boolean {
-  if (!header) return false;
-  const trimmed = header.trim();
-  if (trimmed === '*') return true;
-  const normalize = (t: string) => t.trim().replace(/^W\//i, '');
-  const target = normalize(etag);
-  return trimmed.split(',').some((part) => normalize(part) === target);
-}
-
-function v1Json(
-  data: unknown,
+function v1JsonString(
+  bodyStr: string,
   status: number,
   securityHeaders: Record<string, string>,
   opts: {
@@ -910,43 +937,80 @@ function v1Json(
     headers['Access-Control-Allow-Origin'] = opts.corsOrigin;
     headers['Access-Control-Expose-Headers'] = 'ETag, Retry-After, X-RateLimit-Remaining';
   }
-  return new Response(JSON.stringify(data), { status, headers });
+  return new Response(bodyStr, { status, headers });
 }
 
-function formatHubEventRowForKey(
-  row: { id: number; event_type: string; payload: string; created_at: string },
-  key: CachedApiKey,
-): OpenApiEventEnvelope | null {
-  try {
-    const parsed = JSON.parse(row.payload) as Record<string, unknown>;
-    if (row.event_type === 'transaction.created') {
-      if (!hasOpenApiScope(key.scopes, ['events:stream', 'transactions:read'])) return null;
-      const tx = parsed as unknown as TransactionRecord;
-      if (!isTxVisibleToKey(tx, key)) return null;
-      return {
-        event_id: Number(row.id),
-        type: 'transaction.created',
-        test: false,
-        timestamp: row.created_at,
-        data: toOpenApiTransaction(tx, key.allow_sensitive),
-      };
-    }
-    if (row.event_type === 'payment_link.updated') {
-      if (!hasOpenApiScope(key.scopes, ['events:stream', 'links:read'])) return null;
-      const link = parsed as unknown as PaymentLinkRecord;
-      if (!isLinkVisibleToKey(link, key)) return null;
-      return {
-        event_id: Number(row.id),
-        type: 'payment_link.updated',
-        test: false,
-        timestamp: row.created_at,
-        data: toOpenApiPaymentLinkSnapshot(link, row.created_at),
-      };
-    }
-  } catch {
-    return null;
+function v1Json(
+  data: unknown,
+  status: number,
+  securityHeaders: Record<string, string>,
+  opts: {
+    corsOrigin?: string | null;
+    extraHeaders?: Record<string, string>;
+    cacheControl?: string;
+  } = {},
+): Response {
+  return v1JsonString(JSON.stringify(data), status, securityHeaders, opts);
+}
+
+async function readBoundedOpenApiJson(
+  request: Request,
+): Promise<
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (Number.isFinite(declared) && declared > MAX_OPEN_API_JSON_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+      error: `Kích thước JSON vượt quá giới hạn ${MAX_OPEN_API_JSON_BYTES / 1024} KB`,
+    };
   }
-  return null;
+  let raw = '';
+  if (request.body) {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_OPEN_API_JSON_BYTES) {
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            status: 413,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: `Kích thước JSON vượt quá giới hạn ${MAX_OPEN_API_JSON_BYTES / 1024} KB`,
+          };
+        }
+        raw += decoder.decode(value, { stream: true });
+      }
+    }
+    raw += decoder.decode();
+  } else {
+    raw = await request.text();
+    if (new TextEncoder().encode(raw).byteLength > MAX_OPEN_API_JSON_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        code: 'PAYLOAD_TOO_LARGE',
+        error: `Kích thước JSON vượt quá giới hạn ${MAX_OPEN_API_JSON_BYTES / 1024} KB`,
+      };
+    }
+  }
+  try {
+    const parsed = raw.trim() ? (JSON.parse(raw) as unknown) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, status: 400, code: 'BAD_REQUEST', error: 'Payload JSON không hợp lệ' };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, status: 400, code: 'BAD_REQUEST', error: 'Payload JSON không hợp lệ' };
+  }
 }
 
 export async function handleOpenApiV1Request(
@@ -980,22 +1044,32 @@ export async function handleOpenApiV1Request(
     });
   }
 
-  // 1. GET /api/v1/openapi.json (public)
+  // 1. GET /api/v1/openapi.json (public, memoized per origin + appTitle + APP_VERSION)
   if (method === 'GET' && path === '/api/v1/openapi.json') {
-    const spec = buildOpenApiV1Spec(url.origin, deps.appTitle);
-    const bodyStr = JSON.stringify(spec);
-    const etag = `"openapi-v1-${(await sha256Hex(bodyStr)).slice(0, 24)}"`;
+    const memoKey = `${url.origin}\0${deps.appTitle}\0${APP_VERSION}`;
+    let cachedSpec = openApiSpecCache.get(memoKey);
+    if (!cachedSpec) {
+      const spec = buildOpenApiV1Spec(url.origin, deps.appTitle);
+      const bodyStr = JSON.stringify(spec);
+      const etag = `"openapi-v1-${(await sha256Hex(bodyStr)).slice(0, 24)}"`;
+      if (openApiSpecCache.size >= 16) {
+        const oldestKey = openApiSpecCache.keys().next().value;
+        if (oldestKey !== undefined) openApiSpecCache.delete(oldestKey);
+      }
+      cachedSpec = { bodyStr, etag };
+      openApiSpecCache.set(memoKey, cachedSpec);
+    }
     const publicHeaders: Record<string, string> = {
       ...deps.securityHeaders,
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Expose-Headers': 'ETag',
       'Cache-Control': 'public, max-age=3600',
-      ETag: etag,
+      ETag: cachedSpec.etag,
     };
-    if (matchesIfNoneMatch(request.headers.get('if-none-match'), etag)) {
+    if (matchesIfNoneMatch(request.headers.get('if-none-match'), cachedSpec.etag)) {
       return new Response(null, { status: 304, headers: publicHeaders });
     }
-    return new Response(bodyStr, {
+    return new Response(cachedSpec.bodyStr, {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...publicHeaders },
     });
@@ -1005,7 +1079,7 @@ export async function handleOpenApiV1Request(
   if (method === 'GET' && path === '/api/v1/stream') {
     const auth = await authenticateOpenApiKey(request, env, {
       isStreamWs: true,
-      requiredScopes: ['events:stream', 'transactions:read'],
+      requiredScopes: ['events:stream', 'transactions:read', 'links:read'],
       waitUntil: deps.waitUntil,
       enforceTokenRateLimit: deps.enforceTokenRateLimit,
       recordTokenFailure: deps.recordTokenFailure,
@@ -1038,19 +1112,23 @@ export async function handleOpenApiV1Request(
     const sinceParam = url.searchParams.get('since_id');
     hubUrl.search = '';
     hubUrl.searchParams.set('role', 'apikey');
-    hubUrl.searchParams.set('key_id', String(auth.key.id));
-    hubUrl.searchParams.set('key_name', auth.key.name);
-    hubUrl.searchParams.set('scopes', JSON.stringify(auth.key.scopes));
-    hubUrl.searchParams.set('allowed_banks', JSON.stringify(auth.key.allowed_banks));
-    hubUrl.searchParams.set('order_prefixes', JSON.stringify(auth.key.order_prefixes));
-    hubUrl.searchParams.set('allow_sensitive', auth.key.allow_sensitive ? '1' : '0');
     if (sinceParam !== null && sinceParam !== '') {
       hubUrl.searchParams.set('since_id', sinceParam);
     }
-    if (auth.usedSubprotocol) {
-      hubUrl.searchParams.set('subprotocol', 'pay-v1');
-    }
-    return stub.fetch(new Request(hubUrl.toString(), request));
+    const internalHeaders = new Headers(request.headers);
+    internalHeaders.set(
+      'X-Internal-Hub-Auth',
+      JSON.stringify({
+        key_id: auth.key.id,
+        key_name: auth.key.name,
+        scopes: auth.key.scopes,
+        allowed_banks: auth.key.allowed_banks,
+        order_prefixes: auth.key.order_prefixes,
+        allow_sensitive: auth.key.allow_sensitive,
+        subprotocol: auth.usedSubprotocol ? 'pay-v1' : undefined,
+      }),
+    );
+    return stub.fetch(new Request(hubUrl.toString(), { method: request.method, headers: internalHeaders }));
   }
 
   // 3. GET /api/v1/events
@@ -1072,7 +1150,7 @@ export async function handleOpenApiV1Request(
     const hubRes = await getOpenApiHubEvents(env, sinceId, 100);
     const filtered: OpenApiEventEnvelope[] = [];
     for (const row of hubRes.rows) {
-      const formatted = formatHubEventRowForKey(row, auth.key);
+      const formatted = formatStoredOpenApiEventRow(row, auth.key);
       if (formatted) {
         filtered.push(formatted);
         if (filtered.length >= limit) break;
@@ -1104,7 +1182,7 @@ export async function handleOpenApiV1Request(
       }
       return new Response(null, { status: 304, headers });
     }
-    return v1Json(payload, 200, deps.securityHeaders, {
+    return v1JsonString(bodyStr, 200, deps.securityHeaders, {
       corsOrigin: auth.corsOrigin,
       cacheControl: 'private, no-cache',
       extraHeaders: baseHeaders,
@@ -1150,19 +1228,19 @@ export async function handleOpenApiV1Request(
         bindings.push(typeParam);
       }
       if (auth.key.allowed_banks.length > 0) {
-        clauses.push(`UPPER(bank_code) IN (${auth.key.allowed_banks.map(() => '?').join(', ')})`);
+        clauses.push(`bank_code IN (${auth.key.allowed_banks.map(() => '?').join(', ')})`);
         bindings.push(...auth.key.allowed_banks);
       }
       if (bankCodeParam) {
-        clauses.push('UPPER(bank_code) = ?');
+        clauses.push('bank_code = ?');
         bindings.push(bankCodeParam);
       }
       if (orderCodeParam) {
-        clauses.push('UPPER(order_id) = ?');
+        clauses.push('order_id = ?');
         bindings.push(orderCodeParam);
       }
       if (auth.key.order_prefixes.length > 0) {
-        const prefixConds = auth.key.order_prefixes.map(() => "UPPER(order_id) LIKE ? ESCAPE '\\'");
+        const prefixConds = auth.key.order_prefixes.map(() => "order_id LIKE ? ESCAPE '\\'");
         clauses.push(`(order_id IS NOT NULL AND (${prefixConds.join(' OR ')}))`);
         for (const p of auth.key.order_prefixes) {
           bindings.push(`${escapeSqlLike(p)}%`);
@@ -1185,7 +1263,8 @@ export async function handleOpenApiV1Request(
 
     const latestId = data.length > 0 ? Math.max(...data.map((t) => t.id)) : sinceId;
     const payload = { data, meta: { count: data.length, latest_id: latestId } };
-    const etag = `"tx-${(await sha256Hex(JSON.stringify(payload))).slice(0, 24)}"`;
+    const bodyStr = JSON.stringify(payload);
+    const etag = `"tx-${(await sha256Hex(bodyStr)).slice(0, 24)}"`;
     const baseHeaders = {
       ETag: etag,
       'X-RateLimit-Remaining': String(auth.rateRemaining),
@@ -1203,7 +1282,7 @@ export async function handleOpenApiV1Request(
       }
       return new Response(null, { status: 304, headers });
     }
-    return v1Json(payload, 200, deps.securityHeaders, {
+    return v1JsonString(bodyStr, 200, deps.securityHeaders, {
       corsOrigin: auth.corsOrigin,
       cacheControl: 'private, no-cache',
       extraHeaders: baseHeaders,
@@ -1294,9 +1373,15 @@ export async function handleOpenApiV1Request(
       await ensureSchema(env.DB);
       const statusFilter = (url.searchParams.get('status') || '').trim().toLowerCase();
       const limit = Math.min(100, Math.max(1, Math.floor(Number(url.searchParams.get('limit') || 50) || 50)));
-      const fetchCap = statusFilter || auth.key.allowed_banks.length > 0 || auth.key.order_prefixes.length > 0 ? 250 : limit;
-      const { results } = await env.DB.prepare('SELECT * FROM payment_links ORDER BY id DESC LIMIT ?')
-        .bind(fetchCap)
+      const fetchCap = statusFilter || auth.key.order_prefixes.length > 0 ? 250 : limit;
+      const whereSql =
+        auth.key.allowed_banks.length > 0
+          ? `WHERE bank_code IN (${auth.key.allowed_banks.map(() => '?').join(', ')})`
+          : '';
+      const bindings: unknown[] =
+        auth.key.allowed_banks.length > 0 ? [...auth.key.allowed_banks, fetchCap] : [fetchCap];
+      const { results } = await env.DB.prepare(`SELECT * FROM payment_links ${whereSql} ORDER BY id DESC LIMIT ?`)
+        .bind(...bindings)
         .all<Record<string, unknown>>();
       const nowIso = new Date().toISOString();
       const data: OpenApiPaymentLink[] = [];
@@ -1328,38 +1413,71 @@ export async function handleOpenApiV1Request(
         });
       }
 
-      let body: Record<string, unknown>;
-      try {
-        const raw = await request.text();
-        const parsed = raw.trim() ? (JSON.parse(raw) as unknown) : {};
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return v1Json(
-            { error: 'Payload JSON không hợp lệ', code: 'BAD_REQUEST', status: 400 },
-            400,
-            deps.securityHeaders,
-            { corsOrigin: auth.corsOrigin, extraHeaders: { 'X-RateLimit-Remaining': String(auth.rateRemaining) } },
-          );
-        }
-        body = parsed as Record<string, unknown>;
-      } catch {
+      const parsedBody = await readBoundedOpenApiJson(request);
+      if (!parsedBody.ok) {
         return v1Json(
-          { error: 'Payload JSON không hợp lệ', code: 'BAD_REQUEST', status: 400 },
-          400,
+          { error: parsedBody.error, code: parsedBody.code, status: parsedBody.status },
+          parsedBody.status,
           deps.securityHeaders,
           { corsOrigin: auth.corsOrigin, extraHeaders: { 'X-RateLimit-Remaining': String(auth.rateRemaining) } },
         );
       }
+      const body = parsedBody.body;
 
       const rawAmount = Number(body.amount ?? body.expected_amount);
-      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > MAX_PAYMENT_LINK_AMOUNT) {
         return v1Json(
-          { error: 'amount phải là số nguyên dương lớn hơn 0', code: 'VALIDATION_ERROR', status: 400 },
+          {
+            error: `amount phải là số nguyên dương từ 1 đến ${MAX_PAYMENT_LINK_AMOUNT.toLocaleString('en-US')}`,
+            code: 'VALIDATION_ERROR',
+            status: 400,
+          },
           400,
           deps.securityHeaders,
           { corsOrigin: auth.corsOrigin, extraHeaders: { 'X-RateLimit-Remaining': String(auth.rateRemaining) } },
         );
       }
       const expectedAmount = Math.round(rawAmount);
+
+      const discountNum =
+        body.discount !== undefined && body.discount !== null && body.discount !== '' ? Number(body.discount) : 0;
+      if (!Number.isFinite(discountNum) || discountNum < 0 || Math.round(discountNum) > expectedAmount) {
+        return v1Json(
+          {
+            error: 'discount phải từ 0 đến không vượt quá amount',
+            code: 'VALIDATION_ERROR',
+            status: 400,
+          },
+          400,
+          deps.securityHeaders,
+          { corsOrigin: auth.corsOrigin, extraHeaders: { 'X-RateLimit-Remaining': String(auth.rateRemaining) } },
+        );
+      }
+      const discount = Math.round(discountNum);
+
+      let expiresMinutes: number | null = null;
+      if (body.expires_in_minutes !== undefined && body.expires_in_minutes !== null && body.expires_in_minutes !== '') {
+        const expNum = Number(body.expires_in_minutes);
+        if (!Number.isFinite(expNum) || !Number.isInteger(expNum) || expNum < 1 || expNum > MAX_PAYMENT_LINK_EXPIRES_MINUTES) {
+          return v1Json(
+            {
+              error: `expires_in_minutes phải là số nguyên từ 1 đến ${MAX_PAYMENT_LINK_EXPIRES_MINUTES}`,
+              code: 'VALIDATION_ERROR',
+              status: 400,
+            },
+            400,
+            deps.securityHeaders,
+            { corsOrigin: auth.corsOrigin, extraHeaders: { 'X-RateLimit-Remaining': String(auth.rateRemaining) } },
+          );
+        }
+        expiresMinutes = expNum;
+      }
+
+      const safeTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
+      const safeCustomerName =
+        typeof body.customer_name === 'string' && body.customer_name.trim()
+          ? body.customer_name.trim().slice(0, 120)
+          : null;
 
       const allAccounts = await listBankAccounts(env.DB);
       const allowedAccounts =
@@ -1442,20 +1560,15 @@ export async function handleOpenApiV1Request(
 
       try {
         const created = await createPaymentLink(env.DB, {
-          title: typeof body.title === 'string' ? body.title : '',
+          title: safeTitle,
           order_code: orderCode,
-          customer_name: typeof body.customer_name === 'string' ? body.customer_name : null,
+          customer_name: safeCustomerName,
           expected_amount: expectedAmount,
-          discount: Number.isFinite(Number(body.discount)) ? Math.max(0, Math.round(Number(body.discount))) : 0,
+          discount,
           bank_code: chosenAccount.bank_code,
           account_number: chosenAccount.account_number,
           account_holder: chosenAccount.account_holder,
-          expires_in_minutes:
-            body.expires_in_minutes !== undefined &&
-            body.expires_in_minutes !== null &&
-            Number.isFinite(Number(body.expires_in_minutes))
-              ? Number(body.expires_in_minutes)
-              : null,
+          expires_in_minutes: expiresMinutes,
         });
         if (created.expires_at) {
           await scheduleRealtimeWakeup(env, Date.parse(created.expires_at));
@@ -1513,10 +1626,12 @@ export async function handleOpenApiV1Request(
       );
     }
     await ensureSchema(env.DB);
+    const slugParam = keyParam.toLowerCase();
+    const orderParam = keyParam.toUpperCase();
     const row = await env.DB.prepare(
-      'SELECT * FROM payment_links WHERE LOWER(slug) = LOWER(?) OR UPPER(order_code) = UPPER(?) LIMIT 1',
+      'SELECT * FROM payment_links WHERE slug = ? OR order_code = ? LIMIT 1',
     )
-      .bind(keyParam, keyParam)
+      .bind(slugParam, orderParam)
       .first<Record<string, unknown>>();
     const existing = row ? mapPaymentLinkRow(row) : null;
     if (!existing || !isLinkVisibleToKey(existing, auth.key)) {
@@ -1574,10 +1689,12 @@ export async function handleOpenApiV1Request(
       );
     }
     await ensureSchema(env.DB);
+    const slugParam = keyParam.toLowerCase();
+    const orderParam = keyParam.toUpperCase();
     const row = await env.DB.prepare(
-      'SELECT * FROM payment_links WHERE LOWER(slug) = LOWER(?) OR UPPER(order_code) = UPPER(?) LIMIT 1',
+      'SELECT * FROM payment_links WHERE slug = ? OR order_code = ? LIMIT 1',
     )
-      .bind(keyParam, keyParam)
+      .bind(slugParam, orderParam)
       .first<Record<string, unknown>>();
     const existing = row ? mapPaymentLinkRow(row) : null;
     if (!existing || !isLinkVisibleToKey(existing, auth.key)) {
@@ -1591,7 +1708,8 @@ export async function handleOpenApiV1Request(
     const nowIso = new Date().toISOString();
     const mapped = toOpenApiPaymentLink(existing, url.origin, nowIso);
     const payload = { data: mapped };
-    const etag = `"link-${(await sha256Hex(JSON.stringify(payload))).slice(0, 24)}"`;
+    const bodyStr = JSON.stringify(payload);
+    const etag = `"link-${(await sha256Hex(bodyStr)).slice(0, 24)}"`;
     const baseHeaders = {
       ETag: etag,
       'X-RateLimit-Remaining': String(auth.rateRemaining),
@@ -1609,7 +1727,7 @@ export async function handleOpenApiV1Request(
       }
       return new Response(null, { status: 304, headers });
     }
-    return v1Json(payload, 200, deps.securityHeaders, {
+    return v1JsonString(bodyStr, 200, deps.securityHeaders, {
       corsOrigin: auth.corsOrigin,
       cacheControl: 'private, no-cache',
       extraHeaders: baseHeaders,

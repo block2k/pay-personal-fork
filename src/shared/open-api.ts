@@ -291,6 +291,51 @@ export function toOpenApiPaymentLink(
   };
 }
 
+export function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === '*') return true;
+  const normalize = (t: string) => t.trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  return trimmed.split(',').some((part) => normalize(part) === target);
+}
+
+export function formatStoredOpenApiEventRow(
+  row: { id: number; event_type: string; payload: string; created_at: string },
+  key: Pick<OpenApiKeyFilterConfig, 'scopes' | 'allowed_banks' | 'order_prefixes' | 'allow_sensitive'>,
+): OpenApiEventEnvelope | null {
+  try {
+    const parsed = JSON.parse(row.payload) as Record<string, unknown>;
+    if (row.event_type === 'transaction.created') {
+      if (!hasOpenApiScope(key.scopes, ['events:stream', 'transactions:read'])) return null;
+      const tx = parsed as unknown as TransactionRecord;
+      if (!isTxVisibleToKey(tx, key)) return null;
+      return {
+        event_id: Number(row.id),
+        type: 'transaction.created',
+        test: false,
+        timestamp: row.created_at,
+        data: toOpenApiTransaction(tx, key.allow_sensitive),
+      };
+    }
+    if (row.event_type === 'payment_link.updated') {
+      if (!hasOpenApiScope(key.scopes, ['events:stream', 'links:read'])) return null;
+      const link = parsed as unknown as PaymentLinkRecord;
+      if (!isLinkVisibleToKey(link, key)) return null;
+      return {
+        event_id: Number(row.id),
+        type: 'payment_link.updated',
+        test: false,
+        timestamp: row.created_at,
+        data: toOpenApiPaymentLinkSnapshot(link, row.created_at),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function toOpenApiBankAccount(account: BankAccountRecord, origin: string): OpenApiBankAccount {
   const cleanOrigin = origin.replace(/\/+$/, '');
   const qrParams = new URLSearchParams({

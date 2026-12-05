@@ -29,117 +29,30 @@ import {
   Zap,
 } from 'lucide-react';
 import { APP_VERSION } from '../../shared/version';
+import type {
+  OpenApiBankAccount,
+  OpenApiConnectedMessage,
+  OpenApiErrorResponse,
+  OpenApiEventEnvelope,
+  OpenApiPaymentLink,
+  OpenApiPaymentLinkSnapshot,
+  OpenApiScope,
+  OpenApiTransaction,
+} from '../../shared/open-api';
+import type { PaymentLinkStatus } from '../../shared/types';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
 
-/* ═══════════════════════════════════════════════════════════════════════════
-   Open API v1 TypeScript Contracts (Self-contained for isolated compilation)
-   ═══════════════════════════════════════════════════════════════════════════ */
-
-export type OpenApiScope =
-  | 'events:stream'
-  | 'transactions:read'
-  | 'links:read'
-  | 'links:write';
-
-export type OpenApiLinkStatus =
-  | 'pending'
-  | 'underpaid'
-  | 'paid'
-  | 'overpaid'
-  | 'expired'
-  | 'cancelled';
-
-export interface OpenApiConnectedMessage {
-  type: 'connected';
-  key_id: number;
-  key_name: string;
-  scopes: OpenApiScope[];
-  latest_event_id: number;
-  replayed_count: number;
-  missed_events: boolean;
-  timestamp: string;
-}
-
-export interface OpenApiTransaction {
-  id: number;
-  bank_code: string;
-  bank_name: string;
-  account_number: string | null;
-  amount: number;
-  currency: 'VND';
-  transaction_type: 'credit' | 'debit';
-  order_code: string | null;
-  reference_code: string | null;
-  sender_name: string | null;
-  description: string;
-  transaction_date: string;
-  created_at: string;
-  balance_after: number | null;
-}
-
-export interface OpenApiPaymentLinkSnapshot {
-  slug: string;
-  order_code: string;
-  status: OpenApiLinkStatus;
-  expected_amount: number;
-  paid_amount: number;
-  remaining_amount: number;
-  bank_code: string;
-  paid_at: string | null;
-  updated_at: string;
-}
-
-export interface OpenApiEventEnvelope {
-  event_id: number;
-  type: 'transaction.created' | 'payment_link.updated';
-  test: boolean;
-  timestamp: string;
-  data: OpenApiTransaction | OpenApiPaymentLinkSnapshot;
-}
-
-export interface OpenApiPaymentLink {
-  slug: string;
-  order_code: string;
-  title: string;
-  customer_name: string | null;
-  expected_amount: number;
-  paid_amount: number;
-  remaining_amount: number;
-  discount: number;
-  status: OpenApiLinkStatus;
-  bank_code: string;
-  bank_bin: string;
-  bank_name: string;
-  account_number: string;
-  account_holder: string;
-  checkout_url: string;
-  qr_image_url: string;
-  vietqr_payload: string;
-  matched_tx_id: number | null;
-  expires_at: string | null;
-  paid_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface OpenApiBankAccount {
-  id: number;
-  bank_code: string;
-  bank_bin: string;
-  bank_name: string;
-  account_number: string;
-  account_holder: string;
-  default_prefix: string;
-  is_default: boolean;
-  qr_image_url: string;
-}
-
-export interface OpenApiErrorResponse {
-  error: string;
-  code: string;
-  status: number;
-  retry_after?: number;
-}
+export type OpenApiLinkStatus = PaymentLinkStatus;
+export type {
+  OpenApiBankAccount,
+  OpenApiConnectedMessage,
+  OpenApiErrorResponse,
+  OpenApiEventEnvelope,
+  OpenApiPaymentLink,
+  OpenApiPaymentLinkSnapshot,
+  OpenApiScope,
+  OpenApiTransaction,
+};
 
 /* ═══════════════════════════════════════════════════════════════════════════
    Static Documentation Metadata
@@ -1636,6 +1549,48 @@ export function ApiDocsView() {
     };
   }, []);
 
+  // Scroll-spy for sidebar TOC active section
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const ids = TOC_ITEMS.map((item) => item.id);
+    const ratios = new Map<string, number>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          ratios.set(entry.target.id, entry.isIntersecting ? entry.intersectionRatio : 0);
+        }
+        let bestId: string | null = null;
+        let bestRatio = 0;
+        for (const id of ids) {
+          const r = ratios.get(id) ?? 0;
+          if (r > bestRatio) {
+            bestRatio = r;
+            bestId = id;
+          }
+        }
+        if (bestId) {
+          setActiveToc(bestId);
+        }
+      },
+      { rootMargin: '-96px 0px -55% 0px', threshold: [0, 0.15, 0.4, 0.7] },
+    );
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el) observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, []);
+
+  // Close mobile TOC on Escape
+  useEffect(() => {
+    if (!mobileTocOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileTocOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileTocOpen]);
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
@@ -1668,6 +1623,9 @@ export function ApiDocsView() {
     setPathParamVal(found.hasPathParam?.defaultValue ?? '');
     setQueryText(found.defaultQuery);
     setBodyText(found.defaultBody ?? '');
+    setUseIfNoneMatch(false);
+    setLastEtag('');
+    setRestResult(null);
   };
 
   const builtRestUrl = useMemo(() => {
@@ -1702,7 +1660,7 @@ export function ApiDocsView() {
           headers['X-Api-Key'] = cleanKey;
         }
       }
-      if (useIfNoneMatch && lastEtag) {
+      if (activePreset.method === 'GET' && useIfNoneMatch && lastEtag) {
         headers['If-None-Match'] = lastEtag;
       }
       if (activePreset.method === 'POST') {
@@ -2394,8 +2352,8 @@ export function ApiDocsView() {
                       id="docs-playground-key"
                       type={showKey ? 'text' : 'password'}
                       className="input mono"
-                      style={{ paddingLeft: 34, paddingRight: 40 }}
-                      placeholder="Dán ppk_... của bạn vào đây để chạy REST & WebSocket thật"
+                      style={{ paddingLeft: 34, paddingRight: 42, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                      placeholder="Dán ppk_... để test REST & WebSocket"
                       value={apiKey}
                       onChange={(e) => setApiKey(e.target.value)}
                       autoComplete="off"
@@ -2521,26 +2479,28 @@ export function ApiDocsView() {
                       </div>
                     )}
 
-                    <div className="docs-etag-row">
-                      <label className="docs-checkbox-label">
-                        <input
-                          type="checkbox"
-                          checked={useIfNoneMatch}
-                          onChange={(e) => setUseIfNoneMatch(e.target.checked)}
-                          disabled={!lastEtag}
-                        />
-                        <span>
-                          Gửi kèm <code className="docs-inline-code">If-None-Match</code> (test 304)
-                        </span>
-                      </label>
-                      {lastEtag ? (
-                        <span className="badge badge-neutral mono docs-etag-pill" title={lastEtag}>
-                          ETag: {lastEtag}
-                        </span>
-                      ) : (
-                        <span className="field-hint">Chưa có ETag</span>
-                      )}
-                    </div>
+                    {activePreset.method === 'GET' && (
+                      <div className="docs-etag-row">
+                        <label className="docs-checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={useIfNoneMatch}
+                            onChange={(e) => setUseIfNoneMatch(e.target.checked)}
+                            disabled={!lastEtag}
+                          />
+                          <span>
+                            Gửi kèm <code className="docs-inline-code">If-None-Match</code> (test 304)
+                          </span>
+                        </label>
+                        {lastEtag ? (
+                          <span className="badge badge-neutral mono docs-etag-pill" title={lastEtag}>
+                            ETag: {lastEtag}
+                          </span>
+                        ) : (
+                          <span className="field-hint">Chưa có ETag</span>
+                        )}
+                      </div>
+                    )}
 
                     <div className="docs-url-preview mono" title={builtRestUrl}>
                       <MethodBadge method={activePreset.method} />
@@ -2747,6 +2707,7 @@ const DOCS_SCOPED_CSS = `
   min-height: 100vh;
   background: var(--bg-canvas);
   color: var(--ink-primary);
+  overflow-x: clip;
 }
 
 .docs-topbar {
@@ -3060,6 +3021,15 @@ const DOCS_SCOPED_CSS = `
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.docs-endpoint-badges .badge {
+  white-space: normal;
+  word-break: break-word;
+  max-width: 100%;
+  text-align: left;
 }
 
 .docs-method {
@@ -3156,6 +3126,10 @@ const DOCS_SCOPED_CSS = `
   border: 1px solid var(--border-subtle);
 }
 
+.docs-etag-row > * {
+  min-width: 0;
+}
+
 .docs-checkbox-label {
   display: inline-flex;
   align-items: center;
@@ -3166,9 +3140,11 @@ const DOCS_SCOPED_CSS = `
 }
 
 .docs-etag-pill {
-  max-width: 210px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .docs-url-preview {
@@ -3334,11 +3310,25 @@ const DOCS_SCOPED_CSS = `
 }
 
 @media (max-width: 600px) {
+  .docs-topbar {
+    position: static;
+  }
   .docs-topbar-inner {
     padding: 10px 14px;
+    gap: 10px;
   }
+  .docs-main-title {
+    font-size: 15px;
+  }
+  .docs-subtitle,
   .docs-hide-xs {
     display: none;
+  }
+  .docs-actions {
+    gap: 6px;
+  }
+  .docs-endpoint-card {
+    padding: 12px;
   }
 }
 `;

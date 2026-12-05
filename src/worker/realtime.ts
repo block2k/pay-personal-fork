@@ -6,6 +6,7 @@ import type {
   TransactionRecord,
 } from '../shared/types';
 import {
+  formatStoredOpenApiEventRow,
   hasOpenApiScope,
   isLinkVisibleToKey,
   isTxVisibleToKey,
@@ -329,51 +330,7 @@ export class RealtimeHub extends DurableObject<Env> {
     };
   }
 
-  private formatOpenApiEventRow(
-    row: { id: number; event_type: string; payload: string; created_at: string },
-    key: Pick<OpenApiKeyFilterConfig, 'scopes' | 'allowed_banks' | 'order_prefixes' | 'allow_sensitive'>,
-  ): OpenApiEventEnvelope | null {
-    try {
-      const parsed = JSON.parse(row.payload) as Record<string, unknown>;
-      if (row.event_type === 'transaction.created') {
-        if (!hasOpenApiScope(key.scopes, ['events:stream', 'transactions:read'])) return null;
-        const tx = parsed as unknown as TransactionRecord;
-        if (!isTxVisibleToKey(tx, key)) return null;
-        return {
-          event_id: Number(row.id),
-          type: 'transaction.created',
-          test: false,
-          timestamp: row.created_at,
-          data: toOpenApiTransaction(tx, key.allow_sensitive),
-        };
-      }
-      if (row.event_type === 'payment_link.updated') {
-        if (!hasOpenApiScope(key.scopes, ['events:stream', 'links:read'])) return null;
-        const link = parsed as unknown as PaymentLinkRecord;
-        if (!isLinkVisibleToKey(link, key)) return null;
-        return {
-          event_id: Number(row.id),
-          type: 'payment_link.updated',
-          test: false,
-          timestamp: row.created_at,
-          data: toOpenApiPaymentLinkSnapshot(link, row.created_at),
-        };
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
   private handleOpenApiStreamUpgrade(request: Request, url: URL): Response {
-    const keyId = Number(url.searchParams.get('key_id') || 0);
-    if (!Number.isInteger(keyId) || keyId <= 0) {
-      return new Response(JSON.stringify({ error: 'Invalid key_id', code: 'BAD_REQUEST', status: 400 }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      });
-    }
-    const keyName = url.searchParams.get('key_name') || `key_${keyId}`;
     const parseJsonArr = (raw: string | null): string[] => {
       if (!raw) return [];
       try {
@@ -383,12 +340,62 @@ export class RealtimeHub extends DurableObject<Env> {
         return [];
       }
     };
-    const scopes = parseJsonArr(url.searchParams.get('scopes')).filter((s): s is OpenApiScope =>
+
+    interface InternalHubAuth {
+      key_id?: unknown;
+      key_name?: unknown;
+      scopes?: unknown;
+      allowed_banks?: unknown;
+      order_prefixes?: unknown;
+      allow_sensitive?: unknown;
+      subprotocol?: unknown;
+    }
+    const rawHubHeader = request.headers.get('x-internal-hub-auth');
+    const hubAuth: InternalHubAuth | null = (() => {
+      if (!rawHubHeader) return null;
+      try {
+        const parsed = JSON.parse(rawHubHeader) as unknown;
+        return parsed && typeof parsed === 'object' ? (parsed as InternalHubAuth) : null;
+      } catch {
+        return null;
+      }
+    })();
+
+    const keyId = Number(hubAuth?.key_id ?? url.searchParams.get('key_id') ?? 0);
+    if (!Number.isInteger(keyId) || keyId <= 0) {
+      return new Response(JSON.stringify({ error: 'Invalid key_id', code: 'BAD_REQUEST', status: 400 }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
+    const keyName =
+      (typeof hubAuth?.key_name === 'string' && hubAuth.key_name) ||
+      url.searchParams.get('key_name') ||
+      `key_${keyId}`;
+    const rawScopes = Array.isArray(hubAuth?.scopes)
+      ? hubAuth.scopes.map((x) => String(x))
+      : parseJsonArr(url.searchParams.get('scopes'));
+    const scopes = rawScopes.filter((s): s is OpenApiScope =>
       (OPEN_API_SCOPES as readonly string[]).includes(s),
     );
-    const allowedBanks = parseJsonArr(url.searchParams.get('allowed_banks')).map((s) => s.toUpperCase());
-    const orderPrefixes = parseJsonArr(url.searchParams.get('order_prefixes')).map((s) => s.toUpperCase());
-    const allowSensitive = url.searchParams.get('allow_sensitive') === '1';
+    const allowedBanks = (
+      Array.isArray(hubAuth?.allowed_banks)
+        ? hubAuth.allowed_banks.map((x) => String(x))
+        : parseJsonArr(url.searchParams.get('allowed_banks'))
+    ).map((s) => s.toUpperCase());
+    const orderPrefixes = (
+      Array.isArray(hubAuth?.order_prefixes)
+        ? hubAuth.order_prefixes.map((x) => String(x))
+        : parseJsonArr(url.searchParams.get('order_prefixes'))
+    ).map((s) => s.toUpperCase());
+    const allowSensitive =
+      hubAuth && typeof hubAuth.allow_sensitive === 'boolean'
+        ? hubAuth.allow_sensitive
+        : url.searchParams.get('allow_sensitive') === '1';
+    const forcedSubprotocol =
+      (typeof hubAuth?.subprotocol === 'string' && hubAuth.subprotocol) ||
+      url.searchParams.get('subprotocol') ||
+      '';
 
     const allApikeySockets = this.getOpenApiSockets();
     const sameKeySockets = allApikeySockets.filter((entry) => entry.key.id === keyId);
@@ -456,7 +463,7 @@ export class RealtimeHub extends DurableObject<Env> {
         )
         .toArray();
       for (const row of rows) {
-        const formatted = this.formatOpenApiEventRow(row, keyConfig);
+        const formatted = formatStoredOpenApiEventRow(row, keyConfig);
         if (formatted) replayedEnvelopes.push(formatted);
       }
     }
@@ -487,7 +494,7 @@ export class RealtimeHub extends DurableObject<Env> {
       .map((s) => s.trim())
       .filter(Boolean);
     const echoProto =
-      url.searchParams.get('subprotocol') === 'pay-v1' || requestedSubprotos.includes('pay-v1')
+      forcedSubprotocol === 'pay-v1' || requestedSubprotos.includes('pay-v1')
         ? 'pay-v1'
         : null;
     const respHeaders = new Headers();

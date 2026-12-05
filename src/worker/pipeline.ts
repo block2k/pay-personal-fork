@@ -20,6 +20,7 @@ import {
 } from './db';
 import { dispatchWebhooksForTransaction } from './dispatcher';
 import type { Env } from './env';
+import { getActiveApiKeyOrderPrefixes } from './open-api';
 import {
   extractForwardConfirmation,
   extractOrderId,
@@ -35,6 +36,12 @@ import {
 } from './realtime';
 import { dispatchTransactionWebPush } from './web-push';
 
+async function resolveMergedOrderPrefixes(db: D1Database, settings: AppSettings): Promise<string[]> {
+  const apiPrefixes = await getActiveApiKeyOrderPrefixes(db);
+  if (apiPrefixes.length === 0) return settings.order_prefixes;
+  return Array.from(new Set([...settings.order_prefixes, ...apiPrefixes]));
+}
+
 async function maybeRefineWithAi(params: {
   env: Env;
   settings: AppSettings;
@@ -42,8 +49,9 @@ async function maybeRefineWithAi(params: {
   subject: string;
   text: string;
   parsed: ParsedTransactionResult;
+  customPrefixes?: string[];
 }): Promise<ParsedTransactionResult> {
-  const { env, settings, sender, subject, text, parsed } = params;
+  const { env, settings, sender, subject, text, parsed, customPrefixes } = params;
   if (!settings.ai_fallback_enabled || !isAiRuntimeAvailable(env, settings)) return parsed;
   if (!shouldInvokeAiFallback(parsed, subject, text)) return parsed;
   const { result } = await classifyWithWorkersAi({
@@ -54,7 +62,7 @@ async function maybeRefineWithAi(params: {
     sender,
     subject,
     text,
-    customPrefixes: settings.order_prefixes,
+    customPrefixes: customPrefixes ?? settings.order_prefixes,
     fallback: parsed,
   });
   return result;
@@ -629,12 +637,13 @@ export async function ingestRawMimeEmail(params: {
   }
 
   // 4. Parse bank transaction (with optional Workers AI fallback for ambiguous/novel messages)
+  const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
   const regexParsed = parseBankEmail({
     from: fromAddr,
     subject,
     text,
     html,
-    customPrefixes: settings.order_prefixes,
+    customPrefixes: effectivePrefixes,
   });
   const parsed = await maybeRefineWithAi({
     env,
@@ -643,6 +652,7 @@ export async function ingestRawMimeEmail(params: {
     subject,
     text,
     parsed: regexParsed,
+    customPrefixes: effectivePrefixes,
   });
 
   return commitParsedTransaction({
@@ -754,12 +764,13 @@ export async function ingestJsonEmail(params: {
     };
   }
 
+  const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
   const regexParsed = parseBankEmail({
     from: fromAddr,
     subject,
     text,
     html,
-    customPrefixes: settings.order_prefixes,
+    customPrefixes: effectivePrefixes,
   });
   const parsed = await maybeRefineWithAi({
     env,
@@ -768,6 +779,7 @@ export async function ingestJsonEmail(params: {
     subject,
     text,
     parsed: regexParsed,
+    customPrefixes: effectivePrefixes,
   });
 
   return commitParsedTransaction({
@@ -1019,13 +1031,14 @@ export async function ingestWebhookJson(params: {
       const baseEventId = body.event_id ? String(body.event_id).trim() : '';
       const outcomes: IngestOutcome[] = [];
 
+      const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
         const segRegexParsed = parseBankNotification({
           sender,
           subject: titleHint,
           text: seg,
-          customPrefixes: settings.order_prefixes,
+          customPrefixes: effectivePrefixes,
         });
         const segParsed = await maybeRefineWithAi({
           env,
@@ -1034,6 +1047,7 @@ export async function ingestWebhookJson(params: {
           subject: titleHint,
           text: seg,
           parsed: segRegexParsed,
+          customPrefixes: effectivePrefixes,
         });
         const itemOutcome = await commitParsedTransaction({
           db,
@@ -1074,9 +1088,10 @@ export async function ingestWebhookJson(params: {
     }
   }
 
+  const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
   const { parsed: initialParsed, eventKey, sender, recipient, subject, preview } = parseWebhookPayload(
     body,
-    settings.order_prefixes,
+    effectivePrefixes,
   );
   const parsed = isFreeTextNotification
     ? await maybeRefineWithAi({
@@ -1086,6 +1101,7 @@ export async function ingestWebhookJson(params: {
         subject: subject || '',
         text: String(body.message || body.text || body.body || body.content || body.description || ''),
         parsed: initialParsed,
+        customPrefixes: effectivePrefixes,
       })
     : initialParsed;
 

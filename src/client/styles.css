@@ -802,6 +802,8 @@ a {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 14px 16px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .section-divider {
@@ -1019,12 +1021,6 @@ a {
   cursor: not-allowed;
 }
 
-.btn.is-copied-btn {
-  background: var(--emerald-soft);
-  border-color: var(--emerald-border);
-  color: var(--emerald-ink);
-}
-
 .btn-primary {
   background: var(--brand);
   border-color: var(--brand);
@@ -1038,6 +1034,15 @@ a {
 .btn-primary:active:not(:disabled) {
   background: var(--brand-active);
   border-color: var(--brand-active);
+}
+
+.btn.is-copied-btn,
+.btn.is-copied-btn:hover:not(:disabled),
+.btn.btn-primary.is-copied-btn,
+.btn.btn-primary.is-copied-btn:hover:not(:disabled) {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald-ink);
 }
 
 .btn-danger {
@@ -1415,6 +1420,8 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
@@ -1426,6 +1433,19 @@ a {
   border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.code-chip > span,
+.code-chip-neutral > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-chip > svg,
+.code-chip-neutral > svg {
+  flex-shrink: 0;
 }
 
 .code-chip:hover {
@@ -1448,6 +1468,8 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;

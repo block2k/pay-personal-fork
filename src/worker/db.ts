@@ -2436,7 +2436,16 @@ export async function reconcilePaymentLinkForTransaction(
     .prepare('SELECT * FROM payment_links WHERE id = ?')
     .bind(linkId)
     .first<Record<string, unknown>>();
-  return updated ? mapPaymentLinkRow(updated) : null;
+  const mappedLink = updated ? mapPaymentLinkRow(updated) : null;
+  if (mappedLink && !tx.order_id?.trim()) {
+    await db
+      .prepare("UPDATE transactions SET order_id = ? WHERE id = ? AND (order_id IS NULL OR order_id = '')")
+      .bind(mappedLink.order_code, tx.id)
+      .run()
+      .catch(() => {});
+    tx.order_id = mappedLink.order_code;
+  }
+  return mappedLink;
 }
 
 export async function listSepayApiTransactions(
