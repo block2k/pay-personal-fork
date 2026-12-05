@@ -968,4 +968,83 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     expect(secondProfile.id).toBe(firstProfile.id);
     expect(secondProfile.name).toBe('Renamed Profile Shop');
   });
+
+  it('normalizes bank account numbers, deduplicates formatted upserts, and merges masked transactions in dashboard', async () => {
+    const firstUpsert = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 50,
+      method: 'tools/call',
+      params: {
+        name: 'upsert_bank_account',
+        arguments: {
+          bank_code: 'TPB',
+          account_number: '6923 8686 888',
+          account_holder: 'PHAM THANH NAM',
+          default_prefix: 'NAM',
+          is_default: true,
+        },
+      },
+    });
+    expect(firstUpsert.status).toBe(200);
+    const firstAccs = ((await firstUpsert.json()) as {
+      result: { structuredContent: { accounts: Array<{ bank_code: string; account_number: string }> } };
+    }).result.structuredContent.accounts;
+    const tpbAccs1 = firstAccs.filter((a) => a.bank_code === 'TPB' && a.account_number === '69238686888');
+    expect(tpbAccs1).toHaveLength(1);
+
+    // Second upsert with hyphens/dots updates in place instead of creating a duplicate
+    const secondUpsert = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 51,
+      method: 'tools/call',
+      params: {
+        name: 'upsert_bank_account',
+        arguments: {
+          bank_code: 'TPB',
+          account_number: '6923-8686.888',
+          account_holder: 'PHAM THANH NAM',
+          default_prefix: 'NAM',
+        },
+      },
+    });
+    expect(secondUpsert.status).toBe(200);
+    const secondAccs = ((await secondUpsert.json()) as {
+      result: { structuredContent: { accounts: Array<{ bank_code: string; account_number: string }> } };
+    }).result.structuredContent.accounts;
+    expect(secondAccs.filter((a) => a.bank_code === 'TPB' && a.account_number === '69238686888')).toHaveLength(1);
+
+    // Record a masked TPBank transaction (xxxx8686888) and verify dashboard merges into the TPB 69238686888 card
+    const recMasked = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 52,
+      method: 'tools/call',
+      params: {
+        name: 'record_manual_transaction',
+        arguments: {
+          bank_code: 'TPB',
+          account_number: 'xxxx8686888',
+          amount: 10000,
+          description: 'NAM01 masked merge test',
+        },
+      },
+    });
+    expect(recMasked.status).toBe(200);
+
+    const dashRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 53,
+      method: 'tools/call',
+      params: { name: 'get_dashboard_summary', arguments: {} },
+    });
+    const dashData = ((await dashRes.json()) as {
+      result: {
+        structuredContent: {
+          account_summaries: Array<{ bank_code: string; account_number: string; today_credit: number }>;
+        };
+      };
+    }).result.structuredContent;
+    const tpbSummaries = dashData.account_summaries.filter((s) => s.bank_code === 'TPB');
+    expect(tpbSummaries.some((s) => s.account_number === '69238686888' && s.today_credit >= 10000)).toBe(true);
+    expect(tpbSummaries.some((s) => s.account_number === 'xxxx8686888')).toBe(false);
+  });
 });

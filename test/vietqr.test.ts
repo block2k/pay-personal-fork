@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { crc16, generateVietQRPayload, buildVietQRImageUrl, getSmartVndSuggestions } from '../src/shared/vietqr';
+import {
+  crc16,
+  generateVietQRPayload,
+  buildVietQRImageUrl,
+  getSmartVndSuggestions,
+  normalizeAccountNumber,
+} from '../src/shared/vietqr';
 import { findBank, VIETQR_BANKS } from '../src/shared/banks';
 
 describe('VietQR & Banks Catalog', () => {
@@ -56,5 +62,45 @@ describe('VietQR & Banks Catalog', () => {
     expect(getSmartVndSuggestions(5)).toEqual([5_000, 50_000, 500_000, 5_000_000]);
     expect(getSmartVndSuggestions(0)).toEqual([]);
     expect(getSmartVndSuggestions(150_000)).toEqual([]);
+  });
+
+  it('normalizes spaces, NBSP, hyphens, and dots in account numbers across VietQR helpers', () => {
+    expect(normalizeAccountNumber(' 6923\u00A08686-888. ')).toBe('69238686888');
+    expect(normalizeAccountNumber('**** 8686 888')).toBe('****8686888');
+    expect(normalizeAccountNumber(null)).toBe('');
+
+    const spaced = generateVietQRPayload({
+      bin: '970423',
+      accountNumber: '6923 8686 888',
+      amount: 10000,
+      addInfo: 'TEST',
+    });
+    const clean = generateVietQRPayload({
+      bin: '970423',
+      accountNumber: '69238686888',
+      amount: 10000,
+      addInfo: 'TEST',
+    });
+    expect(spaced).toBe(clean);
+
+    const spacedImg = buildVietQRImageUrl({
+      bankCode: 'TPB',
+      accountNumber: '6923 8686 888',
+    });
+    const cleanImg = buildVietQRImageUrl({
+      bankCode: 'TPB',
+      accountNumber: '69238686888',
+    });
+    expect(spacedImg).toBe(cleanImg);
+    expect(spacedImg).toContain('/TPB-69238686888-compact2.png');
+
+    const nickQr = generateVietQRPayload({
+      bin: '970423',
+      accountNumber: 'xinmotnghin',
+      amount: 10000,
+    });
+    expect(nickQr).toContain('QRIBFTTA');
+    expect(nickQr).toContain('xinmotnghin');
+    expect(nickQr.slice(-4)).toBe(crc16(nickQr.slice(0, -4)));
   });
 });

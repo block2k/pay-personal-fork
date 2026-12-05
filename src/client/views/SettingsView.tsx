@@ -44,6 +44,7 @@ import type {
   ReceiptStyleConfig,
 } from '../../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, VIETQR_BANKS } from '../../shared/banks';
+import { normalizeAccountNumber } from '../../shared/vietqr';
 import {
   buildCatalogAiPrompts,
   CATALOG_MAPPING_PRESETS,
@@ -723,13 +724,14 @@ export function SettingsView({
 
   const handleAddAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newAccNum.trim() || !newHolder.trim()) return;
+    const cleanAccNum = normalizeAccountNumber(newAccNum);
+    if (!cleanAccNum || !newHolder.trim()) return;
     setSavingAcc(true);
     try {
       const cleanPrefix = newAccPrefix.trim().toUpperCase() || 'DH';
       const res = await api.createBankAccount({
         bank_code: newBankCode,
-        account_number: newAccNum.trim(),
+        account_number: cleanAccNum,
         account_holder: newHolder.trim().toUpperCase(),
         default_prefix: cleanPrefix,
         is_default: accounts.length === 0 || newMakeDefault,

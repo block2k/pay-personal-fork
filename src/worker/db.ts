@@ -21,6 +21,7 @@ import type {
   WebhookRule,
 } from '../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
+import { normalizeAccountNumber } from '../shared/vietqr';
 import { sanitizeHalftonePreset } from '../shared/halftone';
 import {
   DEFAULT_CATALOG_MAPPING,
@@ -1505,7 +1506,7 @@ function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
     bank_code: String(r.bank_code),
     bank_bin: String(r.bank_bin),
     bank_name: String(r.bank_name),
-    account_number: String(r.account_number),
+    account_number: normalizeAccountNumber(r.account_number as string | null | undefined),
     account_holder: String(r.account_holder),
     default_prefix: String(r.default_prefix || 'DH'),
     is_default: Boolean(Number(r.is_default)),
@@ -1520,7 +1521,7 @@ function resolveAccountSummaryEntry(
   fallbackBankName?: string | null,
 ): { key: string; entry: AccountBalanceSummary } {
   const code = String(rawBankCode || 'OTHER').toUpperCase();
-  const rawAcc = String(rawAccountNumber || '').trim();
+  const rawAcc = normalizeAccountNumber(rawAccountNumber);
   const maskedSuffix = rawAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
 
   let targetKey: string | undefined;
@@ -1530,7 +1531,7 @@ function resolveAccountSummaryEntry(
       targetKey = exactKey;
     } else if (maskedSuffix) {
       for (const [k, item] of accSummaryMap.entries()) {
-        if (item.bank_code.toUpperCase() === code && item.account_number.endsWith(maskedSuffix)) {
+        if (item.bank_code.toUpperCase() === code && normalizeAccountNumber(item.account_number).endsWith(maskedSuffix)) {
           targetKey = k;
           break;
         }
@@ -1631,11 +1632,12 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
 
   const accSummaryMap = new Map<string, AccountBalanceSummary>();
   for (const acc of savedAccounts) {
-    const key = `${acc.bank_code.toUpperCase()}::${acc.account_number.trim()}`;
+    const cleanAcc = normalizeAccountNumber(acc.account_number);
+    const key = `${acc.bank_code.toUpperCase()}::${cleanAcc}`;
     accSummaryMap.set(key, {
       bank_code: acc.bank_code,
       bank_name: acc.bank_name,
-      account_number: acc.account_number,
+      account_number: cleanAcc,
       account_holder: acc.account_holder,
       latest_balance: null,
       today_credit: 0,
@@ -2008,7 +2010,7 @@ export async function createPaymentLink(
   await ensureSchema(db);
   const bank = findBank(input.bank_code);
   if (!bank) throw new Error('Ngân hàng không hợp lệ');
-  const accNum = input.account_number.trim();
+  const accNum = normalizeAccountNumber(input.account_number);
   const accHolder = input.account_holder.trim().toUpperCase();
   if (!accNum || !accHolder) {
     throw new Error('Vui lòng nhập đầy đủ số tài khoản và tên chủ tài khoản');

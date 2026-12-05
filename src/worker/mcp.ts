@@ -41,7 +41,7 @@ import type {
   TransactionRecord,
   WebhookRule,
 } from '../shared/types';
-import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../shared/vietqr';
+import { buildVietQRImageUrl, formatVND, generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
 import { classifyWithWorkersAi } from './ai-classifier';
 import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
@@ -277,7 +277,7 @@ async function resolveOwnedMcpBankAccount(
     };
   }
   const reqBankCode = typeof args.bank_code === 'string' && args.bank_code.trim() ? args.bank_code.trim() : '';
-  const reqAccNum = typeof args.account_number === 'string' && args.account_number.trim() ? args.account_number.trim() : '';
+  const reqAccNum = normalizeAccountNumber(typeof args.account_number === 'string' ? args.account_number : '');
 
   if (reqBankCode || reqAccNum) {
     const reqBank = reqBankCode ? findBank(reqBankCode) : undefined;
@@ -286,7 +286,7 @@ async function resolveOwnedMcpBankAccount(
     }
     const matched = accounts.find((a) => {
       const codeMatch = reqBank ? (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === reqBank.code : true;
-      const accMatch = reqAccNum ? a.account_number.trim() === reqAccNum : true;
+      const accMatch = reqAccNum ? normalizeAccountNumber(a.account_number) === reqAccNum : true;
       return codeMatch && accMatch;
     });
     if (!matched) {
@@ -303,7 +303,7 @@ async function resolveOwnedMcpBankAccount(
     return {
       ok: true,
       bank,
-      accountNumber: matched.account_number.trim(),
+      accountNumber: normalizeAccountNumber(matched.account_number),
       accountHolder: matched.account_holder,
     };
   }
@@ -316,7 +316,7 @@ async function resolveOwnedMcpBankAccount(
   return {
     ok: true,
     bank,
-    accountNumber: defAcc.account_number.trim(),
+    accountNumber: normalizeAccountNumber(defAcc.account_number),
     accountHolder: defAcc.account_holder,
   };
 }
@@ -1714,7 +1714,7 @@ async function executeMcpTool(
 
       case 'upsert_bank_account': {
         const bank = findBank(typeof args.bank_code === 'string' ? args.bank_code : '');
-        const accNum = typeof args.account_number === 'string' ? args.account_number.trim() : '';
+        const accNum = normalizeAccountNumber(typeof args.account_number === 'string' ? args.account_number : '');
         const holder = typeof args.account_holder === 'string' ? args.account_holder.trim().toUpperCase() : '';
         const prefix =
           typeof args.default_prefix === 'string' && args.default_prefix.trim()
@@ -1725,7 +1725,9 @@ async function executeMcpTool(
         }
 
         const existing = await env.DB
-          .prepare('SELECT id FROM bank_accounts WHERE UPPER(bank_code) = UPPER(?) AND account_number = ? LIMIT 1')
+          .prepare(
+            "SELECT id FROM bank_accounts WHERE UPPER(bank_code) = UPPER(?) AND REPLACE(REPLACE(REPLACE(REPLACE(account_number, ' ', ''), CHAR(160), ''), '-', ''), '.', '') = ? LIMIT 1",
+          )
           .bind(bank.code, accNum)
           .first<{ id: number }>();
         const existingCount = await env.DB
@@ -1740,9 +1742,9 @@ async function executeMcpTool(
         if (existing) {
           await env.DB
             .prepare(
-              'UPDATE bank_accounts SET bank_bin = ?, bank_name = ?, account_holder = ?, default_prefix = ?, is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END WHERE id = ?',
+              'UPDATE bank_accounts SET bank_bin = ?, bank_name = ?, account_number = ?, account_holder = ?, default_prefix = ?, is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END WHERE id = ?',
             )
-            .bind(bank.bin, bank.shortName, holder, prefix, shouldBeDefault ? 1 : 0, existing.id)
+            .bind(bank.bin, bank.shortName, accNum, holder, prefix, shouldBeDefault ? 1 : 0, existing.id)
             .run();
         } else {
           await env.DB
@@ -1898,10 +1900,8 @@ async function executeMcpTool(
             ? args.bank_code.trim().toUpperCase()
             : defAcc?.bank_code || 'TPB';
         const bank = findBank(bankCode);
-        const accountNumber =
-          typeof args.account_number === 'string' && args.account_number.trim()
-            ? args.account_number.trim()
-            : defAcc?.account_number || '';
+        const rawArgAcc = normalizeAccountNumber(typeof args.account_number === 'string' ? args.account_number : '');
+        const accountNumber = rawArgAcc || normalizeAccountNumber(defAcc?.account_number);
         const orderCode = typeof args.order_code === 'string' ? args.order_code.trim().toUpperCase() : '';
         const refCode =
           typeof args.reference_code === 'string' && args.reference_code.trim()

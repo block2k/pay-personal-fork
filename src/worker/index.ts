@@ -14,7 +14,7 @@ import type {
 import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { renderVietQrPng } from './qr-png';
-import { generateVietQRPayload } from '../shared/vietqr';
+import { generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
 import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
 import {
   generateRandomSecret,
@@ -239,7 +239,7 @@ async function resolveQrAccountForRequest(
   const accounts = await listBankAccounts(env.DB);
   const isAdmin = await isAdminAuthenticated(request, env, undefined, waitUntil);
 
-  let resolvedAccNumber = accParam;
+  let resolvedAccNumber = normalizeAccountNumber(accParam);
   let resolvedHolder = '';
   let bank = bankParam ? findBank(bankParam) : undefined;
 
@@ -256,14 +256,14 @@ async function resolveQrAccountForRequest(
     if (!preferred) {
       return { ok: false, response: json({ error: 'Chưa cấu hình tài khoản ngân hàng nhận tiền trong shop' }, 400) };
     }
-    resolvedAccNumber = preferred.account_number.trim();
+    resolvedAccNumber = normalizeAccountNumber(preferred.account_number);
     resolvedHolder = preferred.account_holder;
     bank = bank || findBank(preferred.bank_code);
   } else if (!bank) {
     if (!allowDefaultFallback) {
       return { ok: false, response: json({ error: 'Thiếu hoặc sai tham số bank / acc hợp lệ' }, 400) };
     }
-    const matched = accounts.find((a) => a.account_number.trim() === resolvedAccNumber);
+    const matched = accounts.find((a) => normalizeAccountNumber(a.account_number) === resolvedAccNumber);
     if (matched) {
       bank = findBank(matched.bank_code);
       resolvedHolder = matched.account_holder;
@@ -271,7 +271,7 @@ async function resolveQrAccountForRequest(
   } else {
     const matched = accounts.find(
       (a) =>
-        a.account_number.trim() === resolvedAccNumber &&
+        normalizeAccountNumber(a.account_number) === resolvedAccNumber &&
         (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
     );
     if (matched) {
@@ -286,7 +286,7 @@ async function resolveQrAccountForRequest(
   // Enforce shop bank_accounts allowlist for public / unauthenticated requests
   const isOwnedShopAccount = accounts.some(
     (a) =>
-      a.account_number.trim() === resolvedAccNumber &&
+      normalizeAccountNumber(a.account_number) === resolvedAccNumber &&
       (findBank(a.bank_code)?.code || a.bank_code).toUpperCase() === bank!.code,
   );
   if (!isAdmin && !isOwnedShopAccount) {
@@ -1604,7 +1604,8 @@ async function handleApiRequest(
         is_default?: boolean;
       }>(request);
       const bank = findBank(body.bank_code);
-      if (!bank || !body.account_number?.trim() || !body.account_holder?.trim()) {
+      const accNum = normalizeAccountNumber(body.account_number);
+      if (!bank || !accNum || !body.account_holder?.trim()) {
         return json({ error: 'Vui lòng chọn ngân hàng, số tài khoản và tên chủ tài khoản' }, 400);
       }
       if (body.is_default) {
@@ -1621,7 +1622,7 @@ async function handleApiRequest(
           bank.code,
           bank.bin,
           bank.shortName,
-          body.account_number.trim(),
+          accNum,
           body.account_holder.trim().toUpperCase(),
           (body.default_prefix || 'DH').trim().toUpperCase(),
           body.is_default ? 1 : 0,
@@ -1677,7 +1678,7 @@ async function handleApiRequest(
           discount: body.discount,
           items: body.items,
           bank_code: String(body.bank_code || ''),
-          account_number: String(body.account_number || ''),
+          account_number: normalizeAccountNumber(body.account_number),
           account_holder: String(body.account_holder || ''),
           expires_in_minutes: body.expires_in_minutes,
         });

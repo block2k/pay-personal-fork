@@ -7,6 +7,7 @@ import type {
   TransactionRecord,
 } from '../shared/types';
 import { findBank } from '../shared/banks';
+import { normalizeAccountNumber } from '../shared/vietqr';
 import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
 import { sha256Hex } from './crypto';
 import {
@@ -805,7 +806,9 @@ export function parseWebhookPayload(
       transaction_type: direction,
       order_id: orderId,
       reference_code: t.transaction_id ? String(t.transaction_id) : null,
-      account_number: ownerAccRaw ? String(ownerAccRaw).replace(/\s*[-–].*$/, '').trim() : null,
+      account_number: ownerAccRaw
+        ? normalizeAccountNumber(String(ownerAccRaw).replace(/\s*[-–].*$/, '')) || null
+        : null,
       sender_name: t.sender_name ? String(t.sender_name) : null,
       sender_account: t.sender_account ? String(t.sender_account) : null,
       sender_bank: t.sender_bank ? String(t.sender_bank) : null,
@@ -848,7 +851,7 @@ export function parseWebhookPayload(
       transaction_type: transferType,
       order_id: orderId,
       reference_code: body.referenceCode ? String(body.referenceCode) : body.id ? String(body.id) : null,
-      account_number: body.accountNumber ? String(body.accountNumber) : null,
+      account_number: body.accountNumber ? normalizeAccountNumber(String(body.accountNumber)) || null : null,
       sender_name: null,
       sender_account: null,
       sender_bank: null,
@@ -915,7 +918,7 @@ export function parseWebhookPayload(
         : body.transaction_id
           ? String(body.transaction_id)
           : null,
-      account_number: body.account_number ? String(body.account_number) : null,
+      account_number: body.account_number ? normalizeAccountNumber(String(body.account_number)) || null : null,
       sender_name: body.sender_name ? String(body.sender_name) : null,
       sender_account: null,
       sender_bank: null,

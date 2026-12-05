@@ -36,6 +36,10 @@ export interface VietQRPayloadParams {
   serviceCode?: 'QRIBFTTC' | 'QRIBFTTA';
 }
 
+export function normalizeAccountNumber(raw: string | number | null | undefined): string {
+  return String(raw ?? '').replace(/[\s\u00A0\-.]+/g, '');
+}
+
 /**
  * Generates an EMVCo NAPAS 247 VietQR string for local QR rendering (no third-party API required).
  */
@@ -44,10 +48,10 @@ export function generateVietQRPayload({
   accountNumber,
   amount,
   addInfo,
-  serviceCode = 'QRIBFTTC',
+  serviceCode = 'QRIBFTTA',
 }: VietQRPayloadParams): string {
   const cleanBin = String(bin || '').trim();
-  const cleanAcc = String(accountNumber || '').trim();
+  const cleanAcc = normalizeAccountNumber(accountNumber);
   if (!cleanBin || !cleanAcc) {
     throw new Error('Thiếu mã BIN ngân hàng hoặc Số tài khoản');
   }
@@ -99,7 +103,7 @@ export function buildVietQRImageUrl(params: {
   const bank = findBank(params.bankCode);
   const code = bank?.code || params.bankCode.trim().toUpperCase();
   const tpl = params.template || 'compact2';
-  const base = `https://img.vietqr.io/image/${encodeURIComponent(code)}-${encodeURIComponent(params.accountNumber.trim())}-${tpl}.png`;
+  const base = `https://img.vietqr.io/image/${encodeURIComponent(code)}-${encodeURIComponent(normalizeAccountNumber(params.accountNumber))}-${tpl}.png`;
   const qs = new URLSearchParams();
   if (params.amount && params.amount > 0) qs.set('amount', String(Math.round(params.amount)));
   if (params.addInfo?.trim()) qs.set('addInfo', params.addInfo.trim());

@@ -310,7 +310,9 @@ function drawCenterBadge(
 }
 
 function spaceAccount(acc: string): string {
-  return acc.replace(/(.{4})/g, '$1 ').trim();
+  const clean = acc.trim();
+  if (!/^\d+$/.test(clean)) return clean;
+  return clean.replace(/(.{4})/g, '$1 ').trim();
 }
 
 const QR_PNG_CACHE_MAX = 64;
