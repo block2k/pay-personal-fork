@@ -21,6 +21,7 @@ import {
 import { getMcpWidgetHtml, MCP_APP_MIME, MCP_WIDGET_URIS } from '../shared/mcp-widgets';
 import { parseStoredMail } from '../shared/mail';
 import type {
+  AiProviderMode,
   AppSettings,
   BankAccountRecord,
   BillSeqMode,
@@ -43,7 +44,7 @@ import type {
 } from '../shared/types';
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
-import { classifyWithWorkersAi } from './ai-classifier';
+import { classifyWithWorkersAi, isAiRuntimeAvailable } from './ai-classifier';
 import { verifyTransferReceiptImage, VisionInputError } from './vision';
 import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
 import { sha256Hex, timingSafeEqualStr } from './crypto';
@@ -167,6 +168,12 @@ export interface PublicMcpSettingsView {
   telegram_chat_id: string;
   ai_fallback_enabled: boolean;
   ai_model: string;
+  ai_provider: AiProviderMode;
+  ai_custom_base_url: string;
+  has_ai_custom_api_key: boolean;
+  ai_custom_text_model: string;
+  ai_custom_vision_model: string;
+  ai_workers_fallback: boolean;
   staff_viewer_enabled: boolean;
   staff_allowed_banks: string[];
   mcp_enabled: boolean;
@@ -214,6 +221,12 @@ function toPublicMcpSettings(s: AppSettings, canWrite = s.mcp_allow_write): Publ
     telegram_chat_id: s.telegram_chat_id,
     ai_fallback_enabled: s.ai_fallback_enabled,
     ai_model: s.ai_model,
+    ai_provider: s.ai_provider,
+    ai_custom_base_url: s.ai_custom_base_url,
+    has_ai_custom_api_key: Boolean(s.ai_custom_api_key),
+    ai_custom_text_model: s.ai_custom_text_model,
+    ai_custom_vision_model: s.ai_custom_vision_model,
+    ai_workers_fallback: s.ai_workers_fallback,
     staff_viewer_enabled: s.staff_viewer_enabled,
     staff_allowed_banks: s.staff_allowed_banks,
     mcp_enabled: s.mcp_enabled,
@@ -1688,10 +1701,12 @@ async function executeMcpTool(
           text,
           customPrefixes: settings.order_prefixes,
         });
-        if (args.use_ai && env.AI) {
+        if (args.use_ai && isAiRuntimeAvailable(env, settings)) {
           const aiRes = await classifyWithWorkersAi({
             ai: env.AI,
             model: settings.ai_model,
+            settings,
+            allowLocal,
             sender,
             subject,
             text,
@@ -1701,7 +1716,10 @@ async function executeMcpTool(
           return {
             result: toolOk({
               used_ai: aiRes.usedAi,
+              provider: aiRes.providerUsed,
+              model: aiRes.modelUsed,
               ai_reason: aiRes.aiReason,
+              ai_error: aiRes.aiError,
               parsed: aiRes.result,
             }),
           };
@@ -1715,6 +1733,7 @@ async function executeMcpTool(
             db: env.DB,
             ai: env.AI,
             settings,
+            allowLocal,
             imageDataUrl: args.image_data_url,
             expectedOrderCode: typeof args.expected_order_code === 'string' ? args.expected_order_code : undefined,
             expectedAmount: typeof args.expected_amount === 'number' ? args.expected_amount : undefined,

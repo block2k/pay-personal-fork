@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiProviderMode,
   BankAccountRecord,
   BillSeqMode,
   CatalogFieldMapping,
@@ -101,6 +102,127 @@ const AI_MODEL_OPTIONS = [
   { value: '@cf/google/gemma-3-12b-it', label: 'Hiểu tiếng Việt chi tiết' },
   { value: '@cf/qwen/qwen3-30b-a3b-fp8', label: 'Độ chính xác cao nhất' },
 ] as const;
+
+interface OpenAiProviderPreset {
+  id: 'gemini' | 'openai' | 'openrouter' | 'groq' | 'deepseek' | 'custom';
+  label: string;
+  badge?: string;
+  baseUrl: string;
+  textModel: string;
+  visionModel: string;
+  models: string[];
+  keyHint: string;
+}
+
+const OPENAI_PROVIDER_PRESETS: readonly OpenAiProviderPreset[] = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    badge: 'Có Free',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    textModel: 'gemini-2.5-flash',
+    visionModel: '',
+    models: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'],
+    keyHint: 'Dùng API Key từ Google AI Studio (aistudio.google.com) — đọc tiếng Việt và soi ảnh bill rất chuẩn.',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    textModel: 'gpt-4o-mini',
+    visionModel: '',
+    models: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1-nano', 'gpt-4o'],
+    keyHint: 'Dùng API Key dạng sk-proj-... từ platform.openai.com (gpt-4o-mini đọc được cả chữ lẫn ảnh bill).',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    textModel: 'google/gemini-2.5-flash',
+    visionModel: '',
+    models: ['google/gemini-2.5-flash', 'openai/gpt-4o-mini', 'meta-llama/llama-3.3-70b-instruct:free'],
+    keyHint: 'Dùng API Key dạng sk-or-v1-... từ openrouter.ai để gọi nhiều hãng AI qua 1 khoá.',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    badge: 'Siêu nhanh',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    textModel: 'llama-3.3-70b-versatile',
+    visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    models: ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.1-8b-instant'],
+    keyHint: 'Dùng API Key dạng gsk_... từ console.groq.com (tốc độ phản hồi cực nhanh).',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    textModel: 'deepseek-chat',
+    visionModel: '',
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    keyHint: 'Chuyên phân tích văn bản chi phí thấp (ảnh bill tự chuyển qua Workers AI nếu bật dự phòng).',
+  },
+  {
+    id: 'custom',
+    label: 'Proxy riêng / Tự nhập',
+    baseUrl: '',
+    textModel: '',
+    visionModel: '',
+    models: [],
+    keyHint: 'Hỗ trợ CLIProxyAPI, NewAPI/OneAPI, LiteLLM, Cloudflare AI Gateway, vLLM... chuẩn /v1/chat/completions.',
+  },
+];
+
+const AI_SAMPLE_MESSAGES = [
+  {
+    label: 'Quảng cáo TPBank',
+    sender: 'TPBank',
+    text: 'HOÀN 10% siêu thị, ẩm thực Xài thẻ TPBank Visa Debit mỗi ngày để được hoàn 10% - TỐI ĐA 130.000đ/ tháng! Khám phá ngay!',
+  },
+  {
+    label: 'Nhắc hoá đơn điện',
+    sender: 'MoMo',
+    text: 'Hóa đơn đã đến kỳ thanh toán Hóa đơn CTĐL Lâm Đồng (PC13EE0307424) tháng này của bạn là 284.416đ. Nếu chưa thanh toán, chạm để thanh toán ngay nhé!',
+  },
+  {
+    label: 'Ví mới nhận tiền',
+    sender: 'ShopeePay',
+    text: 'Ví đối tác báo hoàn tất thu hộ 185.000đ cho đơn DH2026 vào lúc 11:30 hôm nay.',
+  },
+] as const;
+
+function previewChatCompletionsUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    let path = url.pathname.replace(/\/+$/, '');
+    if (path.toLowerCase().endsWith('/chat/completions')) {
+      path = path.slice(0, -'/chat/completions'.length);
+    } else if (path.toLowerCase().endsWith('/models')) {
+      path = path.slice(0, -'/models'.length);
+    }
+    if (!path) path = '/v1';
+    return `${url.origin}${path}/chat/completions`;
+  } catch {
+    return null;
+  }
+}
+
+function sameOriginLoose(a: string, b: string): boolean {
+  try {
+    return new URL(a.trim()).origin === new URL(b.trim()).origin;
+  } catch {
+    return false;
+  }
+}
+
+function aiProviderLabel(provider?: string): string {
+  if (provider === 'openai_compatible') return 'API AI riêng (OpenAI-compatible)';
+  if (provider === 'workers_ai_fallback') return 'Workers AI (Dự phòng tự động)';
+  if (provider === 'workers_ai') return 'Cloudflare Workers AI';
+  return 'Bộ lọc tiêu chuẩn';
+}
 
 const DEFAULT_QR_TAGS = ['THANH TOAN', 'BAN 01', 'BAN 02', 'MANG VE'];
 
@@ -227,6 +349,16 @@ export function SettingsView({
   const [teleChatId, setTeleChatId] = useState('');
   const [aiFallbackEnabled, setAiFallbackEnabled] = useState(true);
   const [aiModel, setAiModel] = useState('@cf/meta/llama-3.1-8b-instruct-fp8');
+  const [aiProvider, setAiProvider] = useState<AiProviderMode>('workers_ai');
+  const [aiCustomBaseUrl, setAiCustomBaseUrl] = useState('');
+  const [aiCustomApiKey, setAiCustomApiKey] = useState('');
+  const [aiCustomTextModel, setAiCustomTextModel] = useState('');
+  const [aiCustomVisionModel, setAiCustomVisionModel] = useState('');
+  const [aiWorkersFallback, setAiWorkersFallback] = useState(true);
+  const [showCustomAiKey, setShowCustomAiKey] = useState(false);
+  const [fetchedAiModels, setFetchedAiModels] = useState<string[]>([]);
+  const [loadingAiModels, setLoadingAiModels] = useState(false);
+  const [savingAiConfig, setSavingAiConfig] = useState(false);
   const [staffViewerEnabled, setStaffViewerEnabled] = useState(false);
   const [staffAllowedBanks, setStaffAllowedBanks] = useState<string[]>([]);
 
@@ -253,7 +385,8 @@ export function SettingsView({
   const [nativeVoices, setNativeVoices] = useState<NativeVoiceOption[]>(() => getVietnameseVoices());
   const [testingVoice, setTestingVoice] = useState(false);
 
-  // Workers AI Test state
+  // Workers AI / Custom OpenAI Test state
+  const [aiTestSender, setAiTestSender] = useState('MoMo');
   const [aiTestText, setAiTestText] = useState(
     'Hóa đơn đã đến kỳ thanh toán Hóa đơn CTĐL Lâm Đồng (PC13EE0307424) tháng này của bạn là 284.416đ. Nếu chưa thanh toán, chạm để thanh toán ngay nhé!',
   );
@@ -261,9 +394,13 @@ export function SettingsView({
   const [aiTestResult, setAiTestResult] = useState<{
     ok: boolean;
     ai_bound: boolean;
+    provider?: 'openai_compatible' | 'workers_ai' | 'workers_ai_fallback' | 'none';
     model: string;
     used_ai: boolean;
     ai_reason?: string;
+    ai_error?: string;
+    latency_ms?: number;
+    endpoint_used?: string;
     parsed: ParsedTransactionResult;
   } | null>(null);
 
@@ -318,6 +455,13 @@ export function SettingsView({
     setTeleChatId(s.telegram_chat_id);
     setAiFallbackEnabled(s.ai_fallback_enabled);
     setAiModel(s.ai_model || '@cf/meta/llama-3.1-8b-instruct-fp8');
+    setAiProvider(s.ai_provider === 'openai_compatible' ? 'openai_compatible' : 'workers_ai');
+    setAiCustomBaseUrl(s.ai_custom_base_url || '');
+    setAiCustomApiKey(s.ai_custom_api_key || '');
+    setAiCustomTextModel(s.ai_custom_text_model || '');
+    setAiCustomVisionModel(s.ai_custom_vision_model || '');
+    setAiWorkersFallback(s.ai_workers_fallback !== false);
+    setShowCustomAiKey(false);
     setStaffViewerEnabled(s.staff_viewer_enabled);
     setStaffAllowedBanks(s.staff_allowed_banks || []);
     setReceiptStyle(s.receipt_style || DEFAULT_RECEIPT_STYLE);
@@ -430,6 +574,12 @@ export function SettingsView({
       teleChatId.trim() !== settings.telegram_chat_id ||
       aiFallbackEnabled !== settings.ai_fallback_enabled ||
       aiModel.trim() !== settings.ai_model ||
+      aiProvider !== (settings.ai_provider || 'workers_ai') ||
+      aiCustomBaseUrl.trim() !== (settings.ai_custom_base_url || '') ||
+      aiCustomApiKey.trim() !== (settings.ai_custom_api_key || '') ||
+      aiCustomTextModel.trim() !== (settings.ai_custom_text_model || '') ||
+      aiCustomVisionModel.trim() !== (settings.ai_custom_vision_model || '') ||
+      aiWorkersFallback !== (settings.ai_workers_fallback !== false) ||
       staffViewerEnabled !== settings.staff_viewer_enabled ||
       staffAllowedBanks.join(',') !== (settings.staff_allowed_banks || []).join(',') ||
       receiptLogo !== (settings.receipt_logo || '') ||
@@ -461,6 +611,12 @@ export function SettingsView({
     teleChatId,
     aiFallbackEnabled,
     aiModel,
+    aiProvider,
+    aiCustomBaseUrl,
+    aiCustomApiKey,
+    aiCustomTextModel,
+    aiCustomVisionModel,
+    aiWorkersFallback,
     staffViewerEnabled,
     staffAllowedBanks,
     receiptLogo,
@@ -731,6 +887,12 @@ export function SettingsView({
         telegram_chat_id: teleChatId.trim(),
         ai_fallback_enabled: aiFallbackEnabled,
         ai_model: aiModel.trim(),
+        ai_provider: aiProvider,
+        ai_custom_base_url: aiCustomBaseUrl.trim(),
+        ai_custom_api_key: aiCustomApiKey.trim(),
+        ai_custom_text_model: aiCustomTextModel.trim(),
+        ai_custom_vision_model: aiCustomVisionModel.trim(),
+        ai_workers_fallback: aiWorkersFallback,
         staff_viewer_enabled: staffViewerEnabled,
         staff_allowed_banks: staffAllowedBanks,
         google_auth_enabled: googleAuthEnabled,
@@ -855,13 +1017,130 @@ export function SettingsView({
     }
   };
 
+  const activeAiPreset = useMemo(
+    () =>
+      OPENAI_PROVIDER_PRESETS.find((p) => p.baseUrl && sameOriginLoose(p.baseUrl, aiCustomBaseUrl)) ||
+      OPENAI_PROVIDER_PRESETS[OPENAI_PROVIDER_PRESETS.length - 1],
+    [aiCustomBaseUrl],
+  );
+
+  const resolvedPreviewEndpoint = useMemo(
+    () => previewChatCompletionsUrl(aiCustomBaseUrl),
+    [aiCustomBaseUrl],
+  );
+
+  const modelSuggestions = useMemo(() => {
+    const merged = [...fetchedAiModels, ...(activeAiPreset?.models || [])];
+    return Array.from(new Set(merged.map((m) => m.trim()).filter(Boolean)));
+  }, [fetchedAiModels, activeAiPreset]);
+
+  const handleApplyAiPreset = (preset: OpenAiProviderPreset) => {
+    setAiProvider('openai_compatible');
+    setFetchedAiModels([]);
+    setAiTestResult(null);
+
+    if (preset.id === 'custom') {
+      const wasKnownPreset = OPENAI_PROVIDER_PRESETS.some(
+        (p) => p.baseUrl && sameOriginLoose(p.baseUrl, aiCustomBaseUrl),
+      );
+      if (wasKnownPreset) {
+        setAiCustomBaseUrl('');
+        setAiCustomTextModel('');
+        setAiCustomVisionModel('');
+        if (aiCustomApiKey.includes('••••')) setAiCustomApiKey('');
+      }
+      return;
+    }
+
+    if (aiCustomBaseUrl.trim() && !sameOriginLoose(aiCustomBaseUrl, preset.baseUrl) && aiCustomApiKey.includes('••••')) {
+      setAiCustomApiKey('');
+    }
+    setAiCustomBaseUrl(preset.baseUrl);
+    setAiCustomTextModel(preset.textModel);
+    setAiCustomVisionModel(preset.visionModel);
+  };
+
+  const handleFetchAiModels = async () => {
+    const cleanUrl = aiCustomBaseUrl.trim();
+    if (!cleanUrl) {
+      notify('Vui lòng chọn nhà cung cấp hoặc nhập Base URL trước', 'error');
+      return;
+    }
+    setLoadingAiModels(true);
+    try {
+      const res = await api.fetchAiModels({
+        base_url: cleanUrl,
+        api_key: aiCustomApiKey.trim(),
+      });
+      setFetchedAiModels(res.data.models);
+      if (res.data.models.length > 0 && !aiCustomTextModel.trim()) {
+        setAiCustomTextModel(res.data.models[0]);
+      }
+      notify(`Đã tải ${res.data.models.length} model từ máy chủ AI`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không lấy được danh sách model', 'error');
+    } finally {
+      setLoadingAiModels(false);
+    }
+  };
+
+  const handleSaveAiConfig = async () => {
+    setSavingAiConfig(true);
+    try {
+      const res = await api.updateSettings({
+        ai_fallback_enabled: aiFallbackEnabled,
+        ai_model: aiModel.trim(),
+        ai_provider: aiProvider,
+        ai_custom_base_url: aiCustomBaseUrl.trim(),
+        ai_custom_api_key: aiCustomApiKey.trim(),
+        ai_custom_text_model: aiCustomTextModel.trim(),
+        ai_custom_vision_model: aiCustomVisionModel.trim(),
+        ai_workers_fallback: aiWorkersFallback,
+      });
+      applyLoaded(res.data);
+      onSettingsSaved?.();
+      notify(
+        res.data.ai_provider === 'openai_compatible'
+          ? 'Đã lưu cấu hình API AI riêng (OpenAI-compatible)'
+          : 'Đã lưu cấu hình Cloudflare Workers AI',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lưu cấu hình AI thất bại', 'error');
+    } finally {
+      setSavingAiConfig(false);
+    }
+  };
+
   const handleTestAi = async () => {
     setTestingAi(true);
     setAiTestResult(null);
     try {
-      const res = await api.testAi({ text: aiTestText, sender: 'MoMo' });
+      const res = await api.testAi({
+        text: aiTestText,
+        sender: aiTestSender.trim() || 'MoMo',
+        draft_ai: {
+          ai_provider: aiProvider,
+          ai_model: aiModel.trim(),
+          ai_custom_base_url: aiCustomBaseUrl.trim(),
+          ai_custom_api_key: aiCustomApiKey.trim(),
+          ai_custom_text_model: aiCustomTextModel.trim(),
+          ai_custom_vision_model: aiCustomVisionModel.trim(),
+          ai_workers_fallback: aiWorkersFallback,
+        },
+      });
       setAiTestResult(res.data);
-      notify(res.data.ai_bound ? 'Đã chạy kiểm tra bằng bộ lọc thông minh AI' : 'Bộ lọc thông minh AI chưa được bật ở máy chủ này', 'info');
+      if (res.data.used_ai) {
+        notify(`Đã chạy thử thành công qua ${aiProviderLabel(res.data.provider)} (${res.data.model})`);
+      } else if (res.data.ai_error) {
+        notify(`API AI gặp lỗi: ${res.data.ai_error}`, 'error');
+      } else {
+        notify(
+          res.data.ai_bound
+            ? 'Đã chạy kiểm tra bằng bộ lọc thông minh AI'
+            : 'Bộ lọc thông minh AI chưa sẵn sàng',
+          'info',
+        );
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Lỗi kiểm tra phân loại tin nhắn', 'error');
     } finally {
@@ -978,6 +1257,19 @@ export function SettingsView({
           <span className={teleEnabled ? 'badge badge-brand' : 'badge badge-neutral'}>
             {teleEnabled ? 'Telegram Bật' : 'Telegram Tắt'}
           </span>
+          <button
+            type="button"
+            className={aiFallbackEnabled ? 'badge badge-success' : 'badge badge-neutral'}
+            style={{ cursor: 'pointer', border: 'none' }}
+            onClick={() => setSubTab('parser')}
+            title="Mở nhanh cài đặt AI"
+          >
+            {!aiFallbackEnabled
+              ? 'AI: Đang tắt'
+              : aiProvider === 'openai_compatible'
+                ? 'AI: API riêng'
+                : 'AI: Cloudflare Free'}
+          </button>
         </div>
       </header>
 
@@ -1045,7 +1337,7 @@ export function SettingsView({
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
             <Sparkles size={14} aria-hidden="true" />
-            <span>Mã đơn, Email &amp; Lọc tin thông minh</span>
+            <span>Mã đơn, Email &amp; AI</span>
           </button>
           <button
             type="button"
@@ -2780,13 +3072,17 @@ export function SettingsView({
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2>Lọc tin nhắn lạ &amp; Chống báo nhầm tự động</h2>
+                  <h2>Trí tuệ nhân tạo (Lọc tin rác &amp; Soi ảnh Bill / Menu)</h2>
                   <p className="panel-sub">
-                    Khi gặp tin nhắn từ ngân hàng mới hoặc câu chữ dễ nhầm, trí tuệ nhân tạo sẽ đọc ngữ cảnh để tránh ghi nhầm tin nhắc đóng tiền, quảng cáo thành tiền đã về.
+                    Dùng Workers AI miễn phí sẵn có của Cloudflare hoặc gắn API AI riêng chuẩn OpenAI-compatible (Gemini, OpenAI, OpenRouter, Groq, Proxy...).
                   </p>
                 </div>
                 <span className={aiFallbackEnabled ? 'badge badge-success' : 'badge badge-neutral'}>
-                  {aiFallbackEnabled ? 'Đang bật' : 'Đang tắt'}
+                  {!aiFallbackEnabled
+                    ? 'Đang tắt'
+                    : aiProvider === 'openai_compatible'
+                      ? 'API riêng (OpenAI-compatible)'
+                      : 'Cloudflare AI Free'}
                 </span>
               </div>
 
@@ -2794,7 +3090,7 @@ export function SettingsView({
                 <label className="switch-row" style={{ cursor: 'pointer' }}>
                   <div className="switch-copy">
                     <strong>Bật AI chống nhận nhầm thông báo rác / nhắc hoá đơn</strong>
-                    <span>Hoạt động miễn phí trong hạn mức hàng ngày, chỉ kích hoạt khi gặp tin nhắn mẫu mới.</span>
+                    <span>Chỉ kích hoạt khi gặp tin nhắn lạ hoặc mập mờ; tin ngân hàng chuẩn vẫn chạy tức thì 0ms.</span>
                   </div>
                   <input
                     type="checkbox"
@@ -2803,44 +3099,276 @@ export function SettingsView({
                   />
                 </label>
 
-                <div className="form-grid">
-                  <label className="field">
-                    <span className="field-label">Bộ đọc hiểu tiếng Việt</span>
-                    <select
-                      className="select"
-                      value={aiModel}
-                      onChange={(e) => setAiModel(e.target.value)}
+                <div className="field">
+                  <span className="field-label">Nguồn xử lý AI (cho cả Lọc tin nhắn &amp; Soi ảnh Bill / Quét Menu)</span>
+                  <div className="segmented" role="radiogroup" aria-label="Nguồn xử lý AI">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={aiProvider === 'workers_ai'}
+                      className={aiProvider === 'workers_ai' ? 'is-active' : ''}
+                      onClick={() => setAiProvider('workers_ai')}
                     >
-                      {AI_MODEL_OPTIONS.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                      {!AI_MODEL_OPTIONS.some((m) => m.value === aiModel) && (
-                        <option value={aiModel}>{aiModel}</option>
-                      )}
-                    </select>
-                  </label>
-
-                  <div className="field">
-                    <span className="field-label">Trạng thái bộ lọc AI</span>
-                    <div className="flat-well" style={{ padding: '9px 12px', fontSize: '13px' }}>
-                      {edgeCapabilities?.ai_bound
-                        ? 'Đã sẵn sàng (miễn phí mỗi ngày)'
-                        : 'Đang dùng chế độ lọc tiêu chuẩn'}
-                    </div>
+                      Cloudflare Workers AI (Miễn phí 10k Neurons/ngày)
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={aiProvider === 'openai_compatible'}
+                      className={aiProvider === 'openai_compatible' ? 'is-active' : ''}
+                      onClick={() => setAiProvider('openai_compatible')}
+                    >
+                      API AI Riêng (OpenAI-compatible)
+                    </button>
                   </div>
                 </div>
 
+                {aiProvider === 'workers_ai' ? (
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="field-label">Model Cloudflare Workers AI</span>
+                      <select
+                        className="select"
+                        value={aiModel}
+                        onChange={(e) => setAiModel(e.target.value)}
+                      >
+                        {AI_MODEL_OPTIONS.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
+                          </option>
+                        ))}
+                        {!AI_MODEL_OPTIONS.some((m) => m.value === aiModel) && (
+                          <option value={aiModel}>{aiModel}</option>
+                        )}
+                      </select>
+                    </label>
+
+                    <div className="field">
+                      <span className="field-label">Trạng thái binding trên Worker</span>
+                      <div className="flat-well" style={{ padding: '9px 12px', fontSize: '13px' }}>
+                        {edgeCapabilities?.ai_bound
+                          ? 'Đã sẵn sàng (miễn phí 10.000 Neurons/ngày)'
+                          : 'Chưa gắn binding AI (bạn có thể chuyển sang API AI Riêng)'}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    <div className="field">
+                      <span className="field-label">Chọn nhanh nhà cung cấp (tự điền Base URL &amp; Model gợi ý)</span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {OPENAI_PROVIDER_PRESETS.map((preset) => {
+                          const isSelected =
+                            preset.id === 'custom'
+                              ? activeAiPreset.id === 'custom'
+                              : sameOriginLoose(preset.baseUrl, aiCustomBaseUrl);
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              className={isSelected ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
+                              onClick={() => handleApplyAiPreset(preset)}
+                            >
+                              <span>{preset.label}</span>
+                              {preset.badge && (
+                                <span
+                                  style={{
+                                    fontSize: '10.5px',
+                                    opacity: 0.85,
+                                    marginLeft: 2,
+                                  }}
+                                >
+                                  · {preset.badge}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <span className="field-hint">{activeAiPreset.keyHint}</span>
+                    </div>
+
+                    <div className="form-grid">
+                      <label className="field">
+                        <span className="field-label">Base URL (chuẩn OpenAI-compatible)</span>
+                        <input
+                          type="url"
+                          className="input mono"
+                          placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                          value={aiCustomBaseUrl}
+                          onChange={(e) => setAiCustomBaseUrl(e.target.value)}
+                        />
+                        <span className="field-hint mono" style={{ wordBreak: 'break-all' }}>
+                          {resolvedPreviewEndpoint
+                            ? `→ Tự gọi tới: ${resolvedPreviewEndpoint}`
+                            : 'Nhập URL gốc (tự động gắn /v1/chat/completions nếu chưa có)'}
+                        </span>
+                      </label>
+
+                      <div className="field">
+                        <span className="field-label">
+                          API Key {settings?.ai_custom_has_key && aiCustomApiKey.includes('••••') ? '(đang dùng khoá đã lưu)' : ''}
+                        </span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type={showCustomAiKey || aiCustomApiKey.includes('••••') ? 'text' : 'password'}
+                            className="input mono"
+                            placeholder="sk-... / AIza... / gsk_... (để trống nếu proxy không cần key)"
+                            value={aiCustomApiKey}
+                            onChange={(e) => setAiCustomApiKey(e.target.value)}
+                            autoComplete="new-password"
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              if (aiCustomApiKey.includes('••••')) {
+                                setAiCustomApiKey('');
+                                setShowCustomAiKey(true);
+                              } else {
+                                setShowCustomAiKey((prev) => !prev);
+                              }
+                            }}
+                            title={aiCustomApiKey.includes('••••') ? 'Nhập khoá mới' : showCustomAiKey ? 'Ẩn khoá' : 'Hiện khoá'}
+                            aria-label={showCustomAiKey ? 'Ẩn API Key' : 'Hiện API Key'}
+                          >
+                            {showCustomAiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </button>
+                          {aiCustomApiKey && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setAiCustomApiKey('');
+                                setShowCustomAiKey(false);
+                              }}
+                              title="Xoá API Key"
+                            >
+                              Xoá
+                            </button>
+                          )}
+                        </div>
+                        <span className="field-hint">
+                          Khoá được lưu an toàn trong D1 và tự động che bớt khi hiển thị lại trên trình duyệt.
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="form-grid">
+                      <div className="field">
+                        <span className="field-label">Tên Model chính (Lọc tin nhắn &amp; chữ)</span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type="text"
+                            list="openai-compat-model-list"
+                            className="input mono"
+                            placeholder="VD: gemini-2.5-flash, gpt-4o-mini..."
+                            value={aiCustomTextModel}
+                            onChange={(e) => setAiCustomTextModel(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={loadingAiModels || !aiCustomBaseUrl.trim()}
+                            onClick={() => void handleFetchAiModels()}
+                            title="Gọi GET /models để lấy danh sách model thật từ API của bạn"
+                          >
+                            <RefreshCw size={13} className={loadingAiModels ? 'spin-icon' : undefined} aria-hidden="true" />
+                            <span>{loadingAiModels ? 'Đang lấy...' : 'Lấy DS Model'}</span>
+                          </button>
+                        </div>
+                        <datalist id="openai-compat-model-list">
+                          {modelSuggestions.map((m) => (
+                            <option key={m} value={m} />
+                          ))}
+                        </datalist>
+                        {fetchedAiModels.length > 0 && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6 }}>
+                            {fetchedAiModels.slice(0, 8).map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                className={aiCustomTextModel === m ? 'btn btn-sm btn-primary mono' : 'btn btn-sm mono'}
+                                onClick={() => setAiCustomTextModel(m)}
+                              >
+                                {m}
+                              </button>
+                            ))}
+                            {fetchedAiModels.length > 8 && (
+                              <span className="field-hint">+{fetchedAiModels.length - 8} model khác trong ô gợi ý</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <label className="field">
+                        <span className="field-label">Model Vision đọc ảnh Bill &amp; Menu (tuỳ chọn)</span>
+                        <input
+                          type="text"
+                          list="openai-compat-model-list"
+                          className="input mono"
+                          placeholder="Để trống = dùng chung Model chính ở bên trái"
+                          value={aiCustomVisionModel}
+                          onChange={(e) => setAiCustomVisionModel(e.target.value)}
+                        />
+                        <span className="field-hint">
+                          Gemini / GPT-4o-mini đã hỗ trợ sẵn ảnh nên có thể để trống; chỉ điền nếu model chính không đọc được ảnh.
+                        </span>
+                      </label>
+                    </div>
+
+                    <label className="switch-row" style={{ cursor: 'pointer' }}>
+                      <div className="switch-copy">
+                        <strong>Tự động dự phòng bằng Cloudflare Workers AI miễn phí khi API riêng lỗi</strong>
+                        <span>Nếu API riêng hết hạn mức hoặc chậm quá 6.5s, hệ thống tự chuyển qua Workers AI để không gián đoạn đơn hàng.</span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={aiWorkersFallback}
+                        onChange={(e) => setAiWorkersFallback(e.target.checked)}
+                      />
+                    </label>
+                  </div>
+                )}
+
+                <hr className="section-divider" />
+
                 <div className="field">
-                  <span className="field-label">Dán thử tin nhắn dễ nhầm (như nhắc tiền điện, quảng cáo) để kiểm tra</span>
-                  <textarea
-                    className="textarea"
-                    rows={2}
-                    value={aiTestText}
-                    onChange={(e) => setAiTestText(e.target.value)}
-                  />
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="field-label">Chạy thử AI với dữ liệu đang nhập (không cần lưu trước)</span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {AI_SAMPLE_MESSAGES.map((sample) => (
+                        <button
+                          key={sample.label}
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setAiTestSender(sample.sender);
+                            setAiTestText(sample.text);
+                          }}
+                        >
+                          {sample.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="Người gửi (VD: TPBank)"
+                      value={aiTestSender}
+                      onChange={(e) => setAiTestSender(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="Nội dung thông báo cần kiểm tra..."
+                      value={aiTestText}
+                      onChange={(e) => setAiTestText(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -2850,11 +3378,20 @@ export function SettingsView({
                       <Sparkles size={13} aria-hidden="true" />
                       <span>{testingAi ? 'Đang phân tích...' : 'Chạy thử AI ngay'}</span>
                     </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={savingAiConfig}
+                      onClick={() => void handleSaveAiConfig()}
+                    >
+                      <Save size={13} aria-hidden="true" />
+                      <span>{savingAiConfig ? 'Đang lưu...' : 'Lưu cấu hình AI'}</span>
+                    </button>
                   </div>
                   {aiTestResult && (
                     <div className="flat-well" style={{ marginTop: 8, fontSize: '13px', lineHeight: 1.55 }}>
-                      <div>
-                        <strong>Kết quả:</strong>{' '}
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <strong>Kết quả:</strong>
                         {aiTestResult.parsed.is_transaction ? (
                           <span className="amount-credit">
                             Giao dịch ({aiTestResult.parsed.transaction_type}) · {formatVND(aiTestResult.parsed.amount)} ·{' '}
@@ -2863,10 +3400,20 @@ export function SettingsView({
                         ) : (
                           <span className="badge badge-neutral">Bỏ qua (không phải biến động số dư)</span>
                         )}
+                        <span className="badge badge-brand">{aiProviderLabel(aiTestResult.provider)}</span>
+                        {aiTestResult.model && <span className="badge badge-neutral mono">{aiTestResult.model}</span>}
+                        {typeof aiTestResult.latency_ms === 'number' && (
+                          <span className="badge badge-neutral mono">{aiTestResult.latency_ms}ms</span>
+                        )}
                       </div>
                       {aiTestResult.ai_reason && (
                         <div style={{ color: 'var(--ink-secondary)', marginTop: 4 }}>
                           Giải thích AI: {aiTestResult.ai_reason}
+                        </div>
+                      )}
+                      {aiTestResult.ai_error && (
+                        <div style={{ color: 'var(--danger, #b91c1c)', marginTop: 4 }}>
+                          Chi tiết lỗi API: {aiTestResult.ai_error}
                         </div>
                       )}
                     </div>

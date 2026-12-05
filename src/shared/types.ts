@@ -276,6 +276,7 @@ export interface ReceiptStyleConfig {
 export type AdminAuthMethod = 'password' | 'google' | 'cf_access';
 export type AdminPasswordSource = 'env' | 'custom' | 'generated';
 export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
+export type AiProviderMode = 'workers_ai' | 'openai_compatible';
 
 export interface AdminSessionRecord {
   id: number;
@@ -311,6 +312,13 @@ export interface AppSettings {
   telegram_enabled: boolean;
   ai_fallback_enabled: boolean;
   ai_model: string;
+  ai_provider: AiProviderMode;
+  ai_custom_base_url: string;
+  ai_custom_api_key: string;
+  ai_custom_has_key?: boolean;
+  ai_custom_text_model: string;
+  ai_custom_vision_model: string;
+  ai_workers_fallback: boolean;
   staff_viewer_enabled: boolean;
   staff_viewer_token: string;
   staff_allowed_banks: string[];

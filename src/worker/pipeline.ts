@@ -8,7 +8,7 @@ import type {
 } from '../shared/types';
 import { findBank } from '../shared/banks';
 import { normalizeAccountNumber } from '../shared/vietqr';
-import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
+import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } from './ai-classifier';
 import { sha256Hex } from './crypto';
 import {
   ensureSchema,
@@ -44,11 +44,13 @@ async function maybeRefineWithAi(params: {
   parsed: ParsedTransactionResult;
 }): Promise<ParsedTransactionResult> {
   const { env, settings, sender, subject, text, parsed } = params;
-  if (!settings.ai_fallback_enabled || !env.AI) return parsed;
+  if (!settings.ai_fallback_enabled || !isAiRuntimeAvailable(env, settings)) return parsed;
   if (!shouldInvokeAiFallback(parsed, subject, text)) return parsed;
   const { result } = await classifyWithWorkersAi({
     ai: env.AI,
     model: settings.ai_model,
+    settings,
+    allowLocal: env.ALLOW_LOCAL_WEBHOOKS === 'true',
     sender,
     subject,
     text,

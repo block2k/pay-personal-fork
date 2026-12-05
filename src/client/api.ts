@@ -3,6 +3,7 @@ import type {
   AdminAuthMethod,
   AdminPasswordSource,
   AdminSessionRecord,
+  AiProviderMode,
   AppSettings,
   BankAccountRecord,
   CatalogFieldMapping,
@@ -428,19 +429,47 @@ export const api = {
       method: 'POST',
     }),
 
-  testAi: (payload?: { text?: string; sender?: string; subject?: string }) =>
+  testAi: (payload?: {
+    text?: string;
+    sender?: string;
+    subject?: string;
+    draft_ai?: {
+      ai_provider?: AiProviderMode;
+      ai_model?: string;
+      ai_custom_base_url?: string;
+      ai_custom_api_key?: string;
+      ai_custom_text_model?: string;
+      ai_custom_vision_model?: string;
+      ai_workers_fallback?: boolean;
+    };
+  }) =>
     requestJson<{
       data: {
         ok: boolean;
         ai_bound: boolean;
+        provider?: 'openai_compatible' | 'workers_ai' | 'workers_ai_fallback' | 'none';
         model: string;
         used_ai: boolean;
         ai_reason?: string;
+        ai_error?: string;
+        latency_ms?: number;
+        endpoint_used?: string;
         parsed: ParsedTransactionResult;
       };
     }>('/api/settings/test-ai', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
+    }),
+
+  fetchAiModels: (payload: { base_url: string; api_key?: string }) =>
+    requestJson<{
+      data: {
+        models: string[];
+        models_url: string;
+      };
+    }>('/api/settings/ai-models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   simulateJson: (payload: {

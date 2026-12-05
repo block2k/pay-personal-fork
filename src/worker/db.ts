@@ -3,6 +3,7 @@ import type {
   AdminAuthMethod,
   AdminPasswordSource,
   AdminSessionRecord,
+  AiProviderMode,
   AppSettings,
   BankAccountRecord,
   BillSeqMode,
@@ -41,6 +42,15 @@ import {
 } from './crypto';
 import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
+import { maskSecretPreview, resolveOpenAiEndpoints, resolveSubmittedAiApiKey } from './openai-compat';
+
+export function redactSettingsForClient(settings: AppSettings): AppSettings {
+  return {
+    ...settings,
+    ai_custom_has_key: Boolean(settings.ai_custom_api_key),
+    ai_custom_api_key: maskSecretPreview(settings.ai_custom_api_key),
+  };
+}
 
 const initializedDbs = new WeakSet<object>();
 const ftsAvailableDbs = new WeakSet<object>();
@@ -1007,6 +1017,15 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
       ? map.get('ai_fallback_enabled') === 'true'
       : true,
     ai_model: map.get('ai_model')?.trim() || '@cf/meta/llama-3.1-8b-instruct-fp8',
+    ai_provider: map.get('ai_provider') === 'openai_compatible' ? 'openai_compatible' : 'workers_ai',
+    ai_custom_base_url: map.get('ai_custom_base_url') ?? '',
+    ai_custom_api_key: map.get('ai_custom_api_key') ?? '',
+    ai_custom_has_key: Boolean(map.get('ai_custom_api_key')),
+    ai_custom_text_model: map.get('ai_custom_text_model')?.trim() || '',
+    ai_custom_vision_model: map.get('ai_custom_vision_model')?.trim() || '',
+    ai_workers_fallback: map.has('ai_workers_fallback')
+      ? map.get('ai_workers_fallback') === 'true'
+      : true,
     staff_viewer_enabled: map.get('staff_viewer_enabled') === 'true',
     staff_viewer_token: staffToken,
     staff_allowed_banks: staffAllowedBanks,
@@ -1125,6 +1144,87 @@ export async function updateSettings(
       throw new Error('Model Workers AI phải bắt đầu bằng @cf/ hoặc @hf/');
     }
     entries.push(['ai_model', cleanModel]);
+  }
+  const hasCustomAiPatch =
+    patch.ai_provider !== undefined ||
+    patch.ai_custom_base_url !== undefined ||
+    patch.ai_custom_api_key !== undefined ||
+    patch.ai_custom_text_model !== undefined ||
+    patch.ai_custom_vision_model !== undefined ||
+    patch.ai_workers_fallback !== undefined;
+  if (hasCustomAiPatch) {
+    const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+    const currentAiSettings = await getSettings(db, env);
+
+    let nextProvider: AiProviderMode = currentAiSettings.ai_provider;
+    if (patch.ai_provider !== undefined) {
+      if (patch.ai_provider !== 'workers_ai' && patch.ai_provider !== 'openai_compatible') {
+        throw new Error('Nguồn AI không hợp lệ');
+      }
+      nextProvider = patch.ai_provider;
+      entries.push(['ai_provider', nextProvider]);
+    }
+
+    let nextBaseUrl = currentAiSettings.ai_custom_base_url;
+    if (patch.ai_custom_base_url !== undefined) {
+      if (typeof patch.ai_custom_base_url !== 'string') {
+        throw new Error('Base URL API AI không hợp lệ');
+      }
+      nextBaseUrl = patch.ai_custom_base_url.trim().slice(0, 400);
+      if (nextBaseUrl) {
+        resolveOpenAiEndpoints(nextBaseUrl, allowLocal);
+      }
+      entries.push(['ai_custom_base_url', nextBaseUrl]);
+    }
+
+    if (patch.ai_custom_api_key !== undefined && typeof patch.ai_custom_api_key !== 'string') {
+      throw new Error('API Key AI không hợp lệ');
+    }
+    const keyResolution = resolveSubmittedAiApiKey({
+      storedBaseUrl: currentAiSettings.ai_custom_base_url,
+      storedApiKey: currentAiSettings.ai_custom_api_key,
+      targetBaseUrl: nextBaseUrl,
+      submittedApiKey: patch.ai_custom_api_key,
+      allowLocal,
+    });
+    if (keyResolution.shouldUpdate) {
+      entries.push(['ai_custom_api_key', keyResolution.apiKey]);
+    }
+
+    let nextTextModel = currentAiSettings.ai_custom_text_model;
+    if (patch.ai_custom_text_model !== undefined) {
+      if (typeof patch.ai_custom_text_model !== 'string') {
+        throw new Error('Tên Text Model không hợp lệ');
+      }
+      nextTextModel = patch.ai_custom_text_model.trim();
+      if (nextTextModel.length > 160 || /[\s\u0000-\u001f\u007f]/.test(nextTextModel)) {
+        throw new Error('Tên Text Model không hợp lệ (tối đa 160 ký tự, không chứa khoảng trắng)');
+      }
+      entries.push(['ai_custom_text_model', nextTextModel]);
+    }
+
+    if (patch.ai_custom_vision_model !== undefined) {
+      if (typeof patch.ai_custom_vision_model !== 'string') {
+        throw new Error('Tên Vision Model không hợp lệ');
+      }
+      const nextVisionModel = patch.ai_custom_vision_model.trim();
+      if (nextVisionModel.length > 160 || /[\s\u0000-\u001f\u007f]/.test(nextVisionModel)) {
+        throw new Error('Tên Vision Model không hợp lệ (tối đa 160 ký tự, không chứa khoảng trắng)');
+      }
+      entries.push(['ai_custom_vision_model', nextVisionModel]);
+    }
+
+    if (patch.ai_workers_fallback !== undefined) {
+      entries.push(['ai_workers_fallback', patch.ai_workers_fallback ? 'true' : 'false']);
+    }
+
+    if (
+      nextProvider === 'openai_compatible' &&
+      (patch.ai_provider !== undefined || patch.ai_custom_base_url !== undefined || patch.ai_custom_text_model !== undefined) &&
+      (!nextBaseUrl || !nextTextModel)
+    ) {
+      throw new Error('Vui lòng nhập Base URL và Tên Model trước khi lưu chế độ API AI riêng');
+    }
   }
   if (patch.staff_viewer_enabled !== undefined) {
     entries.push(['staff_viewer_enabled', patch.staff_viewer_enabled ? 'true' : 'false']);

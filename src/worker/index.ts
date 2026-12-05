@@ -5,6 +5,7 @@ import { sanitizeHalftonePreset } from '../shared/halftone';
 import type {
   AdminAuthMethod,
   AdminPasswordSource,
+  AiProviderMode,
   CatalogFieldMapping,
   EdgeCapabilities,
   OrderLineItem,
@@ -15,7 +16,12 @@ import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { renderVietQrPng } from './qr-png';
 import { generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
-import { classifyWithWorkersAi, shouldInvokeAiFallback } from './ai-classifier';
+import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } from './ai-classifier';
+import {
+  fetchOpenAiCompatibleModels,
+  resolveOpenAiEndpoints,
+  resolveSubmittedAiApiKey,
+} from './openai-compat';
 import {
   generateRandomSecret,
   sha256Hex,
@@ -57,6 +63,7 @@ import {
   markGeneratedAdminPasswordClaimed,
   pruneExpiredAuthArtifacts,
   recordLoginFailure,
+  redactSettingsForClient,
   resolveAllowedAdminEmails,
   resolveGoogleClientId,
   resolveRuntimeSecrets,
@@ -1500,6 +1507,7 @@ async function handleVisionVerifyReceipt(params: {
       db: params.env.DB,
       ai: params.env.AI,
       settings: params.settings,
+      allowLocal: params.env.ALLOW_LOCAL_WEBHOOKS === 'true',
       imageDataUrl: body.image_data_url,
       expectedOrderCode: typeof body.expected_order_code === 'string' ? body.expected_order_code : undefined,
       expectedAmount: typeof body.expected_amount === 'number' ? body.expected_amount : undefined,
@@ -1581,8 +1589,11 @@ async function handleVisionVerifyReceipt(params: {
     }
     const body = await readJsonBody<{ image_data_url?: string }>(request, MAX_VISION_JSON_BYTES);
     try {
+      const settings = await getSettings(env.DB, env);
       const result = await scanMenuImageWithVision({
         ai: env.AI,
+        settings,
+        allowLocal,
         imageDataUrl: body.image_data_url,
       });
       return json({ data: result });
@@ -2029,7 +2040,7 @@ async function handleVisionVerifyReceipt(params: {
   // Settings
   if (path === '/api/settings') {
     if (method === 'GET') {
-      return json({ data: await getSettings(env.DB, env) });
+      return json({ data: redactSettingsForClient(await getSettings(env.DB, env)) });
     }
     if (method === 'PUT') {
       const body = await readJsonBody<Record<string, unknown>>(request);
@@ -2059,7 +2070,7 @@ async function handleVisionVerifyReceipt(params: {
             await revokeAdminRealtimeSockets(env, { onlySessionIds: revokedSids });
           }
         }
-        return json({ data: updated });
+        return json({ data: redactSettingsForClient(updated) });
       } catch (err) {
         return json({ error: err instanceof Error ? err.message : 'Cập nhật cài đặt không hợp lệ' }, 400);
       }
@@ -2079,7 +2090,7 @@ async function handleVisionVerifyReceipt(params: {
       await revokeStaffRealtimeSockets(env);
       await deleteStaffPushSubscriptions(env.DB);
     }
-    return json({ data: updated });
+    return json({ data: redactSettingsForClient(updated) });
   }
 
   if (method === 'POST' && path === '/api/push/test') {
@@ -2206,9 +2217,134 @@ async function handleVisionVerifyReceipt(params: {
     }
   }
 
-  if (method === 'POST' && path === '/api/settings/test-ai') {
+  if (method === 'POST' && path === '/api/settings/ai-models') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const rate = await consumeActionRateLimit(env.DB, `ai_models:${getClientIp(request)}`, 12, 60);
+    if (!rate.allowed) {
+      return json(
+        { error: `Thao tác lấy danh sách model quá nhanh. Thử lại sau ${rate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) },
+      );
+    }
     const settings = await getSettings(env.DB, env);
-    const body = await readJsonBody<{ text?: string; sender?: string; subject?: string }>(request, 32 * 1024);
+    const body = await readJsonBody<{ base_url?: string; api_key?: string }>(request, 16 * 1024);
+    const targetBaseUrl = (typeof body.base_url === 'string' ? body.base_url : settings.ai_custom_base_url).trim();
+    if (!targetBaseUrl) {
+      return json({ error: 'Vui lòng nhập Base URL trước khi lấy danh sách model' }, 400);
+    }
+
+    let resolvedKey: string;
+    try {
+      resolveOpenAiEndpoints(targetBaseUrl, allowLocal);
+      resolvedKey = resolveSubmittedAiApiKey({
+        storedBaseUrl: settings.ai_custom_base_url,
+        storedApiKey: settings.ai_custom_api_key,
+        targetBaseUrl,
+        submittedApiKey: typeof body.api_key === 'string' ? body.api_key : undefined,
+        allowLocal,
+      }).apiKey;
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : 'Base URL hoặc API Key không hợp lệ' }, 400);
+    }
+
+    try {
+      const list = await fetchOpenAiCompatibleModels({
+        baseUrl: targetBaseUrl,
+        apiKey: resolvedKey,
+        allowLocal,
+      });
+      return json({ data: list });
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'Không lấy được danh sách model từ máy chủ AI' },
+        502,
+      );
+    }
+  }
+
+  if (method === 'POST' && path === '/api/settings/test-ai') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const rate = await consumeActionRateLimit(env.DB, `ai_test:${getClientIp(request)}`, 15, 60);
+    if (!rate.allowed) {
+      return json(
+        { error: `Thử nghiệm AI quá nhanh. Thử lại sau ${rate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) },
+      );
+    }
+    const settings = await getSettings(env.DB, env);
+    const body = await readJsonBody<{
+      text?: string;
+      sender?: string;
+      subject?: string;
+      draft_ai?: {
+        ai_provider?: AiProviderMode;
+        ai_model?: string;
+        ai_custom_base_url?: string;
+        ai_custom_api_key?: string;
+        ai_custom_text_model?: string;
+        ai_custom_vision_model?: string;
+        ai_workers_fallback?: boolean;
+      };
+    }>(request, 32 * 1024);
+
+    const draft = body.draft_ai;
+    let effectiveSettings = settings;
+    if (draft && typeof draft === 'object') {
+      const nextProvider: AiProviderMode =
+        draft.ai_provider === 'openai_compatible'
+          ? 'openai_compatible'
+          : draft.ai_provider === 'workers_ai'
+            ? 'workers_ai'
+            : settings.ai_provider;
+      const nextBaseUrl =
+        typeof draft.ai_custom_base_url === 'string'
+          ? draft.ai_custom_base_url.trim().slice(0, 400)
+          : settings.ai_custom_base_url;
+      const nextTextModel =
+        typeof draft.ai_custom_text_model === 'string'
+          ? draft.ai_custom_text_model.trim().slice(0, 160)
+          : settings.ai_custom_text_model;
+      const nextVisionModel =
+        typeof draft.ai_custom_vision_model === 'string'
+          ? draft.ai_custom_vision_model.trim().slice(0, 160)
+          : settings.ai_custom_vision_model;
+      let resolvedKey = settings.ai_custom_api_key;
+      try {
+        if (nextBaseUrl) {
+          resolveOpenAiEndpoints(nextBaseUrl, allowLocal);
+        }
+        resolvedKey = resolveSubmittedAiApiKey({
+          storedBaseUrl: settings.ai_custom_base_url,
+          storedApiKey: settings.ai_custom_api_key,
+          targetBaseUrl: nextBaseUrl,
+          submittedApiKey: typeof draft.ai_custom_api_key === 'string' ? draft.ai_custom_api_key : undefined,
+          allowLocal,
+        }).apiKey;
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'Cấu hình API AI không hợp lệ' }, 400);
+      }
+      if (nextProvider === 'openai_compatible' && (!nextBaseUrl || !nextTextModel)) {
+        return json({ error: 'Vui lòng nhập đủ Base URL và Tên Model trước khi chạy thử API AI riêng' }, 400);
+      }
+      effectiveSettings = {
+        ...settings,
+        ai_provider: nextProvider,
+        ai_model: typeof draft.ai_model === 'string' && draft.ai_model.trim() ? draft.ai_model.trim() : settings.ai_model,
+        ai_custom_base_url: nextBaseUrl,
+        ai_custom_api_key: resolvedKey,
+        ai_custom_text_model: nextTextModel,
+        ai_custom_vision_model: nextVisionModel,
+        ai_workers_fallback:
+          typeof draft.ai_workers_fallback === 'boolean' ? draft.ai_workers_fallback : settings.ai_workers_fallback,
+      };
+    }
+
     const sampleText =
       body.text?.trim() ||
       'MoMo: Bạn vừa nhận được 284.416đ từ PHAM VAN B. Lời nhắn: DH2026 thanh toan hoa don';
@@ -2218,15 +2354,16 @@ async function handleVisionVerifyReceipt(params: {
       sender: sampleSender,
       subject: sampleSubject,
       text: sampleText,
-      customPrefixes: settings.order_prefixes,
+      customPrefixes: effectiveSettings.order_prefixes,
     });
 
-    if (!env.AI) {
+    if (!isAiRuntimeAvailable(env, effectiveSettings)) {
       return json({
         data: {
           ok: false,
           ai_bound: false,
-          model: settings.ai_model,
+          provider: 'none',
+          model: effectiveSettings.ai_model,
           used_ai: false,
           ai_reason: 'Workers AI binding chưa khả dụng ở môi trường hiện tại',
           parsed: regexParsed,
@@ -2234,22 +2371,29 @@ async function handleVisionVerifyReceipt(params: {
       });
     }
 
+    const t0 = Date.now();
     const aiRes = await classifyWithWorkersAi({
       ai: env.AI,
-      model: settings.ai_model,
+      model: effectiveSettings.ai_model,
+      settings: effectiveSettings,
+      allowLocal,
       sender: sampleSender,
       subject: sampleSubject,
       text: sampleText,
-      customPrefixes: settings.order_prefixes,
+      customPrefixes: effectiveSettings.order_prefixes,
       fallback: regexParsed,
     });
     return json({
       data: {
-        ok: true,
-        ai_bound: true,
-        model: settings.ai_model,
+        ok: aiRes.usedAi || (effectiveSettings.ai_provider === 'workers_ai' && Boolean(env.AI)),
+        ai_bound: isAiRuntimeAvailable(env, effectiveSettings),
+        provider: aiRes.providerUsed,
+        model: aiRes.modelUsed,
         used_ai: aiRes.usedAi,
         ai_reason: aiRes.aiReason,
+        ai_error: aiRes.aiError,
+        latency_ms: Math.max(1, Date.now() - t0),
+        endpoint_used: aiRes.endpointUsed,
         parsed: aiRes.result,
       },
     });
@@ -2334,11 +2478,16 @@ async function handleVisionVerifyReceipt(params: {
         settings.order_prefixes,
       );
       const parsed =
-        isBatchCandidate && settings.ai_fallback_enabled && env.AI && shouldInvokeAiFallback(initialParsed, wpSubject || '', freeText)
+        isBatchCandidate &&
+        settings.ai_fallback_enabled &&
+        isAiRuntimeAvailable(env, settings) &&
+        shouldInvokeAiFallback(initialParsed, wpSubject || '', freeText)
           ? (
               await classifyWithWorkersAi({
                 ai: env.AI,
                 model: settings.ai_model,
+                settings,
+                allowLocal,
                 sender: wpSender,
                 subject: wpSubject || '',
                 text: freeText,
@@ -2405,7 +2554,7 @@ async function handleVisionVerifyReceipt(params: {
       return json({
         data: {
           ...bound,
-          settings: updatedSettings,
+          settings: redactSettingsForClient(updatedSettings),
         },
       });
     } catch (err) {
