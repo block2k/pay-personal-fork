@@ -3,6 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PostalMime from 'postal-mime';
 import { describe, expect, it } from 'vitest';
+import { matchWebhookRule } from '../src/worker/dispatcher';
+import type { WebhookRule } from '../src/shared/types';
 import {
   parseBankEmail,
   parseBankNotification,
@@ -455,5 +457,214 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(realTransferWithPromoNote.is_transaction).toBe(true);
     expect(realTransferWithPromoNote.transaction_type).toBe('credit');
     expect(realTransferWithPromoNote.amount).toBe(130000);
+  });
+
+  it('parses VietinBank push & Vietcombank Digibank NFD push with TK VCB account, Ref Napas envelope, and DH1001 order_id', () => {
+    const vtb = parseBankNotification({
+      sender: 'Vietinbank',
+      subject: 'Vietinbank',
+      text: 'Tin biến động số dư\nThời gian: 01/12/2026 09:00\nTài khoản: 102000123456\nGiao dịch: +100,000 VND\nSố dư hiện tại: 1,500,000 VND\nNội dung: 244DEMO0001 NGUYEN VAN A chuyen tien',
+    });
+    expect(vtb.is_transaction).toBe(true);
+    expect(vtb.bank_code).toBe('ICB');
+    expect(vtb.bank_name).toBe('VietinBank');
+    expect(vtb.amount).toBe(100000);
+    expect(vtb.account_number).toBe('102000123456');
+    expect(vtb.balance_after).toBe(1500000);
+    expect(vtb.transaction_date).toBe('2026-12-01T09:00:00+07:00');
+    expect(vtb.description).toBe('244DEMO0001 NGUYEN VAN A chuyen tien');
+
+    // Exact NFD string emitted by Android Notification Listener for Vietcombank Digibank:
+    const vcbMessageNfd =
+      'Thông báo VCB\nSố dư TK VCB 0071000123456 +150,000 VND lu\u0301c 01-12-2026 09:05:00. Sô\u0301 dư 2,500,000 VND. Ref 9900VCBDEMO01.DH1001.20261201.090500.19001234567.NGUYEN VAN B.970426';
+    const vcb = parseBankNotification({
+      sender: 'Vietcombank',
+      subject: 'Vietcombank',
+      text: vcbMessageNfd,
+      customPrefixes: ['DH', 'ORD', 'PAY'],
+    });
+    expect(vcb.is_transaction).toBe(true);
+    expect(vcb.bank_code).toBe('VCB');
+    expect(vcb.bank_name).toBe('Vietcombank');
+    expect(vcb.transaction_type).toBe('credit');
+    expect(vcb.amount).toBe(150000);
+    expect(vcb.account_number).toBe('0071000123456');
+    expect(vcb.balance_after).toBe(2500000);
+    expect(vcb.transaction_date).toBe('2026-12-01T09:05:00+07:00');
+    expect(vcb.reference_code).toBe('9900VCBDEMO01');
+    expect(vcb.order_id).toBe('DH1001');
+    expect(vcb.description).toBe('DH1001');
+    expect(vcb.sender_account).toBe('19001234567');
+    expect(vcb.sender_name).toBe('NGUYEN VAN B');
+    expect(vcb.sender_bank).toBe('MSB');
+
+    // Direct extractOrderId call on raw VCB NFD text also recovers DH1001 cleanly
+    expect(extractOrderId(vcbMessageNfd, ['DH'])).toBe('DH1001');
+
+    // Variant: VCB Ref with free-text payment description instead of Napas 6-dot suffix
+    const vcbFreeRef = parseBankNotification({
+      sender: 'Vietcombank',
+      text: 'Số dư TK VCB 0071001234567 +50,000 VND lúc 01-12-2026 09:10:00. Số dư 1,250,000 VND. Ref 02009704369988.DH1002 thanh toan don',
+      customPrefixes: ['DH'],
+    });
+    expect(vcbFreeRef.account_number).toBe('0071001234567');
+    expect(vcbFreeRef.reference_code).toBe('02009704369988');
+    expect(vcbFreeRef.order_id).toBe('DH1002');
+    expect(vcbFreeRef.description).toBe('DH1002 thanh toan don');
+
+    // Variant: VCB Ref with MBVCB wrapper
+    const vcbMbvcbRef = parseBankNotification({
+      sender: 'Vietcombank',
+      text: 'Số dư TK VCB 0071000123456 +200,000 VND lúc 01-12-2026 09:15:00. Số dư 2,700,000 VND. Ref MBVCB.12345678901.6307BFTVGLFQJZ74.DH1003.CT tu 1012345678 NGUYEN VAN A toi 0071000123456',
+      customPrefixes: ['DH'],
+    });
+    expect(vcbMbvcbRef.reference_code).toBe('6307BFTVGLFQJZ74');
+    expect(vcbMbvcbRef.order_id).toBe('DH1003');
+
+    // splitNotificationBatch splits concatenated VCB + VietinBank headers cleanly
+    const batch = splitNotificationBatch(
+      `${vcbMessageNfd}\nTin biến động số dư\nThời gian: 01/12/2026 09:00\nTài khoản: 102000123456\nGiao dịch: +100,000 VND`,
+    );
+    expect(batch).toHaveLength(2);
+    expect(batch[0]).toContain('Thông báo VCB');
+    expect(batch[1]).toContain('Tin biến động số dư');
+  });
+
+  it('parses Android notification alerts (CAKE BANK credits/debits without currency suffix, ₫ symbol, middle-masked 10****99 & webhook matcher)', () => {
+    // Sample 1: Top alert with U+20AB (₫), middle-masked account 10****99, and unlabeled trailing note line
+    const topAlert = parseBankNotification({
+      sender: 'Ngân hàng',
+      subject: '+ 100,000 ₫',
+      text: '+ 100,000 ₫\nTài khoản: 10****99\nSố dư: 500,000 ₫\nthanh toan demo',
+    });
+    expect(topAlert.is_transaction).toBe(true);
+    expect(topAlert.transaction_type).toBe('credit');
+    expect(topAlert.amount).toBe(100000);
+    expect(topAlert.account_number).toBe('10****99');
+    expect(topAlert.balance_after).toBe(500000);
+    expect(topAlert.description).toBe('thanh toan demo');
+
+    // Unsigned U+20AB (₫) amount with transaction context
+    const unsignedDong = parseBankNotification({
+      sender: 'Cake',
+      text: 'Bạn vừa nhận được 75.000 ₫. Nội dung: DH7788 thanh toan',
+    });
+    expect(unsignedDong.is_transaction).toBe(true);
+    expect(unsignedDong.amount).toBe(75000);
+    expect(unsignedDong.order_id).toBe('DH7788');
+
+    // Sample 2: CAKE BANK debit missing currency after amount + pot name + counterparty bank in note
+    const cakeDebit1 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Quỹ chi tiêu vừa giảm 20.000 . Nội dung: chuyển tiền tới VPBank. Số dư hiện tại của tài khoản Quỹ chi tiêu là 1.000.000 đ',
+    });
+    expect(cakeDebit1.is_transaction).toBe(true);
+    expect(cakeDebit1.bank_code).toBe('CAKE');
+    expect(cakeDebit1.transaction_type).toBe('debit');
+    expect(cakeDebit1.amount).toBe(20000);
+    expect(cakeDebit1.account_number).toBe('Quỹ chi tiêu');
+    expect(cakeDebit1.balance_after).toBe(1000000);
+    expect(cakeDebit1.description).toBe('chuyển tiền tới VPBank');
+
+    // Sample 3: CAKE BANK credit with pot name + counterparty bank in note
+    const cakeCredit1 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Quỹ vận hành vừa tăng 50.000 đ. Nội dung: nhận tiền từ VPBank. Số dư hiện tại của tài khoản Quỹ vận hành là 2.000.000 đ',
+    });
+    expect(cakeCredit1.is_transaction).toBe(true);
+    expect(cakeCredit1.bank_code).toBe('CAKE');
+    expect(cakeCredit1.transaction_type).toBe('credit');
+    expect(cakeCredit1.amount).toBe(50000);
+    expect(cakeCredit1.account_number).toBe('Quỹ vận hành');
+    expect(cakeCredit1.balance_after).toBe(2000000);
+    expect(cakeCredit1.description).toBe('nhận tiền từ VPBank');
+
+    // Sample 4: CAKE BANK debit 100.000 without currency unit
+    const cakeDebit2 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Quỹ chi tiêu vừa giảm 100.000 . Nội dung: chuyển tiền Chuyen khoan tu Cake. Số dư hiện tại của tài khoản Quỹ chi tiêu là 900.000 đ',
+    });
+    expect(cakeDebit2.bank_code).toBe('CAKE');
+    expect(cakeDebit2.transaction_type).toBe('debit');
+    expect(cakeDebit2.amount).toBe(100000);
+    expect(cakeDebit2.account_number).toBe('Quỹ chi tiêu');
+    expect(cakeDebit2.balance_after).toBe(900000);
+    expect(cakeDebit2.description).toBe('chuyển tiền Chuyen khoan tu Cake');
+
+    // Sample 5: CAKE BANK "của bạn" generic account keeps account_number null (not "của bạn")
+    const cakeCreditOwn = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản của bạn vừa tăng 50.000 đ. Nội dung: nhận tiền từ VPBank. Số dư hiện tại của tài khoản thanh toán là 500.000 đ',
+    });
+    expect(cakeCreditOwn.bank_code).toBe('CAKE');
+    expect(cakeCreditOwn.transaction_type).toBe('credit');
+    expect(cakeCreditOwn.amount).toBe(50000);
+    expect(cakeCreditOwn.account_number).toBeNull();
+    expect(cakeCreditOwn.balance_after).toBe(500000);
+    expect(cakeCreditOwn.description).toBe('nhận tiền từ VPBank');
+
+    // Sample 6: CAKE BANK debit 200.000 on pot "Quỹ dự phòng"
+    const cakeDebit3 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Quỹ dự phòng vừa giảm 200.000 . Nội dung: chuyển tiền tới VPBank. Số dư hiện tại của tài khoản Quỹ dự phòng là 3.000.000 đ',
+    });
+    expect(cakeDebit3.bank_code).toBe('CAKE');
+    expect(cakeDebit3.transaction_type).toBe('debit');
+    expect(cakeDebit3.amount).toBe(200000);
+    expect(cakeDebit3.account_number).toBe('Quỹ dự phòng');
+    expect(cakeDebit3.balance_after).toBe(3000000);
+    expect(cakeDebit3.description).toBe('chuyển tiền tới VPBank');
+
+    // Batch splitting for concatenated Cake push notifications
+    const cakeBatch = splitNotificationBatch(
+      'Thông báo biến động số dư Số dư tài khoản Quỹ chi tiêu vừa giảm 20.000 . Số dư hiện tại của tài khoản Quỹ chi tiêu là 1.000.000 đ Thông báo biến động số dư Số dư tài khoản Quỹ vận hành vừa tăng 50.000 đ. Số dư hiện tại của tài khoản Quỹ vận hành là 2.000.000 đ',
+    );
+    expect(cakeBatch).toHaveLength(2);
+
+    // Webhook filter_account matcher supports middle-masked accounts like 10****99
+    const rule: WebhookRule = {
+      id: 1,
+      name: 'Filter 10000099',
+      url: 'https://example.com/hook',
+      http_method: 'POST',
+      payload_format: 'default',
+      custom_template: null,
+      extra_headers: null,
+      auth_type: 'none',
+      auth_header: null,
+      auth_token: null,
+      filter_type: 'credit',
+      filter_account: '10000099',
+      filter_banks: [],
+      code_prefixes: [],
+      only_with_code: false,
+      min_amount: 0,
+      is_active: true,
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    const matchRes = matchWebhookRule(rule, {
+      id: 1,
+      order_id: null,
+      reference_code: null,
+      amount: 100000,
+      bank_code: 'OTHER',
+      bank_name: 'Ngân hàng',
+      account_number: '10****99',
+      sender_name: null,
+      transaction_type: 'credit',
+      transaction_date: '2026-12-01T02:00:00Z',
+      description: 'thanh toan demo',
+      balance_after: 500000,
+      source: 'webhook',
+      webhook_status: 'pending',
+      raw_data: null,
+      created_at: '2026-12-01T02:00:00Z',
+    });
+    expect(matchRes.matches).toBe(true);
   });
 });

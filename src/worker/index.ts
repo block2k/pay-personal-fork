@@ -94,7 +94,14 @@ import {
 import { parseStoredMail } from '../shared/mail';
 import type { Env } from './env';
 import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificationBatch } from './parser';
-import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPayload } from './pipeline';
+import {
+  ingestJsonEmail,
+  ingestRawMimeEmail,
+  ingestWebhookJson,
+  parseMacroDroidTextEnvelope,
+  parseWebhookPayload,
+  unwrapNestedNotificationJson,
+} from './pipeline';
 import { verifyCloudflareAccessJwt, verifyGoogleIdToken, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
 import { buildOpenApiSpec, handleGptActionRequest, handleMcpRequest } from './mcp';
@@ -724,7 +731,8 @@ function parseInboundWebhookBody(rawBody: string, contentType: string): Record<s
 
   const ct = contentType.toLowerCase();
   if (ct.includes('application/x-www-form-urlencoded')) {
-    return Object.fromEntries(new URLSearchParams(rawBody).entries());
+    const safeFormRaw = /[ \r\n\t]/.test(rawBody) ? rawBody.replace(/\+(?=\s*\d)/g, '%2B') : rawBody;
+    return Object.fromEntries(new URLSearchParams(safeFormRaw).entries());
   }
 
   if (trimmed.startsWith('{') || ct.includes('application/json')) {
@@ -751,10 +759,10 @@ function parseInboundWebhookBody(rawBody: string, contentType: string): Record<s
   }
 
   if (ct.includes('text/plain') || !ct) {
-    return { message: rawBody };
+    return parseMacroDroidTextEnvelope(rawBody) || { message: rawBody };
   }
 
-  return null;
+  return parseMacroDroidTextEnvelope(rawBody);
 }
 
 async function handleApiRequest(
@@ -2623,7 +2631,7 @@ async function handleVisionVerifyReceipt(params: {
         });
         return json({ data: outcome });
       }
-      const wp = body.webhook_payload;
+      const wp = unwrapNestedNotificationJson(body.webhook_payload);
       const freeText = String(wp.message || wp.text || wp.body || wp.content || wp.description || '');
       const isBatchCandidate =
         !wp.transaction && wp.transferAmount === undefined && wp.gateway === undefined && wp.amount === undefined;
@@ -2650,7 +2658,7 @@ async function handleVisionVerifyReceipt(params: {
         });
       }
       const { parsed: initialParsed, sender: wpSender, subject: wpSubject } = parseWebhookPayload(
-        body.webhook_payload,
+        wp,
         settings.order_prefixes,
       );
       const parsed =

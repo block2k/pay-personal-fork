@@ -1144,4 +1144,226 @@ describe('Pay Personal Cloudflare Worker Integration Suite', () => {
     const missing = await worker.fetch(new Request('http://localhost/api/inbound-events/999999', { headers: { Cookie: sessionCookie } }), env);
     expect(missing.status).toBe(404);
   });
+
+  it('reconciles Vietcombank Digibank NFD Ref webhook with DH1001 payment link and unwraps pasted JSON in sandbox simulate', async () => {
+    const createLinkRes = await worker.fetch(
+      new Request('http://localhost/api/payment-links', {
+        method: 'POST',
+        headers: {
+          Cookie: sessionCookie,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Test VCB DH1001',
+          order_code: 'DH1001',
+          expected_amount: 150000,
+          bank_code: 'VCB',
+          account_number: '0071000123456',
+          account_holder: 'NGUYEN VAN A',
+        }),
+      }),
+      env,
+    );
+    expect(createLinkRes.status).toBe(201);
+    const createdLink = ((await createLinkRes.json()) as { data: { id: number; slug: string } }).data;
+
+    const vcbWebhookPayload = {
+      title: 'Vietcombank',
+      message:
+        'Thông báo VCB\nSố dư TK VCB 0071000123456 +150,000 VND lu\u0301c 01-12-2026 09:05:00. Sô\u0301 dư 2,500,000 VND. Ref 9900VCBDEMO01.DH1001.20261201.090500.19001234567.NGUYEN VAN B.970426',
+    };
+
+    const ingestRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify(vcbWebhookPayload),
+      }),
+      env,
+    );
+    expect(ingestRes.status).toBe(200);
+    const ingestJson = (await ingestRes.json()) as {
+      status: string;
+      transaction: {
+        id: number;
+        bank_code: string;
+        account_number: string | null;
+        balance_after: number | null;
+        order_id: string | null;
+        reference_code: string | null;
+      };
+    };
+    expect(ingestJson.status).toBe('processed');
+    expect(ingestJson.transaction.bank_code).toBe('VCB');
+    expect(ingestJson.transaction.account_number).toBe('0071000123456');
+    expect(ingestJson.transaction.balance_after).toBe(2500000);
+    expect(ingestJson.transaction.order_id).toBe('DH1001');
+    expect(ingestJson.transaction.reference_code).toBe('9900VCBDEMO01');
+
+    // Payment link DH1001 must be reconciled as paid
+    const pubLinkRes = await worker.fetch(
+      new Request(`http://localhost/api/public/pay/${createdLink.slug}`),
+      env,
+    );
+    expect(pubLinkRes.status).toBe(200);
+    const pubLink = ((await pubLinkRes.json()) as { data: { status: string; paid_amount: number } }).data;
+    expect(pubLink.status).toBe('paid');
+    expect(pubLink.paid_amount).toBe(150000);
+
+    // Sandbox text simulate must also unwrap raw JSON pasted inside plain-text message
+    const simRes = await worker.fetch(
+      new Request('http://localhost/api/sandbox/simulate', {
+        method: 'POST',
+        headers: {
+          Cookie: sessionCookie,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'webhook',
+          commit: false,
+          webhook_payload: {
+            title: 'Kiểm tra trực tiếp',
+            message: JSON.stringify(vcbWebhookPayload),
+          },
+        }),
+      }),
+      env,
+    );
+    expect(simRes.status).toBe(200);
+    const simJson = (await simRes.json()) as {
+      data: {
+        parsed: {
+          bank_code: string;
+          account_number: string | null;
+          balance_after: number | null;
+          order_id: string | null;
+          reference_code: string | null;
+          description: string | null;
+        };
+      };
+    };
+    expect(simJson.data.parsed.bank_code).toBe('VCB');
+    expect(simJson.data.parsed.account_number).toBe('0071000123456');
+    expect(simJson.data.parsed.balance_after).toBe(2500000);
+    expect(simJson.data.parsed.order_id).toBe('DH1001');
+    expect(simJson.data.parsed.reference_code).toBe('9900VCBDEMO01');
+    expect(simJson.data.parsed.description).toBe('DH1001');
+  });
+
+  it('ingests MacroDroid text/plain APP/TITLE/BIG/TEXT envelopes, empty BIG fallback, SMS envelopes, and raw + form-urlencoded bodies', async () => {
+    // 1. Long VCB Digibank alert where TEXT is truncated on collapsed shade while BIG holds full Ref + DH1005
+    const macroLongRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: [
+          'APP: VCB Digibank',
+          'TITLE: Thông báo VCB',
+          'BIG: Số dư TK VCB 0071000123456 +150,000 VND lu\u0301c 01-12-2026 09:05:00. Sô\u0301 dư 2,500,000 VND. Ref 9900VCBDEMO01.DH1005.20261201.090500.19001234567.NGUYEN VAN B.970426',
+          'TEXT: Số dư TK VCB 0071000123456 +150,000 VND lúc 01-12-2026 09:05:00...',
+        ].join('\n'),
+      }),
+      env,
+    );
+    expect(macroLongRes.status).toBe(200);
+    const macroLongJson = (await macroLongRes.json()) as {
+      status: string;
+      transaction: {
+        bank_code: string;
+        amount: number;
+        account_number: string | null;
+        balance_after: number | null;
+        order_id: string | null;
+        reference_code: string | null;
+        description: string | null;
+        sender_name: string | null;
+      };
+    };
+    expect(macroLongJson.status).toBe('processed');
+    expect(macroLongJson.transaction.bank_code).toBe('VCB');
+    expect(macroLongJson.transaction.amount).toBe(150000);
+    expect(macroLongJson.transaction.account_number).toBe('0071000123456');
+    expect(macroLongJson.transaction.balance_after).toBe(2500000);
+    expect(macroLongJson.transaction.order_id).toBe('DH1005');
+    expect(macroLongJson.transaction.reference_code).toBe('9900VCBDEMO01');
+    expect(macroLongJson.transaction.description).toBe('DH1005');
+    expect(macroLongJson.transaction.sender_name).toBe('NGUYEN VAN B');
+
+    // 2. Short single-line notification where BIG is empty/unexpanded -> falls back cleanly to TEXT & APP populates bank
+    const macroShortRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: [
+          'APP: TPBank Mobile',
+          'TITLE: Biến động số dư',
+          'BIG: [not_text_big]',
+          'TEXT: 01/12/26;09:15 TK: xxxx9999 PS:+25.000VND SD: 1.025.000VND ND: DH1006 SO GD: 667DEMO126000088',
+        ].join('\n'),
+      }),
+      env,
+    );
+    expect(macroShortRes.status).toBe(200);
+    const macroShortJson = (await macroShortRes.json()) as {
+      status: string;
+      transaction: { bank_code: string; amount: number; order_id: string | null };
+    };
+    expect(macroShortJson.status).toBe('processed');
+    expect(macroShortJson.transaction.bank_code).toBe('TPB');
+    expect(macroShortJson.transaction.amount).toBe(25000);
+    expect(macroShortJson.transaction.order_id).toBe('DH1006');
+
+    // 3. MacroDroid SMS envelope where bank name is ONLY in SMS_FROM header
+    const macroSmsRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: 'SMS_FROM: Vietcombank\nSMS_BODY: SD TK 0071000123456 +30,000VND 01/12/2026 09:20. Ref 9988AA.DH1007',
+      }),
+      env,
+    );
+    expect(macroSmsRes.status).toBe(200);
+    const macroSmsJson = (await macroSmsRes.json()) as {
+      status: string;
+      transaction: { bank_code: string; amount: number; order_id: string | null };
+    };
+    expect(macroSmsJson.status).toBe('processed');
+    expect(macroSmsJson.transaction.bank_code).toBe('VCB');
+    expect(macroSmsJson.transaction.amount).toBe(30000);
+    expect(macroSmsJson.transaction.order_id).toBe('DH1007');
+
+    // 4. Legacy raw form-urlencoded body without %2B encoding preserves + amount direction
+    const legacyFormRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: 'title=Vietcombank&body=TK 0071000123456 +45,000 trong ngay 01-12-2026. ND: DH1008',
+      }),
+      env,
+    );
+    expect(legacyFormRes.status).toBe(200);
+    const legacyFormJson = (await legacyFormRes.json()) as {
+      status: string;
+      transaction: { amount: number; transaction_type: string; order_id: string | null };
+    };
+    expect(legacyFormJson.status).toBe('processed');
+    expect(legacyFormJson.transaction.amount).toBe(45000);
+    expect(legacyFormJson.transaction.transaction_type).toBe('credit');
+    expect(legacyFormJson.transaction.order_id).toBe('DH1008');
+  });
 });

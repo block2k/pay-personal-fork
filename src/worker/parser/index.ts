@@ -7,6 +7,10 @@ const BANK_REF_RE =
 const VIETNAMESE_STOP_WORDS =
   /^(giao|dich|chuyen|tien|nhan|khoan|thanh|toan|dong|ung|phi|stk|tai|cho|vay|tra|mua|ban|nap|shop|acc|nhanh|qua|lai|le|nguyen|tran|pham|hoang|vu|vo|dang|bui|do|ho|ngo|duong|ly|huynh|phan|trinh|ta|dinh|mai|dao|luong|truong|chau|ha|thai|doan|cao|trieu|phung|lam|van|thi|huu|duc|ngoc|minh|quang|xuan|anh|hai|ba|gia|kim|nhat|bao|tan|duy|quoc|chi|cafe|com|nuoc|cake|acb|vcb|tcb|tpb|vpb|bidv|mbb|ctg|timo)$/i;
 
+function toNfc(str: string | null | undefined): string {
+  return str ? str.normalize('NFC') : '';
+}
+
 export function decodeHtmlEntities(str: string): string {
   if (!str) return '';
   const entities: Record<string, string> = {
@@ -27,7 +31,8 @@ export function decodeHtmlEntities(str: string): string {
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => safeCodePointToChar(Number.parseInt(hex, 16)))
     .replace(/&([a-zA-Z]+);/g, (m, name) =>
       Object.prototype.hasOwnProperty.call(entities, name) ? entities[name] : m,
-    );
+    )
+    .normalize('NFC');
 }
 
 export function htmlToCleanText(html: string): string {
@@ -63,7 +68,7 @@ function foldVietnamese(str: string): string {
   return str
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, 'd')
+    .replace(/[đĐ₫]/g, 'd')
     .toLowerCase();
 }
 
@@ -178,31 +183,32 @@ function parseVnDateTimeToIso(val: string | null | undefined): string | null {
 }
 
 const NOTIF_BOUNDARY_RE =
-  /(?=Agribank\s*:\s*\d{1,2}:\d{2}|(?:\(TPBank\)|TPBank)\s*:\s*\d{1,2}[/-]\d{1,2}|(?:Vietcombank|VCB|MBBank|Techcombank|TCB|BIDV|ACB|VPBank|VietinBank|Sacombank)\s*:\s*(?:S[oố]\s+d[uư]|So\s+du|SD\s+TK|TK|STK|T[aà]i\s+kho[aả]n|\d{1,2}[/-]\d{1,2}|\d{1,2}:\d{2}|[+-]))/gi;
+  /(?=Agribank\s*:\s*\d{1,2}:\d{2}|(?:\(TPBank\)|TPBank)\s*:\s*\d{1,2}[/-]\d{1,2}|Th[oô]ng\s+b[aá]o\s+VCB\s+S[oố]\s+d[uư]\s+TK|Th[oô]ng\s+b[aá]o\s+bi[eế]n\s+đ[oộ]ng\s+s[oố]\s+d[uư]\s+S[oố]\s+d[uư]\s+t[aà]i\s+kho[aả]n|Tin\s+bi[eế]n\s+đ[oộ]ng\s+s[oố]\s+d[uư]\s+Th[oờ]i\s+gian\s*:|(?:Vietcombank|VCB|MBBank|Techcombank|TCB|BIDV|ACB|VPBank|VietinBank|Sacombank)\s*:\s*(?:S[oố]\s+d[uư]|So\s+du|SD\s+TK|TK|STK|T[aà]i\s+kho[aả]n|\d{1,2}[/-]\d{1,2}|\d{1,2}:\d{2}|[+-]))/gi;
 
 export function splitNotificationBatch(raw: string): string[] {
   if (!raw || !raw.trim()) return [];
-  const preCleaned = raw.replace(/Agribank\s+th[oô]ng\s+b[aá]o\s*(?=Agribank\s*:)/gi, '\n');
+  const preCleaned = toNfc(raw).replace(/Agribank\s+th[oô]ng\s+b[aá]o\s*(?=Agribank\s*:)/gi, '\n');
   const parts = preCleaned
     .split(NOTIF_BOUNDARY_RE)
     .map((s) => s.trim())
     .filter(Boolean);
-  return parts.length > 0 ? parts : [raw.trim()];
+  return parts.length > 0 ? parts : [toNfc(raw).trim()];
 }
 
 export function normalizePushNotificationText(text: string): string {
   if (!text) return '';
-  return text
+  return toNfc(text)
     .replace(/Agribank\s+th[oô]ng\s+b[aá]o\s*(?=Agribank\s*:)/gi, '')
     .replace(/(\d{1,2}:\d{2}(?::\d{2})?)(?=(?:TK|STK)\s*:)/gi, '$1\n')
     .replace(/([xX*0-9]{6,20})(?=(?:PS|GD|SD)\s*:)/g, '$1\n')
     .replace(
-      /(VND|vnd|đ|Đ)(?=(?:SD(?:\s+KHA\s+DUNG|\s+KH[AẢ]\s+D[UỤ]NG)?|ND|N[oộ]i\s+dung|SO\s+GD|S[oố]\s+GD|M[aã]\s+GD|Ref)\s*:)/g,
+      /(VND|vnd|đ|Đ|₫)(?=(?:SD(?:\s+KHA\s+DUNG|\s+KH[AẢ]\s+D[UỤ]NG)?|ND|N[oộ]i\s+dung|SO\s+GD|S[oố]\s+GD|M[aã]\s+GD|Ref)\s*:)/g,
       '$1\n',
     )
+    .replace(/(VND|vnd|đ|Đ|₫)\.\s*(?=Ref\b)/gi, '$1\n')
     .replace(/\s*(?=(?:SO\s+GD|S[oố]\s+GD|M[aã]\s+GD)\s*:)/gi, '\n')
     .replace(
-      /\.\s*(?=(?:S[oố]\s+d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i)?|So\s+du(?:\s+cuoi|\s+moi|\s+hien\s+tai)?)\s*:)/gi,
+      /\.\s*(?=(?:S[oố]\s+d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i)?|So\s+du(?:\s+cuoi|\s+moi|\s+hien\s+tai)?)(?:\s*:|\s+l[aà]\b|\s+c[uủ]a\s+t[aà]i\s+kho[aả]n\b|\s+[0-9]))/gi,
       '\n',
     );
 }
@@ -214,13 +220,18 @@ export function normalizePushNotificationText(text: string): string {
  *   -> "ORD2026001"
  */
 function stripInterbankWrapperNoise(raw: string): string {
-  let s = stripNoiseForBankParsing(raw);
+  let s = stripNoiseForBankParsing(toNfc(raw));
 
   // Unwrap MBVCB.<trace>.<bftvg_ref>.<customer_note>.CT tu ...
   const mbvcbMatch = s.match(/\bMBVCB\.\d+\.[A-Za-z0-9]+\.([^.\n\r]+)(?:\.CT\s+tu\b.*)?/i);
   if (mbvcbMatch && mbvcbMatch[1].trim()) {
     s = mbvcbMatch[1].trim();
   }
+
+  // Strip VCB Digibank Napas envelope: Ref <ref>.<note>.YYYYMMDD.HHMMSS.<sender_acc>.<sender_name>[.<bin>]
+  s = s
+    .replace(/\bRef[:\s]+[A-Za-z0-9_-]{4,36}\./gi, ' ')
+    .replace(/\.(?:20\d{6})\.(?:\d{6})\.[A-Za-z0-9_-]{3,28}\.[^.\n\r]{2,60}(?:\.\d{6})?(?=\r|\n|$)/g, ' ');
 
   return s
     // Strip ACB GD reference + DDMMYY-HH:mm:ss timestamp
@@ -446,7 +457,7 @@ function parseCakeEmail(
   }
   res.sender_bank = senderBank;
 
-  res.order_id = extractOrderId(res.description || cleanText, customPrefixes);
+  res.order_id = extractOrderId(res.description, customPrefixes) || extractOrderId(cleanText, customPrefixes);
   res.is_transaction = res.amount > 0;
   return res;
 }
@@ -529,7 +540,7 @@ function parseAcbEmail(
   res.amount = parsedAmt.amount;
   res.balance_after = parsedBal.amount > 0 ? parsedBal.amount : null;
   res.transaction_type = directionHint || parsedAmt.direction || 'credit';
-  res.order_id = extractOrderId(res.description || cleanText, customPrefixes);
+  res.order_id = extractOrderId(res.description, customPrefixes) || extractOrderId(cleanText, customPrefixes);
   res.is_transaction = res.amount > 0;
   return res;
 }
@@ -584,7 +595,7 @@ function parseTimoEmail(
     res.transaction_date = `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}T${hh.padStart(2, '0')}:${mi.padStart(2, '0')}:${ss.padStart(2, '0')}+07:00`;
   }
 
-  res.order_id = extractOrderId(res.description || cleanText, customPrefixes);
+  res.order_id = extractOrderId(res.description, customPrefixes) || extractOrderId(cleanText, customPrefixes);
   res.is_transaction = res.amount > 0;
   return res;
 }
@@ -593,6 +604,8 @@ function detectGenericBank(sender: string, subject: string, text: string): { cod
   const headerProbe = `${sender} ${subject}`;
 
   const patterns: Array<[RegExp, string, string]> = [
+    [/\b(CAKE(?:\s+BANK|\s+BY\s+VPBANK)?)\b/i, 'CAKE', 'CAKE'],
+    [/\b(TIMO(?:\s+BANK|\s+DIGITAL\s+BANK)?)\b/i, 'TIMO', 'Timo'],
     [/\b(VCB|VIETCOMBANK)\b/i, 'VCB', 'Vietcombank'],
     [/\b(MBBANK|MB BANK|\bMB\b)\b/i, 'MB', 'MBBank'],
     [/\b(TCB|TECHCOMBANK)\b/i, 'TCB', 'Techcombank'],
@@ -612,13 +625,17 @@ function detectGenericBank(sender: string, subject: string, text: string): { cod
     [/\b(SEAB|SEABANK)\b/i, 'SEAB', 'SeABank'],
     [/\b(EIB|EXIMBANK)\b/i, 'EIB', 'Eximbank'],
     [/\b(MOMO)\b/i, 'MOMO', 'MoMo'],
+    [/\b(VIETTEL\s*MONEY)\b/i, 'VTLMONEY', 'ViettelMoney'],
+    [/\b(VNPT\s*MONEY)\b/i, 'VNPTMONEY', 'VNPTMoney'],
   ];
 
   for (const [re, code, name] of patterns) {
     if (re.test(headerProbe)) return { code, name };
   }
+  const foundHeader = findBank(sender) || findBank(subject);
+  if (foundHeader) return { code: foundHeader.code, name: foundHeader.shortName };
 
-  // Match the bank appearing earliest BEFORE transfer description so recipient banks in ND: (e.g. "-TPB;") never hijack sender bank
+  // Match the bank appearing earliest BEFORE transfer description so recipient banks in ND: (e.g. "-TPB;" or "toi VPBank") never hijack sender bank
   const preDescProbe =
     text.split(/(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả])\s*:/i)[0] ||
     text;
@@ -633,8 +650,6 @@ function detectGenericBank(sender: string, subject: string, text: string): { cod
     if (bestHit) return { code: bestHit.code, name: bestHit.name };
   }
 
-  const found = findBank(sender);
-  if (found) return { code: found.code, name: found.shortName };
   return { code: 'OTHER', name: sender || 'Ngân hàng' };
 }
 
@@ -670,7 +685,7 @@ const UNSIGNED_TX_CONTEXT_RE =
   /(?:(?:vua|da) nhan|nhan duoc|nhan tien|cong tien|nap tien|ghi co|chuyen tien|chuyen khoan|(?:vua|da) chuyen|thanh toan thanh cong|giao dich thanh cong|(?:vua|da) thanh toan|rut tien|tru tien|ghi no|hoan tien thanh cong|bien dong|so du|\b(?:tk|stk|sd|gd|ps|nd)\b|tai khoan|\bcredit\b|\bdebit\b)/i;
 
 const UNSIGNED_VND_RE =
-  /(?<![A-Za-z0-9_=-])([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)\s*(?:VND|vnd|đ|Đ)(?![A-Za-z0-9_=-])/gi;
+  /(?<![A-Za-z0-9_=-])([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)\s*(?:VND|vnd|đ|Đ|₫)(?![A-Za-z0-9_=-])/gi;
 
 const CAP_OR_MIN_PREFIX_RE =
   /(?:toi\s+da|len\s+den|len\s+toi|(?:hoa\s+)?don\s+tu|chi\s+tu|gia\s+tu|han\s+muc(?:\s+len\s+den)?)\s*[:-]?\s*$/i;
@@ -749,13 +764,13 @@ function parseGenericBankContent(
   if (!rawAmount) {
     const hasUnsignedTxContext = UNSIGNED_TX_CONTEXT_RE.test(strippedFoldedClean);
     const m =
-      // 1. Explicit labeled transaction amount
+      // 1. Explicit labeled or verb-anchored transaction amount (handles Cake "vừa giảm 2.000 .", "vừa tăng 5.000 đ")
       clean.match(
-        /(?:GD(?:\s+m[oớ]i)?|PS|so tien|s[oố] ti[eề]n|bi[eế]n d[oộ]ng|bien dong|giao d[iị]ch m[oớ]i nh[aấ]t|giao dich moi nhat)[:\s]*([+-]?\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|d)?(?![A-Za-z0-9_=-])/i,
+        /(?:GD(?:\s+m[oớ]i)?|PS|so tien|s[oố] ti[eề]n|bi[eế]n d[oộ]ng|bien dong|giao d[iị]ch m[oớ]i nh[aấ]t|giao dich moi nhat|(?:v[uừ]a|vua|đ[aã]|da)\s+(?:t[aă]ng|tang|gi[aả]m|giam|tr[uừ]|tru|c[oộ]ng|cong))[:\s]*([+-]?\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|d)?(?![A-Za-z0-9_=-])/i,
       ) ||
       // 2. Signed amount with mandatory currency or thousand-separators (never matches +84988888888 phone numbers or -3D tokens)
       clean.match(
-        /(?<![A-Za-z0-9_=-])([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|\s+d)(?![A-Za-z0-9_=-])/i,
+        /(?<![A-Za-z0-9_=-])([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|\s+d)(?![A-Za-z0-9_=-])/i,
       ) ||
       clean.match(
         /(?<![A-Za-z0-9_=-])([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)(?![0-9.,A-Za-z_=-])/i,
@@ -769,29 +784,65 @@ function parseGenericBankContent(
 
   if (!rawBalance) {
     const bm = clean.match(
-      /(?:SD(?:\s+kh[aả]\s+d[uụ]ng|\s+kha\s+dung)?|s[oố]\s*d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i|\s+sau\s+giao\s+d[iị]ch|\s+kh[aả]\s+d[uụ]ng)?|so\s*du(?:\s+cuoi|\s+moi|\s+hien\s+tai|\s+kha\s+dung)?)[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|vnd|đ|d)?/i,
+      /(?:SD(?:\s+kh[aả]\s+d[uụ]ng|\s+kha\s+dung)?|s[oố]\s*d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i|\s+sau\s+giao\s+d[iị]ch|\s+kh[aả]\s+d[uụ]ng)?|so\s*du(?:\s+cuoi|\s+moi|\s+hien\s+tai|\s+kha\s+dung)?)(?:\s+c[uủ]a\s+t[aà]i\s+kho[aả]n\s+[^\n\r:]{1,40}?)?(?:\s+l[aà]\b)?[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|vnd|đ|Đ|₫|d)?/i,
     );
     if (bm) rawBalance = bm[1];
   }
 
   if (!res.account_number) {
     const am = clean.match(
-      /(?:SD\s+TK|TK|STK|T[aà]i\s+kho[aả]n|Tai\s+khoan|account)[:\s]*([xX*]{2,12}[0-9]{3,12}|[0-9]{6,18})/i,
+      /(?:SD\s+TK|S[oố]\s+d[uư]\s+TK|So\s+du\s+TK|TK|STK|T[aà]i\s+kho[aả]n|Tai\s+khoan|account)(?:\s+(?:thanh\s+to[aá]n|thanh\s+toan|VCB|Vietcombank|MBBank|MB|TCB|Techcombank|ACB|TPB|TPBank|VPB|VPBank|BIDV|VietinBank|CTG|ICB|STB|Sacombank|VIB|MSB|HDB|HDBank|SHB|Agribank|VBA|OCB|LPB|LPBank|SeABank|Eximbank))?(?:\s*:\s*|\s+)([0-9]{1,8}[xX*]{2,12}[0-9]{2,10}|[xX*]{2,12}[0-9]{2,12}|[0-9]{6,19})/i,
     );
-    if (am) res.account_number = am[1];
+    if (am) {
+      res.account_number = am[1];
+    } else {
+      const potMatch = clean.match(
+        /(?:S[oố]\s+d[uư]\s+)?t[aà]i\s+kho[aả]n\s+([^\n\r:.]{2,35}?)\s+(?:v[uừ]a|vua)\s+(?:t[aă]ng|tang|gi[aả]m|giam)/i,
+      );
+      if (
+        potMatch &&
+        !/^(?:c[uủ]a\s+b[aạ]n|cua\s+ban|thanh\s+to[aá]n|thanh\s+toan|ch[ií]nh|chinh)$/i.test(
+          potMatch[1].trim(),
+        )
+      ) {
+        res.account_number = potMatch[1].trim();
+      }
+    }
+  }
+
+  const vcbNapasMatch = clean.match(
+    /\bRef[:\s]+([A-Za-z0-9_-]{4,36})\.(.+?)\.(20\d{6})\.(\d{6})\.([A-Za-z0-9_-]{3,28})\.([^.\n\r]{2,60}?)(?:\.(\d{6}))?(?=\r|\n|$)/im,
+  );
+  const mbvcbRefMatch = !vcbNapasMatch
+    ? clean.match(/\bRef[:\s]+MBVCB\.(\d+)\.([A-Za-z0-9]+)\.([^\n\r]+)/i)
+    : null;
+
+  if (vcbNapasMatch) {
+    if (!res.reference_code) res.reference_code = vcbNapasMatch[1];
+    if (!res.description) res.description = vcbNapasMatch[2].trim();
+    if (!res.sender_account) res.sender_account = vcbNapasMatch[5].trim();
+    if (!res.sender_name) res.sender_name = vcbNapasMatch[6].trim();
+    if (!res.sender_bank && vcbNapasMatch[7]) {
+      res.sender_bank = findBank(vcbNapasMatch[7])?.shortName || vcbNapasMatch[7];
+    }
+  } else if (mbvcbRefMatch) {
+    if (!res.reference_code) res.reference_code = mbvcbRefMatch[2];
+    if (!res.description) {
+      res.description = mbvcbRefMatch[3].replace(/\.?CT\s+tu\b.*$/i, '').replace(/\s*\.\s*$/, '').trim();
+    }
   }
 
   if (!res.description) {
     const dm =
       clean.match(/(?:\|ND|\bND|N[oộ]i dung(?: giao d[iị]ch)?|Noi dung|L[oờ]i nh[aắ]n|Loi nhan|M[oô] t[aả]|L[yý] do)[:\s]+([^\n\r|]+)/i) ||
-      clean.match(/\bRef\s+[A-Za-z0-9.]+\.([^\n\r]+)/i);
+      clean.match(/\bRef[:\s]+[A-Za-z0-9_-]{4,36}\.([^\n\r]+)/i);
     if (dm) res.description = dm[1].replace(/\s*\.\s*$/, '').trim();
   }
 
   if (!res.reference_code) {
     const rm =
       clean.match(/\b(FT[0-9A-Za-z]{6,30})\b/i) ||
-      clean.match(/\bRef[:\s]+([A-Za-z0-9._-]{4,30})/i) ||
+      clean.match(/\bRef[:\s]+([A-Za-z0-9_-]{4,36})/i) ||
       clean.match(/\b(?:S[oố]\s+GD|SO\s+GD|M[aã]\s+GD|Ma\s+GD|GD)[:\s]+([A-Za-z0-9_-]{5,30})/i) ||
       (res.description ? res.description.match(/^(\d{5,12})-[A-Z]{2,10};/) : null);
     if (rm) res.reference_code = rm[1].replace(/\.$/, '');
@@ -811,7 +862,7 @@ function parseGenericBankContent(
       strippedNoticeProbe,
     );
   const hasDebitCue =
-    /(?:ghi no|\bdebit\b|rut tien|tru tien|chuyen tien di|phi dich vu|thanh toan thanh cong|(?:vua|da)\s+thanh toan|(?:ban\s+)?(?:vua|da)\s+chuyen\b|chuyen tien thanh cong)/i.test(
+    /(?:ghi no|\bdebit\b|rut tien|tru tien|(?:vua|da)\s+(?:giam|tru)\b|chuyen tien di|phi dich vu|thanh toan thanh cong|(?:vua|da)\s+thanh toan|(?:ban\s+)?(?:vua|da)\s+chuyen\b|chuyen tien thanh cong)/i.test(
       strippedNoticeProbe,
     );
 
@@ -824,9 +875,25 @@ function parseGenericBankContent(
   }
 
   if (res.amount > 0 && !res.description) {
-    res.description = clean.replace(/\s+/g, ' ').trim().slice(0, 300);
+    const noteLines = clean
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(
+        (l) =>
+          Boolean(l) &&
+          !/^(?:th[oô]ng\s+b[aá]o\b|tin\s+bi[eế]n\s+đ[oộ]ng\b)/i.test(l) &&
+          !/^[+-]?\s*[0-9.,]+\s*(?:VND|vnd|đ|Đ|₫|d)?$/i.test(l) &&
+          !/^(?:SD\s+TK|S[oố]\s+d[uư]\s+TK|TK|STK|T[aà]i\s+kho[aả]n|Tai\s+khoan|account)\s*:/i.test(l) &&
+          !/^(?:SD|S[oố]\s+d[uư]|So\s+du)(?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i)?\s*:/i.test(l) &&
+          !/^(?:Th[oờ]i\s+gian|Thoi\s+gian|Ng[aà]y)\s*:/i.test(l),
+      );
+    res.description = (
+      noteLines.length > 0 && noteLines.length <= 2
+        ? noteLines.join(' ')
+        : clean.replace(/\s+/g, ' ').trim()
+    ).slice(0, 300);
   }
-  res.order_id = extractOrderId(res.description || clean, customPrefixes);
+  res.order_id = extractOrderId(res.description, customPrefixes) || extractOrderId(clean, customPrefixes);
   res.is_transaction = res.amount > 0;
   return res;
 }
@@ -838,10 +905,10 @@ export function parseBankEmail(input: {
   html?: string;
   customPrefixes?: string[];
 }): ParsedTransactionResult {
-  const from = input.from || '';
-  const subject = input.subject || '';
-  const html = input.html || '';
-  const text = input.text || '';
+  const from = toNfc(input.from);
+  const subject = toNfc(input.subject);
+  const html = toNfc(input.html);
+  const text = toNfc(input.text);
   const headerProbe = `${from} ${subject}`.toLowerCase();
   const bodyProbe = (text || htmlToCleanText(html)).slice(0, 800).toLowerCase();
 
