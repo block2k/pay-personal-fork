@@ -223,6 +223,46 @@ function isValidResource(rawResource: string | null, origin: string): boolean {
   return normalized === origin || normalized === `${origin}/mcp`;
 }
 
+const CHATGPT_SCOPED_CIMD_RE = /^https:\/\/chatgpt\.com\/oauth\/([A-Za-z0-9_-]{4,128})\/client\.json$/;
+
+function resolveWellKnownChatGptCimdFallback(clientId: string): ResolvedOauthClient | null {
+  if (clientId === 'https://chatgpt.com/oauth/client.json') {
+    return {
+      client_id: clientId,
+      client_name: 'ChatGPT',
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+      token_endpoint_auth_method: 'none',
+      client_secret_hash: null,
+      is_cimd: true,
+    };
+  }
+  if (clientId === 'https://chatgpt.com/oauth/codex/client.json') {
+    return {
+      client_id: clientId,
+      client_name: 'Codex',
+      redirect_uris: ['http://127.0.0.1/callback', 'http://localhost/callback'],
+      token_endpoint_auth_method: 'none',
+      client_secret_hash: null,
+      is_cimd: true,
+    };
+  }
+  const scoped = clientId.match(CHATGPT_SCOPED_CIMD_RE);
+  if (scoped) {
+    return {
+      client_id: clientId,
+      client_name: 'ChatGPT',
+      redirect_uris: [
+        `https://chatgpt.com/connector/oauth/${scoped[1]}`,
+        'https://chatgpt.com/connector_platform_oauth_redirect',
+      ],
+      token_endpoint_auth_method: 'none',
+      client_secret_hash: null,
+      is_cimd: true,
+    };
+  }
+  return null;
+}
+
 async function resolveOauthClient(clientId: string, env: Env): Promise<ResolvedOauthClient | null> {
   const trimmed = clientId.trim();
   if (!trimmed || trimmed.length > 512) return null;
@@ -235,6 +275,7 @@ async function resolveOauthClient(clientId: string, env: Env): Promise<ResolvedO
     } catch {
       return null;
     }
+    let fetchedOk = false;
     try {
       const res = await fetch(trimmed, {
         method: 'GET',
@@ -242,10 +283,18 @@ async function resolveOauthClient(clientId: string, env: Env): Promise<ResolvedO
           Accept: 'application/json',
           'User-Agent': 'PayPersonal-OAuth/1.0',
         },
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) return null;
+      if (res.status < 200 || res.status >= 300) {
+        console.warn('[pay-personal] CIMD fetch non-2xx:', trimmed, res.status);
+        if (res.status >= 300 && res.status < 400) return null;
+        if (res.status === 403 || res.status === 429 || res.status >= 500) {
+          return resolveWellKnownChatGptCimdFallback(trimmed);
+        }
+        return null;
+      }
+      fetchedOk = true;
       const bytes = await readResponseBytesBounded(res, MAX_CIMD_BYTES, 'CIMD metadata vượt quá 32KB');
       const json = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
       if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
@@ -266,7 +315,11 @@ async function resolveOauthClient(clientId: string, env: Env): Promise<ResolvedO
         client_secret_hash: null,
         is_cimd: true,
       };
-    } catch {
+    } catch (err) {
+      console.warn('[pay-personal] CIMD fetch error:', trimmed, err instanceof Error ? err.message : String(err));
+      if (!fetchedOk) {
+        return resolveWellKnownChatGptCimdFallback(trimmed);
+      }
       return null;
     }
   }

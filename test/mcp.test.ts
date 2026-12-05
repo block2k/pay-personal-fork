@@ -114,7 +114,7 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     const getInfo = await worker.fetch(new Request('http://localhost/mcp'), env);
     expect(getInfo.status).toBe(200);
     const infoJson = (await getInfo.json()) as { tools_count: number; resources_count: number; prompts_count: number };
-    expect(infoJson.tools_count).toBe(26);
+    expect(infoJson.tools_count).toBe(27);
     expect(infoJson.resources_count).toBe(11);
     expect(infoJson.prompts_count).toBe(5);
 
@@ -203,7 +203,7 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     expect(batchRes.status).toBe(200);
     const batchJson = (await batchRes.json()) as Array<{ id: string; result: Record<string, unknown[]> }>;
     expect(batchJson).toHaveLength(3);
-    expect(batchJson[0].result.tools).toHaveLength(26);
+    expect(batchJson[0].result.tools).toHaveLength(27);
     expect(batchJson[1].result.resources).toHaveLength(11);
     expect(batchJson[2].result.prompts).toHaveLength(5);
 
@@ -912,5 +912,60 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     });
     expect(promptRes.status).toBe(200);
     expect(JSON.stringify(await promptRes.json())).toContain('configure_catalog_api');
+  });
+
+  it('exposes openai/profile tool metadata and returns a stable opaque profile id across shop renames', async () => {
+    const listRes = await callMcp(env, mcpKey, { jsonrpc: '2.0', id: 40, method: 'tools/list' });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema: Record<string, unknown>;
+          outputSchema?: { required?: string[]; additionalProperties?: boolean; properties?: Record<string, unknown> };
+          _meta?: Record<string, unknown>;
+        }>;
+      };
+    };
+    const profileTool = listJson.result.tools.find((t) => t.name === 'get_profile');
+    expect(profileTool).toBeDefined();
+    expect(profileTool?._meta?.['openai/profile']).toBe(true);
+    expect(profileTool?.outputSchema?.required).toEqual(['id']);
+    expect(profileTool?.outputSchema?.additionalProperties).toBe(false);
+
+    const firstCall = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: { name: 'get_profile', arguments: {} },
+    });
+    expect(firstCall.status).toBe(200);
+    const firstProfile = ((await firstCall.json()) as {
+      result: { structuredContent: Record<string, unknown> };
+    }).result.structuredContent;
+    expect(typeof firstProfile.id).toBe('string');
+    expect((firstProfile.id as string).trim().length).toBeGreaterThan(0);
+    expect(Object.keys(firstProfile).every((k) => ['id', 'name', 'email', 'nickname'].includes(k))).toBe(true);
+
+    // Rename shop -> profile id remains invariant while display name updates
+    await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: { name: 'update_shop_settings', arguments: { shop_name: 'Renamed Profile Shop' } },
+    });
+
+    const secondCall = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 43,
+      method: 'tools/call',
+      params: { name: 'get_profile', arguments: {} },
+    });
+    expect(secondCall.status).toBe(200);
+    const secondProfile = ((await secondCall.json()) as {
+      result: { structuredContent: Record<string, unknown> };
+    }).result.structuredContent;
+    expect(secondProfile.id).toBe(firstProfile.id);
+    expect(secondProfile.name).toBe('Renamed Profile Shop');
   });
 });

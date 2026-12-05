@@ -107,6 +107,7 @@ interface McpToolDef {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
   annotations: {
     readOnlyHint: boolean;
     destructiveHint?: boolean;
@@ -372,6 +373,33 @@ function toolErr(message: string) {
 }
 
 export const MCP_TOOLS: McpToolDef[] = [
+  {
+    name: 'get_profile',
+    title: 'Hồ sơ tài khoản kết nối',
+    description:
+      "Return the profile represented by this request's authenticated credentials. The opaque id is unique within this app and remains unchanged across token refresh, reconnection, and display-metadata changes.",
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        id: {
+          type: 'string',
+          minLength: 1,
+          pattern: '\\S',
+          description:
+            'Opaque profile identifier, unique within this app and unchanged across token refresh, reconnection, and display-metadata changes.',
+        },
+        name: { type: 'string', description: 'Display name for the authenticated profile.' },
+        email: { type: 'string', description: 'Email address for display; not used as the profile identity.' },
+        nickname: { type: 'string', description: 'Short label distinguishing this connected shop profile.' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+    _meta: { 'openai/profile': true },
+  },
   {
     name: 'get_dashboard_summary',
     title: 'Xem tổng quan doanh thu & số dư',
@@ -991,6 +1019,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDef[] = [
     description:
       'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng, thử phân tích thông báo và ghi nhận giao dịch.',
     toolNames: [
+      'get_profile',
       'get_dashboard_summary',
       'list_transactions',
       'get_transaction_detail',
@@ -1290,6 +1319,24 @@ async function resolveOrderPaymentCheck(db: D1Database, rawCode: string, explici
   };
 }
 
+async function getOrCreateStableProfileId(db: D1Database): Promise<string> {
+  const existing = await db
+    .prepare("SELECT value FROM settings WHERE key = 'mcp_profile_id' LIMIT 1")
+    .first<{ value: string }>();
+  if (existing?.value && /\S/.test(existing.value)) {
+    return existing.value.trim();
+  }
+  const candidate = `prof_${crypto.randomUUID().replace(/-/g, '')}`;
+  await db
+    .prepare("INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('mcp_profile_id', ?, ?)")
+    .bind(candidate, new Date().toISOString())
+    .run();
+  const persisted = await db
+    .prepare("SELECT value FROM settings WHERE key = 'mcp_profile_id' LIMIT 1")
+    .first<{ value: string }>();
+  return persisted?.value && /\S/.test(persisted.value) ? persisted.value.trim() : candidate;
+}
+
 async function executeMcpTool(
   name: string,
   args: Record<string, unknown>,
@@ -1326,6 +1373,27 @@ async function executeMcpTool(
 
   try {
     switch (name) {
+      case 'get_profile': {
+        const id = await getOrCreateStableProfileId(env.DB);
+        const nameLabel = settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal';
+        const emailRaw = settings.inbound_email_address.trim();
+        let host = '';
+        try {
+          host = new URL(origin).host;
+        } catch {
+          host = '';
+        }
+        const profile: { id: string; name: string; email?: string; nickname: string } = {
+          id,
+          name: nameLabel,
+          nickname: host ? `${nameLabel} (${host})` : nameLabel,
+        };
+        if (emailRaw.includes('@')) {
+          profile.email = emailRaw;
+        }
+        return { result: toolOk(profile) };
+      }
+
       case 'get_dashboard_summary': {
         const summary = await getDashboardSummary(env.DB);
         return { result: toolOk(redactDashboardSummaryForMcp(summary, effectiveAllowWrite)) };
@@ -2665,6 +2733,7 @@ export async function handleMcpRequest(
     let row: {
       id: number;
       scope: string;
+      resource: string | null;
       expires_at: string;
       revoked_at: string | null;
       last_used_at: string | null;
@@ -2672,12 +2741,13 @@ export async function handleMcpRequest(
     try {
       row = await env.DB
         .prepare(
-          'SELECT id, scope, expires_at, revoked_at, last_used_at FROM mcp_oauth_tokens WHERE access_token_hash = ? LIMIT 1',
+          'SELECT id, scope, resource, expires_at, revoked_at, last_used_at FROM mcp_oauth_tokens WHERE access_token_hash = ? LIMIT 1',
         )
         .bind(tokenHash)
         .first<{
           id: number;
           scope: string;
+          resource: string | null;
           expires_at: string;
           revoked_at: string | null;
           last_used_at: string | null;
@@ -2686,7 +2756,10 @@ export async function handleMcpRequest(
       row = null;
     }
     const nowMs = Date.now();
-    if (row && !row.revoked_at && new Date(row.expires_at).getTime() > nowMs) {
+    const tokenResource = row?.resource ? String(row.resource).trim().replace(/\/+$/, '') : '';
+    const resourceMatches =
+      !tokenResource || tokenResource === url.origin || tokenResource === `${url.origin}/mcp`;
+    if (row && !row.revoked_at && new Date(row.expires_at).getTime() > nowMs && resourceMatches) {
       keyMatched = true;
       tokenAllowsWrite = String(row.scope || '').split(/\s+/).includes('mcp:write');
       const lastUsedMs = row.last_used_at ? Date.parse(row.last_used_at) : NaN;

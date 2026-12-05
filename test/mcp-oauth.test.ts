@@ -478,7 +478,7 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
 
   it('supports CIMD metadata resolution, RFC 8252 loopback dynamic ports, Admin CSRF consent, and Admin session revocation', async () => {
     const cimdUrl = 'https://chatgpt.com/oauth/codex/client.json';
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(
         JSON.stringify({
           client_id: cimdUrl,
@@ -505,6 +505,7 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
       env,
     );
     expect(getConsent.status).toBe(200);
+    expect((fetchSpy.mock.calls[0]?.[1] as RequestInit | undefined)?.redirect).toBe('manual');
     const html = await getConsent.text();
     expect(html).toContain('Phiên Quản trị viên đang hoạt động');
     expect(html).toContain('Codex CLI');
@@ -589,6 +590,63 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
     const delJson = (await delRes.json()) as { ok: boolean; data: unknown[] };
     expect(delJson.ok).toBe(true);
     expect(delJson.data).toHaveLength(0);
+
+    // Reject 3xx redirects from CIMD metadata URLs without throwing in workerd
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(null, { status: 302, headers: { Location: 'https://evil.example/client.json' } }),
+    );
+    const redirectedCimd = await worker.fetch(
+      new Request(authUrl.toString(), { headers: { Cookie: sessionCookie } }),
+      env,
+    );
+    expect(redirectedCimd.status).toBe(400);
+  });
+
+  it('falls back to well-known ChatGPT CIMD metadata when WAF returns 403, while rejecting evil redirect_uri and unknown domains', async () => {
+    const challenge = await pkceChallenge('cimd_waf_fallback_verifier_1234567890_abcdefghij');
+    const chatgptClientId = 'https://chatgpt.com/oauth/client.json';
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('Forbidden', { status: 403 }));
+    const okUrl = new URL('https://pay.example.com/oauth/authorize');
+    okUrl.searchParams.set('response_type', 'code');
+    okUrl.searchParams.set('client_id', chatgptClientId);
+    okUrl.searchParams.set('redirect_uri', 'https://chatgpt.com/connector_platform_oauth_redirect');
+    okUrl.searchParams.set('code_challenge', challenge);
+    okUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const okRes = await worker.fetch(new Request(okUrl.toString(), { headers: { Cookie: sessionCookie } }), env);
+    expect(okRes.status).toBe(200);
+    const okHtml = await okRes.text();
+    expect(okHtml).toContain('ChatGPT');
+    expect(okHtml).toContain('CIMD (HTTPS Metadata)');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('Forbidden', { status: 403 }));
+    const evilRedirectUrl = new URL('https://pay.example.com/oauth/authorize');
+    evilRedirectUrl.searchParams.set('response_type', 'code');
+    evilRedirectUrl.searchParams.set('client_id', chatgptClientId);
+    evilRedirectUrl.searchParams.set('redirect_uri', 'https://evil.example/cb');
+    evilRedirectUrl.searchParams.set('code_challenge', challenge);
+    evilRedirectUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const evilRes = await worker.fetch(
+      new Request(evilRedirectUrl.toString(), { headers: { Cookie: sessionCookie } }),
+      env,
+    );
+    expect(evilRes.status).toBe(400);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('Forbidden', { status: 403 }));
+    const unknownUrl = new URL('https://pay.example.com/oauth/authorize');
+    unknownUrl.searchParams.set('response_type', 'code');
+    unknownUrl.searchParams.set('client_id', 'https://unknown.example/oauth/client.json');
+    unknownUrl.searchParams.set('redirect_uri', 'https://unknown.example/cb');
+    unknownUrl.searchParams.set('code_challenge', challenge);
+    unknownUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const unknownRes = await worker.fetch(
+      new Request(unknownUrl.toString(), { headers: { Cookie: sessionCookie } }),
+      env,
+    );
+    expect(unknownRes.status).toBe(400);
   });
 
   it('rejects /oauth/authorize when mcp_enabled is false and rejects invalid PKCE or resource', async () => {
@@ -868,6 +926,29 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
     };
     expect(writeToolJson.result.isError).toBe(true);
     expect(writeToolJson.result.structuredContent.error).toContain('mcp:read');
+
+    // 4c. Token minted for https://pay.example.com/mcp is rejected with 401 + WWW-Authenticate on a different resource origin
+    const wrongOriginRes = await worker.fetch(
+      new Request('https://other.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${tokJson.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'get_shop_settings', arguments: {} },
+        }),
+      }),
+      env,
+    );
+    expect(wrongOriginRes.status).toBe(401);
+    expect(wrongOriginRes.headers.get('www-authenticate') || '').toContain(
+      'resource_metadata="https://other.example.com/.well-known/oauth-protected-resource"',
+    );
 
     // 5. Revoke session via Admin DELETE /api/mcp/oauth/sessions/:id -> subsequent POST /mcp returns 401 with WWW-Authenticate
     const listRes = await worker.fetch(
