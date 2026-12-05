@@ -34,6 +34,7 @@ import {
   createWebhook,
   deleteMcpOauthClient,
   ensureSchema,
+  expireDuePaymentLinks,
   exportTransactionsCsv,
   getDashboardSummary,
   getInboundEvent,
@@ -90,8 +91,25 @@ import { autoBindCloudflareEmailDomain } from './email-routing';
 import { buildOpenApiSpec, handleGptActionRequest, handleMcpRequest } from './mcp';
 import { getMcpWidgetHtml, MCP_WIDGET_URIS } from '../shared/mcp-widgets';
 import { handleOauthRequest, validateOauthClientRedirectUri } from './oauth';
-import { revokeAdminRealtimeSockets, revokeStaffRealtimeSockets } from './realtime';
+import {
+  broadcastRealtimePaymentLink,
+  revokeAdminRealtimeSockets,
+  revokeStaffRealtimeSockets,
+  scheduleRealtimeWakeup,
+  syncRealtimeAlarmFromDb,
+} from './realtime';
 import { synthesizeVietnameseSpeech } from './tts';
+import {
+  deleteAllOtherAdminPushSubscriptions,
+  deletePushSubscriptionsForSessions,
+  deleteStaffPushSubscriptions,
+  getOrCreateVapidKeys,
+  removePushSubscriptionByEndpoint,
+  sendTestWebPush,
+  upsertPushSubscription,
+  validatePushSubscriptionInput,
+} from './web-push';
+import { scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
 
 export { RealtimeHub } from './realtime';
 
@@ -195,6 +213,45 @@ function getEdgeCache(): Cache | undefined {
   return typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined;
 }
 
+async function storeInEdgeCache(
+  edgeCache: Cache | undefined,
+  cacheKey: Request | undefined,
+  body: ArrayBuffer | string,
+  contentType: string,
+  ttlSec: number,
+  ctx?: ExecutionContext,
+): Promise<void> {
+  if (!edgeCache || !cacheKey) return;
+  const cacheCopy = new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': `public, max-age=${ttlSec}`,
+    },
+  });
+  if (ctx) ctx.waitUntil(edgeCache.put(cacheKey, cacheCopy));
+  else await edgeCache.put(cacheKey, cacheCopy);
+}
+
+function buildEdgeCacheHitResponse(
+  cached: Response,
+  opts: { cacheControl: string; etag: string; crossOrigin?: boolean },
+): Response {
+  const headers = new Headers(cached.headers);
+  headers.set('Cache-Control', opts.cacheControl);
+  headers.set('ETag', opts.etag);
+  headers.set('X-Edge-Cache', 'HIT');
+  if (opts.crossOrigin) headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  return new Response(cached.body, {
+    status: cached.status,
+    statusText: cached.statusText,
+    headers,
+  });
+}
+
 function matchesIfNoneMatch(header: string | null, etag: string): boolean {
   if (!header) return false;
   const trimmed = header.trim();
@@ -233,6 +290,7 @@ async function resolveQrAccountForRequest(
       accountNumber: string;
       accountHolder: string;
       isAdmin: boolean;
+      isOwnedAccount: boolean;
     }
   | { ok: false; response: Response }
 > {
@@ -302,6 +360,7 @@ async function resolveQrAccountForRequest(
     accountNumber: resolvedAccNumber,
     accountHolder: resolvedHolder,
     isAdmin,
+    isOwnedAccount: isOwnedShopAccount,
   };
 }
 function readCookie(request: Request, name: string): string | null {
@@ -514,6 +573,10 @@ async function verifyStaffToken(
   const url = new URL(request.url);
   const supplied =
     request.headers.get('x-staff-token')?.trim() ||
+    request.headers
+      .get('authorization')
+      ?.replace(/^Bearer\s+/i, '')
+      .trim() ||
     url.searchParams.get('staff_token')?.trim() ||
     '';
   if (!supplied && !recordEmpty) {
@@ -812,6 +875,7 @@ async function handleApiRequest(
       const decoded = await verifyAdminSessionDecoded(cookieToken, secrets.sessionSecret);
       if (decoded.valid && decoded.jti) {
         await revokeAdminSessionBySessionId(env.DB, decoded.jti);
+        await deletePushSubscriptionsForSessions(env.DB, [decoded.jti]);
         await revokeAdminRealtimeSockets(env, { onlySessionIds: [decoded.jti] });
       }
     }
@@ -870,6 +934,34 @@ async function handleApiRequest(
   }
 
   // ─── Public Payment Link Checkout & Dynamic QR Image ────────────────────
+  const publicPayWsMatch = path.match(/^\/api\/public\/pay\/([a-zA-Z0-9_-]{4,32})\/ws$/);
+  if (method === 'GET' && publicPayWsMatch) {
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+      return json({ error: 'Expected Upgrade: websocket' }, 426);
+    }
+    const originHeader = request.headers.get('origin');
+    if (originHeader && originHeader !== url.origin) {
+      return json({ error: 'Kết nối WebSocket chéo nguồn bị từ chối' }, 403);
+    }
+    const cleanSlug = publicPayWsMatch[1].trim().toLowerCase();
+    await ensureSchema(env.DB);
+    const exists = await env.DB
+      .prepare('SELECT slug FROM payment_links WHERE slug = ? LIMIT 1')
+      .bind(cleanSlug)
+      .first<{ slug: string }>();
+    if (!exists) {
+      return json({ error: 'Không tìm thấy liên kết thanh toán' }, 404);
+    }
+    if (!env.REALTIME_HUB) {
+      return json({ error: 'Chưa gắn Durable Object REALTIME_HUB trong cấu hình Worker' }, 503);
+    }
+    const stub = env.REALTIME_HUB.getByName('default');
+    const hubUrl = new URL(request.url);
+    hubUrl.searchParams.set('role', 'checkout');
+    hubUrl.searchParams.set('slug', cleanSlug);
+    return stub.fetch(new Request(hubUrl.toString(), request));
+  }
+
   const publicPayMatch = path.match(/^\/api\/public\/pay\/([a-zA-Z0-9_-]{4,32})$/);
   if (method === 'GET' && publicPayMatch) {
     const settings = await getSettings(env.DB, env);
@@ -884,12 +976,24 @@ async function handleApiRequest(
   }
 
   if (method === 'GET' && path === '/api/banks') {
-    return json({
-      banks: VIETQR_BANKS,
-      deeplinks: BANK_APP_DEEPLINKS,
-      total_banks: VIETQR_BANKS.length,
-      total_deeplinks: BANK_APP_DEEPLINKS.length,
-    });
+    const etag = `"banks-v1-${VIETQR_BANKS.length}-${BANK_APP_DEEPLINKS.length}"`;
+    const headers = {
+      ETag: etag,
+      'Cache-Control': 'public, max-age=86400',
+    };
+    if (matchesIfNoneMatch(request.headers.get('if-none-match'), etag)) {
+      return new Response(null, { status: 304, headers: { ...headers, ...SECURITY_HEADERS } });
+    }
+    return json(
+      {
+        banks: VIETQR_BANKS,
+        deeplinks: BANK_APP_DEEPLINKS,
+        total_banks: VIETQR_BANKS.length,
+        total_deeplinks: BANK_APP_DEEPLINKS.length,
+      },
+      200,
+      headers,
+    );
   }
 
   if (method === 'GET' && (path === '/img' || path === '/qr.png' || path === '/api/qr.png')) {
@@ -921,7 +1025,7 @@ async function handleApiRequest(
 
     const resolved = await resolveQrAccountForRequest(request, env, bankParam, accParam, true, waitUntil);
     if (!resolved.ok) return resolved.response;
-    const { bank, accountNumber: resolvedAccNumber, accountHolder: resolvedHolder, isAdmin } = resolved;
+    const { bank, accountNumber: resolvedAccNumber, accountHolder: resolvedHolder, isAdmin, isOwnedAccount } = resolved;
 
     const settings = await getSettings(env.DB, env);
     const preset = presetIdParam
@@ -990,13 +1094,15 @@ async function handleApiRequest(
       });
     }
 
-    const edgeCache = !isAdmin ? getEdgeCache() : undefined;
+    const edgeCache = isOwnedAccount ? getEdgeCache() : undefined;
     const cacheKey = edgeCache
       ? new Request(`https://qr-cache.pay-personal.local/png/v1/${encodeURIComponent(etagHash)}`)
       : undefined;
     if (edgeCache && cacheKey) {
       const cached = await edgeCache.match(cacheKey);
-      if (cached) return withSecurityHeaders(cached);
+      if (cached) {
+        return buildEdgeCacheHitResponse(cached, { cacheControl, etag, crossOrigin: true });
+      }
     }
 
     const pngBytes = renderVietQrPng({
@@ -1020,22 +1126,18 @@ async function handleApiRequest(
     });
 
     const pngBody = pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength) as ArrayBuffer;
-    const resp = new Response(pngBody, {
+    await storeInEdgeCache(edgeCache, cacheKey, pngBody.slice(0), 'image/png', 86400, ctx);
+    return new Response(pngBody, {
       status: 200,
       headers: {
         'Content-Type': 'image/png',
         ETag: etag,
         'Cache-Control': cacheControl,
+        'X-Edge-Cache': edgeCache ? 'MISS' : 'BYPASS',
         'Cross-Origin-Resource-Policy': 'cross-origin',
         ...SECURITY_HEADERS,
       },
     });
-    if (edgeCache && cacheKey) {
-      const cacheCopy = resp.clone();
-      if (ctx) ctx.waitUntil(edgeCache.put(cacheKey, cacheCopy));
-      else await edgeCache.put(cacheKey, cacheCopy);
-    }
-    return resp;
   }
 
   if (method === 'GET' && path === '/api/qr/img') {
@@ -1046,7 +1148,7 @@ async function handleApiRequest(
     const desParam = (url.searchParams.get('des') || url.searchParams.get('addInfo') || '').trim().slice(0, 80);
     const resolved = await resolveQrAccountForRequest(request, env, bankParam, accParam, false, waitUntil);
     if (!resolved.ok) return resolved.response;
-    const { bank, accountNumber: resolvedAccNumber, isAdmin } = resolved;
+    const { bank, accountNumber: resolvedAccNumber, isAdmin, isOwnedAccount } = resolved;
 
     const payload = generateVietQRPayload({
       bin: bank.bin,
@@ -1071,13 +1173,15 @@ async function handleApiRequest(
       });
     }
 
-    const edgeCache = !isAdmin ? getEdgeCache() : undefined;
+    const edgeCache = isOwnedAccount ? getEdgeCache() : undefined;
     const cacheKey = edgeCache
       ? new Request(`https://qr-cache.pay-personal.local/svg/v1/${encodeURIComponent(etagHash)}`)
       : undefined;
     if (edgeCache && cacheKey) {
       const cached = await edgeCache.match(cacheKey);
-      if (cached) return withSecurityHeaders(cached);
+      if (cached) {
+        return buildEdgeCacheHitResponse(cached, { cacheControl, etag, crossOrigin: true });
+      }
     }
 
     const svg = await QRCode.toString(payload, {
@@ -1086,22 +1190,18 @@ async function handleApiRequest(
       width: 320,
       color: { dark: '#0b1426', light: '#ffffff' },
     });
-    const resp = new Response(svg, {
+    await storeInEdgeCache(edgeCache, cacheKey, svg, 'image/svg+xml; charset=utf-8', 86400, ctx);
+    return new Response(svg, {
       status: 200,
       headers: {
         'Content-Type': 'image/svg+xml; charset=utf-8',
         ETag: etag,
         'Cache-Control': cacheControl,
+        'X-Edge-Cache': edgeCache ? 'MISS' : 'BYPASS',
         'Cross-Origin-Resource-Policy': 'cross-origin',
         ...SECURITY_HEADERS,
       },
     });
-    if (edgeCache && cacheKey) {
-      const cacheCopy = resp.clone();
-      if (ctx) ctx.waitUntil(edgeCache.put(cacheKey, cacheCopy));
-      else await edgeCache.put(cacheKey, cacheCopy);
-    }
-    return resp;
   }
 
   // ─── SePay-Compatible Pull API (/api/sepay/* & /userapi/*) ───────────────
@@ -1239,13 +1339,27 @@ async function handleApiRequest(
       return json({ error: 'Nội dung TTS phải dài từ 1 đến 800 ký tự' }, 400);
     }
 
-    const edgeCache = getEdgeCache();
-    const cacheKey = new Request(
-      `https://tts-cache.pay-personal.local/v1?voice=${encodeURIComponent(voice)}&text=${encodeURIComponent(rawText)}`,
+    const ttsHash = await sha256Hex(
+      JSON.stringify(['tts-v2', voice, Boolean(env.GOOGLE_TTS_API_KEY), rawText]),
     );
-    if (edgeCache) {
+    const etag = `"${ttsHash.slice(0, 32)}"`;
+    const cacheControl = 'private, max-age=86400';
+    if (matchesIfNoneMatch(request.headers.get('if-none-match'), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, 'Cache-Control': cacheControl, ...SECURITY_HEADERS },
+      });
+    }
+
+    const edgeCache = getEdgeCache();
+    const cacheKey = edgeCache
+      ? new Request(`https://tts-cache.pay-personal.local/v2/${encodeURIComponent(ttsHash)}`)
+      : undefined;
+    if (edgeCache && cacheKey) {
       const cached = await edgeCache.match(cacheKey);
-      if (cached) return withSecurityHeaders(cached);
+      if (cached) {
+        return buildEdgeCacheHitResponse(cached, { cacheControl, etag });
+      }
     }
 
     try {
@@ -1258,20 +1372,17 @@ async function handleApiRequest(
         audioBytes.byteOffset,
         audioBytes.byteOffset + audioBytes.byteLength,
       ) as ArrayBuffer;
-      const resp = new Response(bodyBuffer, {
+      await storeInEdgeCache(edgeCache, cacheKey, bodyBuffer.slice(0), 'audio/mpeg', 604800, ctx);
+      return new Response(bodyBuffer, {
         status: 200,
         headers: {
           'Content-Type': 'audio/mpeg',
-          'Cache-Control': 'private, max-age=86400',
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Edge-Cache': edgeCache ? 'MISS' : 'BYPASS',
           ...SECURITY_HEADERS,
         },
       });
-      if (edgeCache) {
-        const cacheCopy = resp.clone();
-        if (ctx) ctx.waitUntil(edgeCache.put(cacheKey, cacheCopy));
-        else await edgeCache.put(cacheKey, cacheCopy);
-      }
-      return resp;
     } catch (err) {
       return json(
         { error: err instanceof Error ? err.message : 'Không thể tạo giọng đọc tiếng Việt' },
@@ -1301,6 +1412,125 @@ async function handleApiRequest(
     });
   }
 
+  // ─── Web Push (VAPID P-256 + RFC 8291) for Admin & Staff ─────────────────
+  if (
+    (method === 'GET' && path === '/api/push/vapid-public-key') ||
+    (method === 'POST' && (path === '/api/push/subscribe' || path === '/api/push/unsubscribe'))
+  ) {
+    const adminAuth = await resolveAdminAuth(request, env, undefined, waitUntil);
+    let actorRole: 'admin' | 'staff' | null = null;
+    let actorSessionId: string | null = null;
+    if (adminAuth.authenticated) {
+      if (method === 'POST' && !isSameOriginMutation(request, url.origin)) {
+        return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+      }
+      actorRole = 'admin';
+      actorSessionId = adminAuth.currentSessionId;
+    } else {
+      const staff = await verifyStaffToken(request, env);
+      if (staff.ok) {
+        actorRole = 'staff';
+      }
+    }
+    if (!actorRole) {
+      return json({ error: 'Phiên đăng nhập hết hạn hoặc chưa xác thực' }, 401);
+    }
+
+    if (method === 'GET' && path === '/api/push/vapid-public-key') {
+      const keys = await getOrCreateVapidKeys(env.DB);
+      return json({ data: { public_key: keys.publicKey } });
+    }
+
+    const body = await readJsonBody<{
+      endpoint?: unknown;
+      keys?: { p256dh?: unknown; auth?: unknown };
+    }>(request, 16 * 1024);
+
+    if (path === '/api/push/subscribe') {
+      try {
+        const subscription = validatePushSubscriptionInput(
+          body,
+          env.ALLOW_LOCAL_WEBHOOKS === 'true',
+        );
+        await upsertPushSubscription(env.DB, {
+          subscription,
+          role: actorRole,
+          sessionId: actorSessionId,
+          userAgent: request.headers.get('user-agent'),
+        });
+        return json({ ok: true });
+      } catch (err) {
+        return json(
+          { error: err instanceof Error ? err.message : 'Thông tin đăng ký Web Push không hợp lệ' },
+          400,
+        );
+      }
+    }
+
+    const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+    const removed = await removePushSubscriptionByEndpoint(env.DB, endpoint, actorRole);
+    return json({ ok: true, removed });
+  }
+
+const MAX_VISION_JSON_BYTES = Math.floor(2.2 * 1024 * 1024);
+
+async function handleVisionVerifyReceipt(params: {
+  request: Request;
+  env: Env;
+  settings: Awaited<ReturnType<typeof getSettings>>;
+  allowedBanks?: string[];
+}): Promise<Response> {
+  const body = await readJsonBody<{
+    image_data_url?: string;
+    expected_order_code?: string;
+    expected_amount?: number;
+  }>(params.request, MAX_VISION_JSON_BYTES);
+  try {
+    const result = await verifyTransferReceiptImage({
+      db: params.env.DB,
+      ai: params.env.AI,
+      settings: params.settings,
+      imageDataUrl: body.image_data_url,
+      expectedOrderCode: typeof body.expected_order_code === 'string' ? body.expected_order_code : undefined,
+      expectedAmount: typeof body.expected_amount === 'number' ? body.expected_amount : undefined,
+      allowedBanks: params.allowedBanks,
+    });
+    return json({ data: result });
+  } catch (err) {
+    if (err instanceof VisionInputError) {
+      return json({ error: err.message }, err.status);
+    }
+    return json(
+      { error: err instanceof Error ? err.message : 'Không thể phân tích ảnh biên lai' },
+      502,
+    );
+  }
+}
+
+  // ─── Staff Receipt Image Checker (Workers AI Vision, read-only ledger check) ───
+  if (method === 'POST' && path === '/api/staff/verify-receipt') {
+    await ensureSchema(env.DB);
+    const staff = await verifyStaffToken(request, env, true);
+    if (!staff.ok) {
+      return json({ error: 'Token thu ngân không hợp lệ hoặc cổng nhân viên đang tắt' }, 401);
+    }
+    const visRate = await checkLoginRateLimit(env.DB, `vis:${getClientIp(request)}`);
+    if (!visRate.allowed) {
+      return json(
+        { error: `Quá nhiều yêu cầu kiểm tra ảnh. Thử lại sau ${visRate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(visRate.retryAfterSec) },
+      );
+    }
+    const settings = await getSettings(env.DB, env);
+    return handleVisionVerifyReceipt({
+      request,
+      env,
+      settings,
+      allowedBanks: staff.allowedBanks,
+    });
+  }
+
   // ─── Admin Authentication Gate for all remaining /api/* routes ───────────
   const adminSecrets = await resolveRuntimeSecrets(env.DB, env);
   const adminAuth = await resolveAdminAuth(request, env, adminSecrets, waitUntil);
@@ -1310,6 +1540,36 @@ async function handleApiRequest(
 
   await ensureSchema(env.DB);
   const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+
+  if (method === 'POST' && path === '/api/vision/verify-receipt') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const settings = await getSettings(env.DB, env);
+    return handleVisionVerifyReceipt({ request, env, settings });
+  }
+
+  if (method === 'POST' && path === '/api/vision/scan-menu') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const body = await readJsonBody<{ image_data_url?: string }>(request, MAX_VISION_JSON_BYTES);
+    try {
+      const result = await scanMenuImageWithVision({
+        ai: env.AI,
+        imageDataUrl: body.image_data_url,
+      });
+      return json({ data: result });
+    } catch (err) {
+      if (err instanceof VisionInputError) {
+        return json({ error: err.message }, err.status);
+      }
+      return json(
+        { error: err instanceof Error ? err.message : 'Không thể quét menu từ ảnh' },
+        502,
+      );
+    }
+  }
 
   if (method === 'POST' && path === '/api/auth/password') {
     if (!isSameOriginMutation(request, url.origin)) {
@@ -1342,6 +1602,7 @@ async function handleApiRequest(
     }
     const nextSecrets = await resolveRuntimeSecrets(env.DB, env);
     await revokeOtherAdminSessions(env.DB, null);
+    await deleteAllOtherAdminPushSubscriptions(env.DB, null);
     const issued = await issueTrackedAdminSession({
       request,
       env,
@@ -1363,6 +1624,7 @@ async function handleApiRequest(
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
     }
     const revoked = await revokeOtherAdminSessions(env.DB, adminAuth.currentSessionId);
+    await deleteAllOtherAdminPushSubscriptions(env.DB, adminAuth.currentSessionId);
     await revokeAdminRealtimeSockets(env, { exceptSessionId: adminAuth.currentSessionId });
     return json({ ok: true, revoked });
   }
@@ -1377,6 +1639,7 @@ async function handleApiRequest(
       return json({ error: 'Không tìm thấy phiên đăng nhập hoặc đã bị thu hồi' }, 404);
     }
     if (sessionId) {
+      await deletePushSubscriptionsForSessions(env.DB, [sessionId]);
       await revokeAdminRealtimeSockets(env, { onlySessionIds: [sessionId] });
     }
     return json({ ok: true, data: await listActiveAdminSessions(env.DB, adminAuth.currentSessionId) });
@@ -1482,6 +1745,7 @@ async function handleApiRequest(
       } else {
         await dispatchWebhooksForTransaction(env.DB, detail, settings, allowLocal);
       }
+      await syncRealtimeAlarmFromDb(env);
       return json({ ok: true, data: await getTransactionDetail(env.DB, txId) });
     }
   }
@@ -1587,6 +1851,7 @@ async function handleApiRequest(
       .run();
     const updated = await executeDeliveryById(env.DB, delivId, allowLocal);
     if (!updated) return json({ error: 'Không tìm thấy bản ghi gửi Webhook' }, 404);
+    await syncRealtimeAlarmFromDb(env);
     return json({ data: updated });
   }
 
@@ -1682,6 +1947,9 @@ async function handleApiRequest(
           account_holder: String(body.account_holder || ''),
           expires_in_minutes: body.expires_in_minutes,
         });
+        if (created.expires_at) {
+          await scheduleRealtimeWakeup(env, Date.parse(created.expires_at));
+        }
         return json({ data: created }, 201);
       } catch (err) {
         return json(
@@ -1723,6 +1991,7 @@ async function handleApiRequest(
     if (method === 'POST' && action === 'cancel') {
       const updated = await cancelPaymentLink(env.DB, linkId);
       if (!updated) return json({ error: 'Không tìm thấy link thanh toán' }, 404);
+      await broadcastRealtimePaymentLink(env, updated);
       return json({ data: updated });
     }
     if (method === 'DELETE' && !action) {
@@ -1746,10 +2015,12 @@ async function handleApiRequest(
           body.staff_allowed_banks !== undefined
         ) {
           await revokeStaffRealtimeSockets(env);
+          await deleteStaffPushSubscriptions(env.DB);
         }
         if (body.google_auth_enabled === false) {
           const revokedSids = await revokeGoogleAdminSessions(env.DB, null);
           if (revokedSids.length > 0) {
+            await deletePushSubscriptionsForSessions(env.DB, revokedSids);
             await revokeAdminRealtimeSockets(env, { onlySessionIds: revokedSids });
           }
         } else if (body.admin_allowed_emails !== undefined && updated.google_auth_enabled) {
@@ -1758,6 +2029,7 @@ async function handleApiRequest(
             resolveAllowedAdminEmails(updated, env),
           );
           if (revokedSids.length > 0) {
+            await deletePushSubscriptionsForSessions(env.DB, revokedSids);
             await revokeAdminRealtimeSockets(env, { onlySessionIds: revokedSids });
           }
         }
@@ -1779,8 +2051,18 @@ async function handleApiRequest(
     const updated = await updateSettings(env.DB, patch, env);
     if (target === 'staff_token') {
       await revokeStaffRealtimeSockets(env);
+      await deleteStaffPushSubscriptions(env.DB);
     }
     return json({ data: updated });
+  }
+
+  if (method === 'POST' && path === '/api/push/test') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const settings = await getSettings(env.DB, env);
+    const res = await sendTestWebPush(env.DB, settings, allowLocal);
+    return json({ data: res });
   }
 
   if (method === 'POST' && path === '/api/settings/test-telegram') {
@@ -2357,8 +2639,13 @@ export default {
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
     const work = Promise.all([
       retryDueDeliveries(env.DB, allowLocal),
+      expireDuePaymentLinks(env.DB).then(async (expired) => {
+        for (const link of expired) {
+          await broadcastRealtimePaymentLink(env, link);
+        }
+      }),
       pruneExpiredAuthArtifacts(env.DB),
-    ]);
+    ]).then(() => syncRealtimeAlarmFromDb(env));
     if (ctx?.waitUntil) ctx.waitUntil(work);
     await work;
   },

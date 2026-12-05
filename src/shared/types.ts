@@ -350,11 +350,23 @@ export interface EdgeCapabilities {
   smart_placement: boolean;
 }
 
+export interface PublicPaymentLinkRealtimeSnapshot {
+  slug: string;
+  order_code: string;
+  status: PaymentLinkStatus;
+  expected_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  paid_at: string | null;
+  updated_at: string;
+}
+
 export interface RealtimeEventPayload {
-  type: 'connected' | 'transaction.created' | 'pong';
+  type: 'connected' | 'transaction.created' | 'payment_link.updated' | 'pong';
   online?: number;
   recent?: TransactionRecord[];
   transaction?: TransactionRecord;
+  payment_link?: PublicPaymentLinkRealtimeSnapshot;
   timestamp?: string;
 }
 
@@ -386,4 +398,56 @@ export interface McpOauthSessionRecord {
   created_at: string;
   expires_at: string;
   last_used_at: string | null;
+}
+
+export type ReceiptVerificationVerdict =
+  | 'matched_ledger'
+  | 'pending_unverified'
+  | 'account_mismatch';
+
+export interface ReceiptVerificationExtracted {
+  amount: number | null;
+  bank_code: string | null;
+  recipient_account: string | null;
+  transfer_content: string | null;
+  reference_code: string | null;
+  transfer_time: string | null;
+  confidence: number;
+}
+
+export interface ReceiptVerificationResult {
+  verdict: ReceiptVerificationVerdict;
+  verdict_label: string;
+  advisory_only: true;
+  auto_credited: false;
+  model_used: string;
+  extracted: ReceiptVerificationExtracted;
+  matched_account: {
+    id: number;
+    bank_code: string;
+    bank_name: string;
+    account_number: string;
+    account_holder: string;
+  } | null;
+  matched_transaction: {
+    id: string;
+    bank_code: string;
+    account_number: string;
+    amount: number;
+    order_id: string | null;
+    content: string;
+    transaction_date: string;
+  } | null;
+  warnings: string[];
+}
+
+export interface ScannedMenuResult {
+  model_used: string;
+  items: Array<{
+    name: string;
+    price: number;
+    category: string;
+  }>;
+  lines_text: string;
+  warnings: string[];
 }

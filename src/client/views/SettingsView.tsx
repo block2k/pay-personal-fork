@@ -28,6 +28,7 @@ import {
   Upload,
   Users,
   Volume2,
+  Camera,
   X,
 } from 'lucide-react';
 import type {
@@ -83,6 +84,7 @@ import {
   type NativeVoiceOption,
 } from '../audio';
 import { CopyButton, useToast } from '../components/Toast';
+import { fileToBoundedDataUrl } from '../push';
 import {
   VOICE_PREFS_EVENT,
   loadVoicePrefs,
@@ -204,6 +206,8 @@ export function SettingsView({
   const [newMenuItemName, setNewMenuItemName] = useState('');
   const [newMenuItemPrice, setNewMenuItemPrice] = useState('');
   const [bulkMenuText, setBulkMenuText] = useState('');
+  const [scanningMenuImage, setScanningMenuImage] = useState(false);
+  const menuScanInputRef = useRef<HTMLInputElement>(null);
   const [testingCatalog, setTestingCatalog] = useState(false);
   const [catalogTestResult, setCatalogTestResult] = useState<{
     count: number;
@@ -520,6 +524,27 @@ export function SettingsView({
     });
     setBulkMenuText('');
     notify(`Đã thêm ${parsed.length} món / dịch vụ vào danh sách`);
+  };
+
+  const handleScanMenuImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setScanningMenuImage(true);
+    try {
+      const dataUrl = await fileToBoundedDataUrl(file);
+      const res = await api.scanMenuImage(dataUrl);
+      if (!res.data.lines_text) {
+        notify(res.data.warnings[0] || 'Không đọc được món nào từ ảnh menu', 'error');
+        return;
+      }
+      setBulkMenuText((prev) => (prev.trim() ? `${prev.trim()}\n${res.data.lines_text}` : res.data.lines_text));
+      notify(`Đã quét ${res.data.items.length} món từ ảnh — kiểm tra lại rồi bấm Nạp danh sách`, 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể quét ảnh menu bằng Workers AI', 'error');
+    } finally {
+      setScanningMenuImage(false);
+    }
   };
 
   const selectCatalogPreset = (preset: CatalogMappingPreset) => {
@@ -1883,7 +1908,23 @@ export function SettingsView({
                       value={bulkMenuText}
                       onChange={(e) => setBulkMenuText(e.target.value)}
                     />
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input
+                        ref={menuScanInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        style={{ display: 'none' }}
+                        onChange={(e) => void handleScanMenuImage(e)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={scanningMenuImage}
+                        onClick={() => menuScanInputRef.current?.click()}
+                      >
+                        <Camera size={13} aria-hidden="true" />
+                        <span>{scanningMenuImage ? 'Đang quét ảnh...' : 'Quét ảnh menu (AI)'}</span>
+                      </button>
                       <button
                         type="button"
                         className="btn btn-sm"

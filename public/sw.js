@@ -1,6 +1,6 @@
 // Pay Personal PWA Service Worker (static shell & assets only — never caches authenticated API or payment checkout traffic)
-const CACHE_SHELL = 'pay-personal-shell-v3';
-const CACHE_ASSETS = 'pay-personal-assets-v3';
+const CACHE_SHELL = 'pay-personal-shell-v4';
+const CACHE_ASSETS = 'pay-personal-assets-v4';
 const PRECACHE_SHELL = ['/', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 function isNeverCachedPath(pathname) {
@@ -118,4 +118,74 @@ self.addEventListener('fetch', (event) => {
         .catch(() => caches.match('/').then((hit) => hit || Response.error())),
     );
   }
+});
+
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'Pay Personal',
+    body: 'Có biến động số dư mới',
+    tag: 'pay-personal-tx',
+    url: '/#transactions',
+  };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = {
+          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : payload.title,
+          body: typeof parsed.body === 'string' ? parsed.body : payload.body,
+          tag: typeof parsed.tag === 'string' && parsed.tag ? parsed.tag : payload.tag,
+          url: typeof parsed.url === 'string' && parsed.url.startsWith('/') ? parsed.url : payload.url,
+        };
+      }
+    }
+  } catch {
+    try {
+      const txt = event.data ? event.data.text() : '';
+      if (txt) payload.body = txt;
+    } catch {
+      // ignore malformed push data
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      tag: payload.tag,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      renotify: true,
+      data: { url: payload.url },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl =
+    (event.notification.data && typeof event.notification.data.url === 'string' && event.notification.data.url) ||
+    '/#transactions';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      for (const client of clientsList) {
+        if ('focus' in client) {
+          try {
+            const currentUrl = new URL(client.url);
+            if (currentUrl.origin === self.location.origin) {
+              if ('navigate' in client && typeof client.navigate === 'function' && currentUrl.pathname + currentUrl.hash !== targetUrl) {
+                return client.navigate(targetUrl).then((navigated) => (navigated || client).focus());
+              }
+              return client.focus();
+            }
+          } catch {
+            return client.focus();
+          }
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    }),
+  );
 });

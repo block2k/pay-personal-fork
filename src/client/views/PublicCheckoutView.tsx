@@ -28,7 +28,11 @@ import {
 } from '../../shared/deeplinks';
 import { findBank } from '../../shared/banks';
 import { DEFAULT_RECEIPT_STYLE } from '../../shared/catalog';
-import type { PublicPaymentCheckout, TransactionRecord } from '../../shared/types';
+import type {
+  PublicPaymentCheckout,
+  RealtimeEventPayload,
+  TransactionRecord,
+} from '../../shared/types';
 import { formatVND, generateVietQRPayload } from '../../shared/vietqr';
 import { amountToVietnameseWords } from '../../shared/vn-speech';
 import { api } from '../api';
@@ -110,13 +114,104 @@ export function PublicCheckoutView({ slug }: { slug: string }) {
     checkout?.status === 'expired' ||
     checkout?.status === 'cancelled';
 
+  const [wsLive, setWsLive] = useState(false);
+
+  useEffect(() => {
+    if (!checkout || isTerminal) {
+      setWsLive(false);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socketUrl = `${proto}//${window.location.host}/api/public/pay/${encodeURIComponent(slug)}/ws`;
+      try {
+        ws = new WebSocket(socketUrl);
+      } catch {
+        setWsLive(false);
+        return;
+      }
+      ws.onopen = () => {
+        if (disposed) return;
+        attempt = 0;
+        setWsLive(true);
+        if (pingTimer !== null) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (ws?.readyState === WebSocket.OPEN) {
+            ws.send('ping');
+          }
+        }, 25000);
+      };
+      ws.onmessage = (event) => {
+        if (disposed || typeof event.data !== 'string' || event.data === 'pong') return;
+        try {
+          const msg = JSON.parse(event.data) as RealtimeEventPayload;
+          if (msg.type === 'payment_link.updated' && msg.payment_link && msg.payment_link.slug === slug.toLowerCase()) {
+            const snap = msg.payment_link;
+            setCheckout((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                status: snap.status,
+                paid_amount: snap.paid_amount,
+                remaining_amount: snap.remaining_amount,
+                paid_at: snap.paid_at,
+              };
+            });
+            if (snap.status === 'paid' || snap.status === 'overpaid' || snap.status === 'expired') {
+              void loadCheckout();
+            }
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+      ws.onclose = () => {
+        setWsLive(false);
+        if (pingTimer !== null) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (disposed) return;
+        const delay = Math.min(15000, 2000 * Math.pow(1.6, attempt));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+      ws.onerror = () => {
+        setWsLive(false);
+      };
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      setWsLive(false);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      try {
+        ws?.close(1000, 'Checkout unmount');
+      } catch {
+        // ignore
+      }
+    };
+  }, [slug, Boolean(checkout), isTerminal, loadCheckout]);
+
   useEffect(() => {
     if (!checkout || isTerminal) return;
+    const intervalMs = wsLive ? 30000 : 3000;
     const timer = window.setInterval(() => {
       void loadCheckout();
-    }, 2500);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [checkout, isTerminal, loadCheckout]);
+  }, [checkout, isTerminal, wsLive, loadCheckout]);
 
   useEffect(() => {
     if (!checkout?.expires_at || isTerminal) {

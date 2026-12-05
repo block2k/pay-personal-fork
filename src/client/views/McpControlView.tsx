@@ -47,9 +47,9 @@ const MCP_TOOL_GROUP_META: readonly McpToolGroupDef[] = [
   {
     id: 'ledger',
     label: 'Sổ thu chi & Đối soát',
-    desc: 'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng và bóc tách tin nhắn ngân hàng.',
-    toolCount: 7,
-    approxTokens: 950,
+    desc: 'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng và bóc tách tin nhắn/ảnh biên lai ngân hàng.',
+    toolCount: 8,
+    approxTokens: 1050,
   },
   {
     id: 'pos_qr',
@@ -1487,7 +1487,7 @@ export function McpControlView({
           </div>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             <span className="badge badge-brand mono">
-              {tools.length > 0 ? tools.length : enabledGroupStats.toolCount}/27 công cụ đang mở
+              {tools.length > 0 ? tools.length : enabledGroupStats.toolCount}/28 công cụ đang mở
             </span>
             <span className="badge badge-neutral mono">
               ~{enabledGroupStats.approxTokens.toLocaleString('vi-VN')} tokens
@@ -1506,9 +1506,9 @@ export function McpControlView({
                 type="button"
                 className={`filter-chip${disabledToolGroups.length === 0 ? ' is-active' : ''}`}
                 disabled={savingToolGroups || !settings}
-                onClick={() => void applyDisabledToolGroups([], 'Bật tất cả (27)')}
+                onClick={() => void applyDisabledToolGroups([], 'Bật tất cả (28)')}
               >
-                Bật tất cả (27)
+                Bật tất cả (28)
               </button>
               <button
                 type="button"
@@ -1520,9 +1520,9 @@ export function McpControlView({
                     : ''
                 }`}
                 disabled={savingToolGroups || !settings}
-                onClick={() => void applyDisabledToolGroups(['studio', 'ops'], 'Thu ngân & QR (16)')}
+                onClick={() => void applyDisabledToolGroups(['studio', 'ops'], 'Thu ngân & QR (17)')}
               >
-                Thu ngân &amp; QR (16)
+                Thu ngân &amp; QR (17)
               </button>
               <button
                 type="button"
@@ -1535,9 +1535,9 @@ export function McpControlView({
                     : ''
                 }`}
                 disabled={savingToolGroups || !settings}
-                onClick={() => void applyDisabledToolGroups(['pos_qr', 'studio', 'ops'], 'Chỉ tra cứu sổ (7)')}
+                onClick={() => void applyDisabledToolGroups(['pos_qr', 'studio', 'ops'], 'Chỉ tra cứu sổ (8)')}
               >
-                Chỉ tra cứu sổ (7)
+                Chỉ tra cứu sổ (8)
               </button>
             </div>
           </div>

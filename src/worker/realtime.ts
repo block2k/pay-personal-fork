@@ -1,5 +1,12 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { RealtimeEventPayload, TransactionRecord } from '../shared/types';
+import type {
+  PaymentLinkRecord,
+  PublicPaymentLinkRealtimeSnapshot,
+  RealtimeEventPayload,
+  TransactionRecord,
+} from '../shared/types';
+import { expireDuePaymentLinks, getNextScheduledWorkEpochMs } from './db';
+import { retryDueDeliveries } from './dispatcher';
 import type { Env } from './env';
 
 const MAX_RECENT_EVENTS = 25;
@@ -63,38 +70,62 @@ export class RealtimeHub extends DurableObject<Env> {
     }
 
     const url = new URL(request.url);
-    const role = url.searchParams.get('role') === 'admin' ? 'admin' : 'staff';
+    const roleParam = url.searchParams.get('role');
+    const role = roleParam === 'admin' ? 'admin' : roleParam === 'checkout' ? 'checkout' : 'staff';
+    const slug = (url.searchParams.get('slug') || '').trim().toLowerCase();
     const sid = url.searchParams.get('sid')?.trim() || undefined;
     const banksParam = (url.searchParams.get('banks') || '')
       .split(',')
       .map((s) => s.trim().toUpperCase())
       .filter(Boolean);
 
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-    this.ctx.acceptWebSocket(server, [role]);
-    const attachable = server as WebSocket & { serializeAttachment?: (val: unknown) => void };
-    attachable.serializeAttachment?.({ role, banks: banksParam, sid });
-
-    const recentRaw = this.readRecentTransactions();
-    const recent =
-      role === 'staff'
-        ? recentRaw.filter((t) => isAllowedForStaff(t, banksParam)).map(sanitizeForStaff)
-        : recentRaw;
-
-    const welcome: RealtimeEventPayload = {
-      type: 'connected',
-      online: this.ctx.getWebSockets().length,
-      recent,
-      timestamp: new Date().toISOString(),
-    };
-    try {
-      server.send(JSON.stringify(welcome));
-    } catch {
-      // client disconnected immediately
+    if (role === 'checkout' && !slug) {
+      return new Response('Missing checkout slug', { status: 400 });
     }
 
-    return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+    const tag = role === 'checkout' ? `checkout:${slug}` : role;
+    this.ctx.acceptWebSocket(server, [tag]);
+    const attachable = server as WebSocket & { serializeAttachment?: (val: unknown) => void };
+    if (role === 'checkout') {
+      attachable.serializeAttachment?.({ role: 'checkout', slug });
+      const checkoutWelcome: RealtimeEventPayload = {
+        type: 'connected',
+        timestamp: new Date().toISOString(),
+      };
+      try {
+        server.send(JSON.stringify(checkoutWelcome));
+      } catch {
+        // client disconnected immediately
+      }
+    } else {
+      attachable.serializeAttachment?.({ role, banks: banksParam, sid });
+      const recentRaw = this.readRecentTransactions();
+      const recent =
+        role === 'staff'
+          ? recentRaw.filter((t) => isAllowedForStaff(t, banksParam)).map(sanitizeForStaff)
+          : recentRaw;
+
+      const welcome: RealtimeEventPayload = {
+        type: 'connected',
+        online: this.ctx.getWebSockets().length,
+        recent,
+        timestamp: new Date().toISOString(),
+      };
+      try {
+        server.send(JSON.stringify(welcome));
+      } catch {
+        // client disconnected immediately
+      }
+    }
+
+    try {
+      return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+    } catch {
+      // Node.js undici Response rejects status 101 in unit tests while Cloudflare workerd accepts it natively
+      return { status: 101, webSocket: client, headers: new Headers() } as unknown as Response;
+    }
   }
 
   private sendToSockets(sockets: WebSocket[], eventPayload: string): number {
@@ -114,9 +145,9 @@ export class RealtimeHub extends DurableObject<Env> {
     return delivered;
   }
 
-  private readAttachment(ws: WebSocket): { role?: string; banks: string[]; sid?: string } | null {
+  private readAttachment(ws: WebSocket): { role?: string; banks: string[]; sid?: string; slug?: string } | null {
     const attachable = ws as WebSocket & {
-      deserializeAttachment?: () => { role?: unknown; banks?: unknown; sid?: unknown } | null;
+      deserializeAttachment?: () => { role?: unknown; banks?: unknown; sid?: unknown; slug?: unknown } | null;
     };
     const att = attachable.deserializeAttachment?.();
     if (!att || typeof att !== 'object') return null;
@@ -124,10 +155,12 @@ export class RealtimeHub extends DurableObject<Env> {
       ? att.banks.map((b: unknown) => String(b).trim().toUpperCase()).filter(Boolean)
       : [];
     const sid = typeof att.sid === 'string' && att.sid.trim() ? att.sid.trim() : undefined;
+    const slug = typeof att.slug === 'string' && att.slug.trim() ? att.slug.trim().toLowerCase() : undefined;
     return {
       role: typeof att.role === 'string' ? att.role : undefined,
       banks,
       sid,
+      slug,
     };
   }
 
@@ -143,13 +176,15 @@ export class RealtimeHub extends DurableObject<Env> {
     if (hasTagSupport) {
       for (const ws of this.ctx.getWebSockets('staff')) {
         if (seenStaff.has(ws)) continue;
-        seenStaff.add(ws);
         const att = this.readAttachment(ws);
+        if (att?.role === 'checkout') continue;
+        seenStaff.add(ws);
         staffSockets.push({ ws, banks: att?.banks || [] });
       }
       for (const ws of this.ctx.getWebSockets('admin')) {
         if (seenStaff.has(ws)) continue;
         const att = this.readAttachment(ws);
+        if (att?.role === 'checkout') continue;
         if (att?.role === 'staff') {
           seenStaff.add(ws);
           staffSockets.push({ ws, banks: att.banks });
@@ -163,6 +198,7 @@ export class RealtimeHub extends DurableObject<Env> {
     // Fallback when DO runtime/shim lacks getTags: fail closed on untagged/unknown sockets
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.readAttachment(ws);
+      if (att?.role === 'checkout') continue;
       if (att?.role === 'admin') {
         adminSockets.push(ws);
       } else {
@@ -270,6 +306,64 @@ export class RealtimeHub extends DurableObject<Env> {
     return delivered;
   }
 
+  async broadcastPaymentLinkUpdate(link: PaymentLinkRecord): Promise<number> {
+    const slug = link.slug.trim().toLowerCase();
+    const snapshot: PublicPaymentLinkRealtimeSnapshot = {
+      slug,
+      order_code: link.order_code,
+      status: link.status,
+      expected_amount: link.expected_amount,
+      paid_amount: link.paid_amount,
+      remaining_amount: link.expected_amount > 0 ? Math.max(0, link.expected_amount - link.paid_amount) : 0,
+      paid_at: link.paid_at,
+      updated_at: link.updated_at,
+    };
+    const payloadStr = JSON.stringify({
+      type: 'payment_link.updated',
+      payment_link: snapshot,
+      timestamp: new Date().toISOString(),
+    } satisfies RealtimeEventPayload);
+
+    const hasTagSupport = typeof this.ctx.getTags === 'function';
+    const checkoutSockets = hasTagSupport
+      ? this.ctx.getWebSockets(`checkout:${slug}`)
+      : this.ctx.getWebSockets().filter((ws) => {
+          const att = this.readAttachment(ws);
+          return att?.role === 'checkout' && att.slug === slug;
+        });
+    const { adminSockets } = this.partitionSockets();
+
+    let delivered = this.sendToSockets(checkoutSockets, payloadStr);
+    delivered += this.sendToSockets(adminSockets, payloadStr);
+    return delivered;
+  }
+
+  async scheduleNextAlarm(targetEpochMs: number): Promise<number | null> {
+    if (!Number.isFinite(targetEpochMs) || typeof this.ctx.storage?.setAlarm !== 'function') {
+      return null;
+    }
+    const safeTarget = Math.max(Date.now() + 500, Math.floor(targetEpochMs));
+    const existing = typeof this.ctx.storage.getAlarm === 'function' ? await this.ctx.storage.getAlarm() : null;
+    if (existing === null || existing === undefined || safeTarget < existing - 250) {
+      await this.ctx.storage.setAlarm(safeTarget);
+      return safeTarget;
+    }
+    return existing;
+  }
+
+  async alarm(): Promise<void> {
+    const allowLocal = this.env.ALLOW_LOCAL_WEBHOOKS === 'true';
+    await retryDueDeliveries(this.env.DB, allowLocal);
+    const expiredLinks = await expireDuePaymentLinks(this.env.DB);
+    for (const link of expiredLinks) {
+      await this.broadcastPaymentLinkUpdate(link);
+    }
+    const nextMs = await getNextScheduledWorkEpochMs(this.env.DB);
+    if (nextMs !== null && typeof this.ctx.storage?.setAlarm === 'function') {
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 500, nextMs));
+    }
+  }
+
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== 'string') return;
     if (message === 'ping') {
@@ -341,5 +435,51 @@ export async function broadcastRealtimeTransaction(
     await stub.broadcastTransaction(tx, staffAllowedBanks, staffViewerEnabled);
   } catch (err) {
     console.warn('[pay-personal] Realtime broadcast error:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function broadcastRealtimePaymentLink(
+  env: Env,
+  link: PaymentLinkRecord,
+): Promise<void> {
+  if (!env.REALTIME_HUB) return;
+  try {
+    const stub = env.REALTIME_HUB.getByName('default') as unknown as {
+      broadcastPaymentLinkUpdate?: (l: PaymentLinkRecord) => Promise<number>;
+    };
+    if (typeof stub.broadcastPaymentLinkUpdate === 'function') {
+      await stub.broadcastPaymentLinkUpdate(link);
+    }
+  } catch (err) {
+    console.warn('[pay-personal] Payment link broadcast error:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function scheduleRealtimeWakeup(
+  env: Env,
+  targetEpochMs: number,
+): Promise<void> {
+  if (!env.REALTIME_HUB || !Number.isFinite(targetEpochMs)) return;
+  try {
+    const stub = env.REALTIME_HUB.getByName('default') as unknown as {
+      scheduleNextAlarm?: (ms: number) => Promise<number | null>;
+    };
+    if (typeof stub.scheduleNextAlarm === 'function') {
+      await stub.scheduleNextAlarm(targetEpochMs);
+    }
+  } catch (err) {
+    console.warn('[pay-personal] Schedule alarm error:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function syncRealtimeAlarmFromDb(env: Env): Promise<void> {
+  if (!env.REALTIME_HUB) return;
+  try {
+    const nextMs = await getNextScheduledWorkEpochMs(env.DB);
+    if (nextMs !== null) {
+      await scheduleRealtimeWakeup(env, nextMs);
+    }
+  } catch (err) {
+    console.warn('[pay-personal] Sync alarm error:', err instanceof Error ? err.message : err);
   }
 }

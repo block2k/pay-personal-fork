@@ -12,6 +12,7 @@ import {
   Settings,
   Sun,
   FileText,
+  Bell,
 } from 'lucide-react';
 import type { TransactionRecord } from '../../shared/types';
 import { formatVND } from '../../shared/vietqr';
@@ -36,6 +37,12 @@ import {
   type NativeVoiceOption,
 } from '../audio';
 import { useToast } from '../components/Toast';
+import {
+  getActivePushSubscription,
+  isWebPushSupported,
+  subscribeDevicePush,
+  unsubscribeDevicePush,
+} from '../push';
 import {
   loadVoicePrefs,
   saveVoicePrefs,
@@ -75,7 +82,16 @@ export function VoiceAnnouncerView({
     'Xin chào quý khách. Hệ thống loa đọc tiền về đã nâng cấp công nghệ tách câu tiếng Việt thông minh. Vui lòng quét mã VietQR tại quầy để thanh toán nhanh chóng!',
   );
   const [readingReport, setReadingReport] = useState(false);
+  const [pushSupported] = useState(() => isWebPushSupported());
+  const [pushActive, setPushActive] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
   const { notify } = useToast();
+
+  useEffect(() => {
+    if (!pushSupported) return;
+    void getActivePushSubscription().then((sub) => setPushActive(Boolean(sub)));
+  }, [pushSupported]);
 
   const updatePrefs = (patch: Partial<VoicePrefs>) => {
     setPrefs((prev) => {
@@ -233,6 +249,42 @@ export function VoiceAnnouncerView({
     });
   };
 
+  const toggleWebPush = async () => {
+    setPushBusy(true);
+    try {
+      if (pushActive) {
+        const endpoint = await unsubscribeDevicePush();
+        if (endpoint) {
+          await api.unsubscribeWebPush(endpoint);
+        }
+        setPushActive(false);
+        notify('Đã tắt Web Push trên thiết bị này');
+      } else {
+        const keyRes = await api.getVapidPublicKey();
+        const sub = await subscribeDevicePush(keyRes.data.public_key);
+        await api.subscribeWebPush(sub);
+        setPushActive(true);
+        notify('Đã bật thông báo đẩy màn hình khoá (Web Push PWA)', 'ok');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể cấu hình Web Push', 'error');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    setTestingPush(true);
+    try {
+      const res = await api.sendTestWebPush();
+      notify(`Đã gửi Web Push thử nghiệm tới ${res.data.sent} thiết bị`, res.data.sent > 0 ? 'ok' : 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể gửi Web Push thử nghiệm', 'error');
+    } finally {
+      setTestingPush(false);
+    }
+  };
+
   const sampleSentence = buildTransactionSpeechText(
     {
       amount: sampleAmount,
@@ -333,6 +385,56 @@ export function VoiceAnnouncerView({
                 }}
               />
             </label>
+
+            <div
+              className="flat-well"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ flex: '1 1 200px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '13.5px' }}>
+                  <Bell size={14} aria-hidden="true" />
+                  <span>Thông báo đẩy màn hình khoá (Web Push PWA)</span>
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--ink-secondary)', marginTop: 2 }}>
+                  Báo +Số tiền &amp; mã đơn ngay cả khi tắt màn hình (ẩn số dư gốc để bảo mật).
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={pushActive ? 'btn btn-sm' : 'btn btn-primary btn-sm'}
+                  disabled={!pushSupported || pushBusy}
+                  onClick={() => void toggleWebPush()}
+                >
+                  <Bell size={13} aria-hidden="true" />
+                  <span>
+                    {!pushSupported
+                      ? 'Trình duyệt không hỗ trợ'
+                      : pushBusy
+                        ? 'Đang xử lý...'
+                        : pushActive
+                          ? 'Đang bật · Tắt Push'
+                          : 'Bật thông báo màn hình khoá'}
+                  </span>
+                </button>
+                {pushActive && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={testingPush}
+                    onClick={() => void handleSendTestPush()}
+                  >
+                    <span>{testingPush ? 'Đang gửi...' : 'Gửi thử Push'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
 
             <div className="form-grid">
               <label className="field">

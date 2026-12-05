@@ -31,6 +31,7 @@ import type {
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS } from '../../shared/banks';
 import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
+import { ReceiptVisionChecker } from '../components/ReceiptVisionChecker';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
 import { BankBadge, formatShortDateTime, isTrustedGoogleConfirmUrl, StatusBadge } from './DashboardView';
 
@@ -1353,6 +1354,7 @@ export function InboundView({
 
       {/* Sub-tab 2: Friendly Plain-Text Notification Tester */}
       {subTab === 'sandbox' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <section className="panel">
           <div className="panel-header">
             <div>
@@ -1647,6 +1649,8 @@ export function InboundView({
             )}
           </div>
         </section>
+        <ReceiptVisionChecker />
+        </div>
       )}
 
       {/* Sub-tab 3: Inbound Audit Log */}

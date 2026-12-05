@@ -260,6 +260,19 @@ const BOOTSTRAP_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_deliveries_created ON webhook_deliveries(created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_payment_links_pending_expires ON payment_links(expires_at) WHERE status = 'pending' AND expires_at IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window ON auth_rate_limits(window_start)`,
+  `CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'admin',
+    session_id TEXT,
+    user_agent TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_push_subs_role ON push_subscriptions(role)`,
+  `CREATE INDEX IF NOT EXISTS idx_push_subs_session ON push_subscriptions(session_id) WHERE session_id IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS tx_global_stats (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     total_count INTEGER NOT NULL DEFAULT 0,
@@ -2574,6 +2587,50 @@ export async function revokeGoogleAdminSessions(
   return (selectRes.results as Array<{ session_id?: string }>)
     .map((r) => String(r.session_id || ''))
     .filter(Boolean);
+}
+
+export async function expireDuePaymentLinks(db: D1Database): Promise<PaymentLinkRecord[]> {
+  await ensureSchema(db);
+  const nowIso = new Date().toISOString();
+  const { results } = await db
+    .prepare(
+      "SELECT * FROM payment_links WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at ASC LIMIT 50",
+    )
+    .bind(nowIso)
+    .all<Record<string, unknown>>();
+  if (results.length === 0) return [];
+
+  const expiredList: PaymentLinkRecord[] = [];
+  const updates: D1PreparedStatement[] = [];
+  for (const row of results) {
+    const link = mapPaymentLinkRow(row);
+    updates.push(
+      db
+        .prepare("UPDATE payment_links SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'")
+        .bind(nowIso, link.id),
+    );
+    expiredList.push({ ...link, status: 'expired', updated_at: nowIso });
+  }
+  await db.batch(updates);
+  return expiredList;
+}
+
+export async function getNextScheduledWorkEpochMs(db: D1Database): Promise<number | null> {
+  await ensureSchema(db);
+  const [delivRow, linkRow] = await db.batch([
+    db.prepare("SELECT MIN(next_attempt_at) as next_at FROM webhook_deliveries WHERE status = 'pending'"),
+    db.prepare(
+      "SELECT MIN(expires_at) as next_at FROM payment_links WHERE status = 'pending' AND expires_at IS NOT NULL",
+    ),
+  ]);
+  const candidates = [
+    (delivRow.results[0] as { next_at?: string | null } | undefined)?.next_at,
+    (linkRow.results[0] as { next_at?: string | null } | undefined)?.next_at,
+  ]
+    .map((iso) => (iso ? Date.parse(iso) : NaN))
+    .filter((ms) => Number.isFinite(ms));
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
 }
 
 /** Clean up expired OAuth codes, stale login rate limits, and expired/revoked tokens/sessions older than 7 days. */

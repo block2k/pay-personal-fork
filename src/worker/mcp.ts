@@ -44,6 +44,7 @@ import type {
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
 import { classifyWithWorkersAi } from './ai-classifier';
+import { verifyTransferReceiptImage, VisionInputError } from './vision';
 import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
 import { sha256Hex, timingSafeEqualStr } from './crypto';
 import {
@@ -79,7 +80,13 @@ import type { Env } from './env';
 import { parseBankNotification } from './parser';
 import { ingestWebhookJson } from './pipeline';
 import { renderVietQrPng } from './qr-png';
-import { revokeStaffRealtimeSockets } from './realtime';
+import {
+  broadcastRealtimePaymentLink,
+  revokeStaffRealtimeSockets,
+  scheduleRealtimeWakeup,
+  syncRealtimeAlarmFromDb,
+} from './realtime';
+import { deleteStaffPushSubscriptions } from './web-push';
 
 const SUPPORTED_MCP_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 const MAX_BATCH_SIZE = 20;
@@ -1000,6 +1007,32 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
+  {
+    name: 'verify_transfer_receipt',
+    title: 'Kiểm tra ảnh biên lai chuyển khoản bằng Workers AI Vision',
+    description:
+      'Trích xuất số tiền, ngân hàng, STK nhận, nội dung CK và mã tham chiếu từ ảnh biên lai rồi đối chiếu chỉ-đọc (read-only) với D1 bank_accounts & transactions. KHÔNG tự động cộng tiền hay gạch nợ đơn.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        image_data_url: {
+          type: 'string',
+          description: 'Data URL ảnh PNG/JPEG/WebP dạng data:image/...;base64,... (tối đa 1.5MB)',
+        },
+        expected_order_code: {
+          type: 'string',
+          description: 'Mã đơn hàng dự kiến để đối chiếu thêm (VD: DH901)',
+        },
+        expected_amount: {
+          type: 'number',
+          description: 'Số tiền VND dự kiến để đối chiếu thêm',
+        },
+      },
+      required: ['image_data_url'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
 ];
 
 export type { McpToolGroupId };
@@ -1025,9 +1058,10 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDef[] = [
       'get_transaction_detail',
       'check_order_payment',
       'parse_bank_message',
+      'verify_transfer_receipt',
       'record_manual_transaction',
     ],
-    approxTokens: 950,
+    approxTokens: 1050,
   },
   {
     id: 'pos_qr',
@@ -1675,6 +1709,27 @@ async function executeMcpTool(
         return { result: toolOk({ used_ai: false, parsed: regexParsed }) };
       }
 
+      case 'verify_transfer_receipt': {
+        try {
+          const result = await verifyTransferReceiptImage({
+            db: env.DB,
+            ai: env.AI,
+            settings,
+            imageDataUrl: args.image_data_url,
+            expectedOrderCode: typeof args.expected_order_code === 'string' ? args.expected_order_code : undefined,
+            expectedAmount: typeof args.expected_amount === 'number' ? args.expected_amount : undefined,
+          });
+          return { result: toolOk(result) };
+        } catch (err) {
+          if (err instanceof VisionInputError) {
+            return { result: toolErr(err.message) };
+          }
+          return {
+            result: toolErr(err instanceof Error ? err.message : 'Không thể phân tích ảnh biên lai'),
+          };
+        }
+      }
+
       case 'get_shop_settings': {
         return { result: toolOk(toPublicMcpSettings(settings, effectiveAllowWrite)) };
       }
@@ -1700,6 +1755,9 @@ async function executeMcpTool(
           account_number: accountNumber,
           account_holder: accountHolder,
         });
+        if (created.expires_at) {
+          await scheduleRealtimeWakeup(env, Date.parse(created.expires_at));
+        }
 
         const emvPayload = generateVietQRPayload({
           bin: bank.bin,
@@ -1743,6 +1801,7 @@ async function executeMcpTool(
         if (!linkId) return { result: toolErr('Cần truyền id hoặc order_code của Payment Link') };
         const updated = await cancelPaymentLink(env.DB, linkId);
         if (!updated) return { result: toolErr(`Không tìm thấy Link thanh toán #${linkId}`) };
+        await broadcastRealtimePaymentLink(env, updated);
         return { result: toolOk(updated) };
       }
 
@@ -1946,6 +2005,7 @@ async function executeMcpTool(
           } else {
             await dispatchWebhooksForTransaction(env.DB, detail, settings, allowLocal);
           }
+          await syncRealtimeAlarmFromDb(env);
           return { result: toolOk({ retried_transaction_id: txId, detail: await getTransactionDetail(env.DB, txId) }) };
         }
         return { result: toolErr('action phải là create, update, delete, test hoặc retry_transaction') };
@@ -2231,6 +2291,7 @@ async function executeMcpTool(
         const updated = await updateSettings(env.DB, patch, env);
         if (patch.staff_viewer_enabled === false || patch.staff_allowed_banks !== undefined) {
           await revokeStaffRealtimeSockets(env);
+          await deleteStaffPushSubscriptions(env.DB);
         }
         return { result: toolOk(toPublicMcpSettings(updated, effectiveAllowWrite)) };
       }
@@ -2289,6 +2350,7 @@ async function executeMcpTool(
         const updated = await updateSettings(env.DB, patch, env);
         if (patch.staff_viewer_enabled === false || patch.staff_allowed_banks !== undefined) {
           await revokeStaffRealtimeSockets(env);
+          await deleteStaffPushSubscriptions(env.DB);
         }
         return { result: toolOk(toPublicMcpSettings(updated, effectiveAllowWrite)) };
       }

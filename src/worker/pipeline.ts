@@ -28,7 +28,12 @@ import {
   parseBankNotification,
   splitNotificationBatch,
 } from './parser';
-import { broadcastRealtimeTransaction } from './realtime';
+import {
+  broadcastRealtimePaymentLink,
+  broadcastRealtimeTransaction,
+  syncRealtimeAlarmFromDb,
+} from './realtime';
+import { dispatchTransactionWebPush } from './web-push';
 
 async function maybeRefineWithAi(params: {
   env: Env;
@@ -358,13 +363,29 @@ async function commitParsedTransaction(params: {
   const createdTx = createdRow ? mapTransactionRow(createdRow) : null;
 
   if (createdTx) {
-    await reconcilePaymentLinkForTransaction(db, createdTx).catch((err) => {
+    const matchedLink = await reconcilePaymentLinkForTransaction(db, createdTx).catch((err) => {
       console.error('[pay-personal] Payment link reconcile error:', err);
+      return null;
     });
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
-    const dispatchPromise = dispatchWebhooksForTransaction(db, createdTx, settings, allowLocal);
+    const dispatchAndSchedule = dispatchWebhooksForTransaction(db, createdTx, settings, allowLocal).then(
+      async (deliveryIds) => {
+        if (deliveryIds.length > 0) {
+          await syncRealtimeAlarmFromDb(env);
+        }
+        return deliveryIds;
+      },
+    );
+    const pushPromise = dispatchTransactionWebPush(db, createdTx, settings, allowLocal).catch((err) => {
+      console.warn('[pay-personal] Web Push dispatch error:', err instanceof Error ? err.message : err);
+    });
+    const linkBroadcastPromise = matchedLink
+      ? broadcastRealtimePaymentLink(env, matchedLink)
+      : Promise.resolve();
     if (waitUntil) {
-      waitUntil(dispatchPromise);
+      waitUntil(dispatchAndSchedule);
+      waitUntil(pushPromise);
+      waitUntil(linkBroadcastPromise);
       const fastTx: TransactionRecord = { ...createdTx, deliveries: [] };
       waitUntil(
         broadcastRealtimeTransaction(
@@ -383,7 +404,7 @@ async function commitParsedTransaction(params: {
         parsed,
       };
     }
-    await dispatchPromise;
+    await Promise.all([dispatchAndSchedule, pushPromise, linkBroadcastPromise]);
   }
 
   const refreshedTx = await getTransactionDetail(db, txId);

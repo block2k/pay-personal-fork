@@ -18,6 +18,8 @@ import type {
   ParsedTransactionResult,
   PaymentLinkRecord,
   PublicPaymentCheckout,
+  ReceiptVerificationResult,
+  ScannedMenuResult,
   TransactionRecord,
   WebhookDeliveryRecord,
   WebhookRule,
@@ -473,5 +475,87 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'message/rfc822' },
       body: buffer,
+    }),
+
+  getVapidPublicKey: () =>
+    requestJson<{ data: { public_key: string } }>('/api/push/vapid-public-key'),
+
+  subscribeWebPush: (subscription: PushSubscriptionJSON) =>
+    requestJson<{ ok: boolean }>('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(subscription),
+    }),
+
+  unsubscribeWebPush: (endpoint: string) =>
+    requestJson<{ ok: boolean; removed: boolean }>('/api/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+
+  sendTestWebPush: () =>
+    requestJson<{ data: { sent: number; failed: number; pruned: number } }>('/api/push/test', {
+      method: 'POST',
+    }),
+
+  verifyTransferReceipt: (payload: {
+    image_data_url: string;
+    expected_order_code?: string;
+    expected_amount?: number;
+  }) =>
+    requestJson<{ data: ReceiptVerificationResult }>('/api/vision/verify-receipt', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  scanMenuImage: (image_data_url: string) =>
+    requestJson<{ data: ScannedMenuResult }>('/api/vision/scan-menu', {
+      method: 'POST',
+      body: JSON.stringify({ image_data_url }),
+    }),
+};
+
+async function staffRequestJson<T>(url: string, token: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Staff-Token': token,
+      ...(init?.headers || {}),
+    },
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((payload as { error?: string }).error || `Lỗi ${res.status}`);
+  }
+  return payload as T;
+}
+
+export const staffApi = {
+  getVapidPublicKey: (token: string) =>
+    staffRequestJson<{ data: { public_key: string } }>('/api/push/vapid-public-key', token),
+
+  subscribeWebPush: (token: string, subscription: PushSubscriptionJSON) =>
+    staffRequestJson<{ ok: boolean }>('/api/push/subscribe', token, {
+      method: 'POST',
+      body: JSON.stringify(subscription),
+    }),
+
+  unsubscribeWebPush: (token: string, endpoint: string) =>
+    staffRequestJson<{ ok: boolean; removed: boolean }>('/api/push/unsubscribe', token, {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+
+  verifyTransferReceipt: (
+    token: string,
+    payload: {
+      image_data_url: string;
+      expected_order_code?: string;
+      expected_amount?: number;
+    },
+  ) =>
+    staffRequestJson<{ data: ReceiptVerificationResult }>('/api/staff/verify-receipt', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

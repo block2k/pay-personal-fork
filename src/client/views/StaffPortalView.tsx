@@ -9,14 +9,22 @@ import {
   RefreshCw,
   CheckCircle2,
   Sun,
+  Bell,
 } from 'lucide-react';
 import type { BankAccountRecord, TransactionRecord } from '../../shared/types';
 import { findBank, VIETQR_BANKS } from '../../shared/banks';
 import { formatVND, generateVietQRPayload } from '../../shared/vietqr';
 import { amountToVietnameseWords, buildTransactionTtsPrompt } from '../../shared/vn-speech';
-import { api } from '../api';
+import { api, staffApi } from '../api';
 import { playTingTingSound, speakVietnamese, unlockAudioEngine } from '../audio';
+import { ReceiptVisionChecker } from '../components/ReceiptVisionChecker';
 import { CopyChip, useToast } from '../components/Toast';
+import {
+  getActivePushSubscription,
+  isWebPushSupported,
+  subscribeDevicePush,
+  unsubscribeDevicePush,
+} from '../push';
 import { useRealtimeTransactions } from '../realtime';
 import { BankBadge, formatShortDateTime } from './DashboardView';
 
@@ -41,7 +49,15 @@ export function StaffPortalView({ staffToken }: { staffToken: string }) {
   const [qrNote, setQrNote] = useState(() => `DH${Math.floor(1000 + Math.random() * 9000)}`);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [matchedPaidTx, setMatchedPaidTx] = useState<TransactionRecord | null>(null);
+  const [pushSupported] = useState(() => isWebPushSupported());
+  const [pushActive, setPushActive] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
   const { notify } = useToast();
+
+  useEffect(() => {
+    if (!pushSupported) return;
+    void getActivePushSubscription().then((sub) => setPushActive(Boolean(sub)));
+  }, [pushSupported]);
 
   const loadFeed = useCallback(async () => {
     setLoading(true);
@@ -119,6 +135,30 @@ export function StaffPortalView({ staffToken }: { staffToken: string }) {
       staffToken,
     });
     notify('Đã bật loa báo tiền về cho thu ngân');
+  };
+
+  const toggleStaffWebPush = async () => {
+    setPushBusy(true);
+    try {
+      if (pushActive) {
+        const endpoint = await unsubscribeDevicePush();
+        if (endpoint) {
+          await staffApi.unsubscribeWebPush(staffToken, endpoint);
+        }
+        setPushActive(false);
+        notify('Đã tắt thông báo màn hình khoá cho quầy thu ngân');
+      } else {
+        const keyRes = await staffApi.getVapidPublicKey(staffToken);
+        const sub = await subscribeDevicePush(keyRes.data.public_key);
+        await staffApi.subscribeWebPush(staffToken, sub);
+        setPushActive(true);
+        notify('Đã bật Web Push tiền vào theo đúng ngân hàng của quầy', 'ok');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể bật Web Push thu ngân', 'error');
+    } finally {
+      setPushBusy(false);
+    }
   };
 
   const chosenAccount = useMemo(
@@ -253,9 +293,24 @@ export function StaffPortalView({ staffToken }: { staffToken: string }) {
                     <Volume2 size={14} aria-hidden="true" />
                     <span>{speakerActive ? 'Loa đang bật · Thử lại' : 'Bật Loa Thu Ngân'}</span>
                   </button>
+                  {pushSupported && (
+                    <button
+                      type="button"
+                      className={pushActive ? 'btn btn-sm' : 'btn btn-sm'}
+                      disabled={pushBusy}
+                      onClick={() => void toggleStaffWebPush()}
+                    >
+                      <Bell size={13} aria-hidden="true" />
+                      <span>
+                        {pushBusy ? 'Đang xử lý...' : pushActive ? 'Push khoá màn hình: Đang bật' : 'Bật báo màn hình khoá'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
             </section>
+
+            <ReceiptVisionChecker staffToken={staffToken} compact />
 
             <section className="panel">
               <div className="panel-header" style={{ gap: 10 }}>
