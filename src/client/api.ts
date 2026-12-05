@@ -37,6 +37,32 @@ export type {
 
 export type AppSettingsWithOtter = AppSettings;
 
+export type OpenApiScope = 'events:stream' | 'transactions:read' | 'links:read' | 'links:write';
+
+export interface OpenApiKeyRecord {
+  id: number;
+  name: string;
+  key_prefix: string;
+  scopes: OpenApiScope[];
+  allowed_banks: string[];
+  order_prefixes: string[];
+  allowed_origins: string[];
+  allow_sensitive: boolean;
+  is_active: boolean;
+  online_sockets: number;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OpenApiKeysMeta {
+  total_online_sockets: number;
+  latest_event_id: number;
+  stream_url: string;
+  openapi_url: string;
+  docs_url: string;
+}
+
 export class UnauthorizedError extends Error {
   constructor(message = 'Phiên đăng nhập hết hạn') {
     super(message);
@@ -240,6 +266,51 @@ export const api = {
     requestJson<{ data: WebhookDeliveryRecord }>(`/api/deliveries/${id}/retry`, {
       method: 'POST',
     }),
+
+  listOpenApiKeys: () =>
+    requestJson<{ data: OpenApiKeyRecord[]; meta: OpenApiKeysMeta }>('/api/open-api/keys'),
+
+  createOpenApiKey: (payload: {
+    name: string;
+    scopes: OpenApiScope[];
+    allowed_banks?: string[];
+    order_prefixes?: string[];
+    allowed_origins?: string[];
+    allow_sensitive?: boolean;
+  }) =>
+    requestJson<{ data: OpenApiKeyRecord; raw_key: string }>('/api/open-api/keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateOpenApiKey: (
+    id: number,
+    payload: Partial<{
+      name: string;
+      scopes: OpenApiScope[];
+      allowed_banks: string[];
+      order_prefixes: string[];
+      allowed_origins: string[];
+      allow_sensitive: boolean;
+      is_active: boolean;
+    }>,
+  ) =>
+    requestJson<{ data: OpenApiKeyRecord }>(`/api/open-api/keys/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteOpenApiKey: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/open-api/keys/${id}`, { method: 'DELETE' }),
+
+  testOpenApiKeyEvent: (id: number, payload?: { amount?: number; order_code?: string }) =>
+    requestJson<{ ok: boolean; delivered_sockets: number; event: Record<string, unknown> }>(
+      `/api/open-api/keys/${id}/test-event`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      },
+    ),
 
   listBankAccounts: () => requestJson<{ data: BankAccountRecord[] }>('/api/bank-accounts'),
 

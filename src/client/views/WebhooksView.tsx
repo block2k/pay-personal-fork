@@ -10,6 +10,7 @@ import {
   Webhook,
   Check,
   ChevronDown,
+  KeyRound,
 } from 'lucide-react';
 import type { WebhookDeliveryRecord, WebhookRule } from '../../shared/types';
 import { VIETQR_BANKS } from '../../shared/banks';
@@ -17,6 +18,7 @@ import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
 import { formatShortDateTime, StatusBadge } from './DashboardView';
+import { OpenApiPanel } from './OpenApiPanel';
 
 interface LiveTestOutcome {
   ok: boolean;
@@ -101,7 +103,7 @@ function AuthPill({ auth }: { auth: WebhookRule['auth_type'] }) {
 }
 
 export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }) {
-  const [subTab, setSubTab] = useState<'endpoints' | 'deliveries'>('endpoints');
+  const [subTab, setSubTab] = useState<'endpoints' | 'openapi' | 'deliveries'>('endpoints');
   const [rules, setRules] = useState<WebhookRule[]>([]);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRecord[]>([]);
   const [deliveryStatusFilter, setDeliveryStatusFilter] = useState('');
@@ -170,7 +172,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
 
   useEffect(() => {
     if (subTab === 'endpoints') void loadRules();
-    else void loadDeliveries();
+    else if (subTab === 'deliveries') void loadDeliveries();
   }, [subTab, loadRules, loadDeliveries, refreshTrigger]);
 
   const parsedPrefixesPreview = useMemo(
@@ -405,6 +407,17 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
             <button
               type="button"
               role="tab"
+              aria-selected={subTab === 'openapi'}
+              className={subTab === 'openapi' ? 'is-active' : ''}
+              onClick={() => setSubTab('openapi')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+            >
+              <KeyRound size={13} aria-hidden="true" />
+              <span>API Mở &amp; Realtime</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={subTab === 'deliveries'}
               className={subTab === 'deliveries' ? 'is-active' : ''}
               onClick={() => setSubTab('deliveries')}
@@ -412,14 +425,18 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
               Lịch sử gửi đi
             </button>
           </div>
-          <button type="button" className="btn btn-primary" onClick={openCreate}>
-            <Plus size={15} aria-hidden="true" />
-            <span>Thêm địa chỉ nhận đơn</span>
-          </button>
+          {subTab !== 'openapi' && (
+            <button type="button" className="btn btn-primary" onClick={openCreate}>
+              <Plus size={15} aria-hidden="true" />
+              <span>Thêm địa chỉ nhận đơn</span>
+            </button>
+          )}
         </div>
       </header>
 
-      {subTab === 'endpoints' ? (
+      {subTab === 'openapi' ? (
+        <OpenApiPanel refreshTrigger={refreshTrigger} />
+      ) : subTab === 'endpoints' ? (
         <section className="panel">
           {loading && !rules.length ? (
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
