@@ -120,6 +120,18 @@ import {
 } from './web-push';
 import { matchesImageMagicBytes, scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
 import { checkSystemVersion } from './updater';
+import { isTxVisibleToKey } from '../shared/open-api';
+import {
+  authenticateOpenApiKey,
+  createOpenApiKeyAdmin,
+  deleteOpenApiKeyAdmin,
+  extractOpenApiToken,
+  handleOpenApiV1Request,
+  listOpenApiKeysAdmin,
+  sendOpenApiTestEventAdmin,
+  updateOpenApiKeyAdmin,
+  type CachedApiKey,
+} from './open-api';
 
 export { RealtimeHub } from './realtime';
 
@@ -575,6 +587,37 @@ async function verifyApiKeyAuth(request: Request, env: Env): Promise<{ ok: boole
   return { ok: false, reason: 'Thiếu hoặc sai API Key (X-Api-Key / Authorization: Bearer)' };
 }
 
+async function verifySepayPullAuth(
+  request: Request,
+  env: Env,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<
+  | { ok: true; apiKey?: CachedApiKey }
+  | { ok: false; status: number; reason: string; extraHeaders?: Record<string, string> }
+> {
+  const extracted = extractOpenApiToken(request, false);
+  if (extracted.queryForbidden) {
+    return { ok: false, status: 401, reason: 'Không truyền API Key qua query string' };
+  }
+  if (extracted.token.startsWith('ppk_')) {
+    const res = await authenticateOpenApiKey(request, env, {
+      requiredScopes: ['transactions:read'],
+      waitUntil,
+      enforceTokenRateLimit,
+      recordTokenFailure,
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, reason: res.body.error, extraHeaders: res.headers };
+    }
+    return { ok: true, apiKey: res.key };
+  }
+  const legacy = await verifyApiKeyAuth(request, env);
+  if (!legacy.ok) {
+    return { ok: false, status: 401, reason: legacy.reason || 'Unauthorized' };
+  }
+  return { ok: true };
+}
+
 async function verifyStaffToken(
   request: Request,
   env: Env,
@@ -609,7 +652,7 @@ async function verifyStaffToken(
   };
 }
 
-function toSepayTransactionDto(tx: TransactionRecord) {
+function toSepayTransactionDto(tx: TransactionRecord, allowSensitive = true) {
   return {
     id: String(tx.id),
     bank_brand_name: tx.bank_name,
@@ -617,7 +660,10 @@ function toSepayTransactionDto(tx: TransactionRecord) {
     transaction_date: formatVietnamSqlDateTime(tx.transaction_date),
     amount_out: tx.transaction_type === 'debit' ? String(Math.round(tx.amount)) : '0',
     amount_in: tx.transaction_type === 'credit' ? String(Math.round(tx.amount)) : '0',
-    accumulated: tx.balance_after !== null && tx.balance_after !== undefined ? String(Math.round(tx.balance_after)) : '0',
+    accumulated:
+      allowSensitive && tx.balance_after !== null && tx.balance_after !== undefined
+        ? String(Math.round(tx.balance_after))
+        : '0',
     transaction_content: tx.description || '',
     reference_number: tx.reference_code || '',
     code: tx.order_id || null,
@@ -1222,6 +1268,22 @@ async function handleApiRequest(
     });
   }
 
+  // ─── Open API v1 & WebSocket Hibernation Stream (/api/v1/*) ─────────────
+  if (path.startsWith('/api/v1/')) {
+    let appTitle = env.APP_TITLE || 'Pay Personal';
+    if (method === 'GET' && path === '/api/v1/openapi.json') {
+      const settings = await getSettings(env.DB, env);
+      appTitle = settings.shop_name.trim() || appTitle;
+    }
+    return handleOpenApiV1Request(request, env, {
+      securityHeaders: SECURITY_HEADERS,
+      appTitle,
+      waitUntil,
+      enforceTokenRateLimit,
+      recordTokenFailure,
+    });
+  }
+
   // ─── SePay-Compatible Pull API (/api/sepay/* & /userapi/*) ───────────────
   if (
     method === 'GET' &&
@@ -1229,40 +1291,48 @@ async function handleApiRequest(
       path === '/userapi/transactions/list' ||
       path === '/userapi/v2/transactions')
   ) {
-    const auth = await verifyApiKeyAuth(request, env);
-    if (!auth.ok) return json({ status: 401, error: auth.reason || 'Unauthorized' }, 401);
+    const auth = await verifySepayPullAuth(request, env, waitUntil);
+    if (!auth.ok) return json({ status: auth.status, error: auth.reason }, auth.status, auth.extraHeaders);
     const sinceIdRaw = url.searchParams.get('since_id');
     const amtInRaw = url.searchParams.get('amount_in');
     const amtOutRaw = url.searchParams.get('amount_out');
-    const list = await listSepayApiTransactions(env.DB, {
+    const reqLimit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+    const fetchLimit = auth.apiKey ? Math.min(200, Math.max(reqLimit, reqLimit * 4)) : reqLimit;
+    const rawList = await listSepayApiTransactions(env.DB, {
       account_number: url.searchParams.get('account_number') || undefined,
       transaction_date_min: url.searchParams.get('transaction_date_min') || undefined,
       transaction_date_max: url.searchParams.get('transaction_date_max') || undefined,
       since_id: sinceIdRaw ? Number(sinceIdRaw) : undefined,
-      limit: Number(url.searchParams.get('limit') || 50),
+      limit: fetchLimit,
       reference_number: url.searchParams.get('reference_number') || undefined,
       amount_in: amtInRaw ? Number(amtInRaw) : undefined,
       amount_out: amtOutRaw ? Number(amtOutRaw) : undefined,
     });
+    const list = auth.apiKey
+      ? rawList.filter((tx) => isTxVisibleToKey(tx, auth.apiKey!)).slice(0, reqLimit)
+      : rawList;
+    const allowSensitive = auth.apiKey ? auth.apiKey.allow_sensitive : true;
     return json({
       status: 200,
       error: null,
       messages: { success: true },
-      transactions: list.map(toSepayTransactionDto),
+      transactions: list.map((tx) => toSepayTransactionDto(tx, allowSensitive)),
     });
   }
 
   const sepayDetailMatch = path.match(/^\/(?:api\/sepay|userapi)\/transactions\/details\/(\d+)$/);
   if (method === 'GET' && sepayDetailMatch) {
-    const auth = await verifyApiKeyAuth(request, env);
-    if (!auth.ok) return json({ status: 401, error: auth.reason || 'Unauthorized' }, 401);
+    const auth = await verifySepayPullAuth(request, env, waitUntil);
+    if (!auth.ok) return json({ status: auth.status, error: auth.reason }, auth.status, auth.extraHeaders);
     const tx = await getTransactionDetail(env.DB, Number(sepayDetailMatch[1]));
-    if (!tx) return json({ status: 404, error: 'Transaction not found' }, 404);
+    if (!tx || (auth.apiKey && !isTxVisibleToKey(tx, auth.apiKey))) {
+      return json({ status: 404, error: 'Transaction not found' }, 404);
+    }
     return json({
       status: 200,
       error: null,
       messages: { success: true },
-      transaction: toSepayTransactionDto(tx),
+      transaction: toSepayTransactionDto(tx, auth.apiKey ? auth.apiKey.allow_sensitive : true),
     });
   }
 
@@ -1270,9 +1340,13 @@ async function handleApiRequest(
     method === 'GET' &&
     (path === '/api/sepay/bankaccounts/list' || path === '/userapi/bankaccounts/list')
   ) {
-    const auth = await verifyApiKeyAuth(request, env);
-    if (!auth.ok) return json({ status: 401, error: auth.reason || 'Unauthorized' }, 401);
-    const accounts = await listBankAccounts(env.DB);
+    const auth = await verifySepayPullAuth(request, env, waitUntil);
+    if (!auth.ok) return json({ status: auth.status, error: auth.reason }, auth.status, auth.extraHeaders);
+    const allAccounts = await listBankAccounts(env.DB);
+    const accounts =
+      auth.apiKey && auth.apiKey.allowed_banks.length > 0
+        ? allAccounts.filter((a) => auth.apiKey!.allowed_banks.includes(a.bank_code.trim().toUpperCase()))
+        : allAccounts;
     return json({
       status: 200,
       error: null,
@@ -2693,6 +2767,54 @@ async function handleVisionVerifyReceipt(params: {
       return json({ error: 'Không tìm thấy OAuth Client' }, 404);
     }
     return json({ ok: true });
+  }
+
+  // ─── Admin Open API Keys Management (/api/open-api/*) ───────────────────
+  if (path === '/api/open-api/keys') {
+    if (method === 'GET') {
+      return json(await listOpenApiKeysAdmin(env, url.origin));
+    }
+    if (method === 'POST') {
+      if (!isSameOriginMutation(request, url.origin)) {
+        return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+      }
+      const body = await readJsonBody<Record<string, unknown>>(request);
+      try {
+        return json(await createOpenApiKeyAdmin(env, body), 201);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'Không thể tạo API Key' }, 400);
+      }
+    }
+  }
+
+  const openApiKeyMatch = path.match(/^\/api\/open-api\/keys\/(\d+)(?:\/(test-event))?$/);
+  if (openApiKeyMatch) {
+    const keyId = Number(openApiKeyMatch[1]);
+    const action = openApiKeyMatch[2];
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    if (method === 'PATCH' && !action) {
+      const body = await readJsonBody<Record<string, unknown>>(request);
+      try {
+        const updated = await updateOpenApiKeyAdmin(env, keyId, body);
+        if (!updated) return json({ error: 'Không tìm thấy API Key' }, 404);
+        return json({ data: updated });
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'Cấu hình API Key không hợp lệ' }, 400);
+      }
+    }
+    if (method === 'DELETE' && !action) {
+      const deleted = await deleteOpenApiKeyAdmin(env, keyId);
+      if (!deleted) return json({ error: 'Không tìm thấy API Key' }, 404);
+      return json({ ok: true });
+    }
+    if (method === 'POST' && action === 'test-event') {
+      const body = await readJsonBody<Record<string, unknown>>(request);
+      const res = await sendOpenApiTestEventAdmin(env, keyId, body);
+      if (!res) return json({ error: 'Không tìm thấy API Key' }, 404);
+      return json(res);
+    }
   }
 
   return json({ error: 'API endpoint không tồn tại' }, 404);
