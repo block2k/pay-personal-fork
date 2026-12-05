@@ -35,6 +35,30 @@ interface StoredPushRow {
 
 const VAPID_PUBLIC_SETTING_KEY = 'vapid_public_key';
 const VAPID_PRIVATE_SETTING_KEY = 'vapid_private_jwk';
+const MAX_SUBS_PER_ROLE = 10;
+const NEUTRAL_VAPID_SUBJECT = 'mailto:webpush@pay-personal.app';
+
+const ALLOWED_PUSH_EXACT_HOSTS = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'web.push.apple.com',
+]);
+
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  '.fcm.googleapis.com',
+  '.push.googleapis.com',
+  '.push.services.mozilla.com',
+  '.push.apple.com',
+  '.notify.windows.com',
+];
+
+export function isAllowedWebPushHost(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!clean) return false;
+  if (ALLOWED_PUSH_EXACT_HOSTS.has(clean)) return true;
+  return ALLOWED_PUSH_HOST_SUFFIXES.some((suffix) => clean.endsWith(suffix) && clean.length > suffix.length);
+}
 
 function base64UrlEncode(bytes: Uint8Array): string {
   let bin = '';
@@ -134,6 +158,9 @@ export function validatePushSubscriptionInput(
     throw new Error('Endpoint Web Push không hợp lệ');
   }
   const parsedUrl = assertAllowedWebhookUrl(endpointRaw, allowLocal);
+  if (!allowLocal && !isAllowedWebPushHost(parsedUrl.hostname)) {
+    throw new Error('Máy chủ Web Push không nằm trong danh sách nhà cung cấp trình duyệt hợp lệ');
+  }
 
   const p256dhRaw = typeof input.keys?.p256dh === 'string' ? input.keys.p256dh.trim() : '';
   const authRaw = typeof input.keys?.auth === 'string' ? input.keys.auth.trim() : '';
@@ -166,6 +193,14 @@ export async function upsertPushSubscription(
   },
 ): Promise<void> {
   await ensureSchema(db);
+  const existing = await db
+    .prepare('SELECT role FROM push_subscriptions WHERE endpoint = ? LIMIT 1')
+    .bind(params.subscription.endpoint)
+    .first<{ role: string }>();
+  if (existing && existing.role !== params.role) {
+    throw new Error('Endpoint Web Push đã gắn với vai trò khác');
+  }
+
   const nowIso = new Date().toISOString();
   await db
     .prepare(
@@ -190,6 +225,20 @@ export async function upsertPushSubscription(
       nowIso,
       nowIso,
     )
+    .run();
+
+  await db
+    .prepare(
+      `DELETE FROM push_subscriptions
+       WHERE role = ?
+         AND id NOT IN (
+           SELECT id FROM push_subscriptions
+           WHERE role = ?
+           ORDER BY last_used_at DESC, id DESC
+           LIMIT ?
+         )`,
+    )
+    .bind(params.role, params.role, MAX_SUBS_PER_ROLE)
     .run();
 }
 
@@ -344,6 +393,9 @@ async function sendToSubscriptionRow(
 ): Promise<'sent' | 'gone' | 'failed'> {
   try {
     const parsedUrl = assertAllowedWebhookUrl(row.endpoint, allowLocal);
+    if (!allowLocal && !isAllowedWebPushHost(parsedUrl.hostname)) {
+      return 'failed';
+    }
     const uaPublic = base64UrlDecode(row.p256dh);
     const authSecret = base64UrlDecode(row.auth);
     const plaintext = new TextEncoder().encode(JSON.stringify(payload));
@@ -410,10 +462,20 @@ export async function dispatchTransactionWebPush(
   allowLocal = false,
 ): Promise<{ sent: number; removed: number }> {
   await ensureSchema(db);
-  const { results } = await db
-    .prepare('SELECT id, endpoint, p256dh, auth, role, session_id FROM push_subscriptions ORDER BY id DESC LIMIT 100')
-    .all<StoredPushRow>();
-  if (results.length === 0) return { sent: 0, removed: 0 };
+  const [adminRowsRes, staffRowsRes] = await db.batch([
+    db
+      .prepare(
+        "SELECT id, endpoint, p256dh, auth, role, session_id FROM push_subscriptions WHERE role = 'admin' ORDER BY last_used_at DESC, id DESC LIMIT ?",
+      )
+      .bind(MAX_SUBS_PER_ROLE),
+    db
+      .prepare(
+        "SELECT id, endpoint, p256dh, auth, role, session_id FROM push_subscriptions WHERE role = 'staff' ORDER BY last_used_at DESC, id DESC LIMIT ?",
+      )
+      .bind(MAX_SUBS_PER_ROLE),
+  ]);
+  const adminRows = (adminRowsRes.results || []) as StoredPushRow[];
+  const staffRows = (staffRowsRes.results || []) as StoredPushRow[];
 
   const allowedBanksUpper = settings.staff_allowed_banks.map((b) => b.trim().toUpperCase()).filter(Boolean);
   const staffBankAllowed =
@@ -421,14 +483,10 @@ export async function dispatchTransactionWebPush(
     tx.transaction_type === 'credit' &&
     (allowedBanksUpper.length === 0 || allowedBanksUpper.includes((tx.bank_code || '').toUpperCase()));
 
-  const targets = results.filter((row) => (row.role === 'staff' ? staffBankAllowed : true));
+  const targets = staffBankAllowed ? [...adminRows, ...staffRows] : adminRows;
   if (targets.length === 0) return { sent: 0, removed: 0 };
 
   const vapid = await getOrCreateVapidKeys(db);
-  const subjectEmail =
-    settings.inbound_email_address && settings.inbound_email_address.includes('@')
-      ? `mailto:${settings.inbound_email_address.trim()}`
-      : 'mailto:admin@pay-personal.local';
 
   let sent = 0;
   let removed = 0;
@@ -439,7 +497,7 @@ export async function dispatchTransactionWebPush(
           ? `/staff/${encodeURIComponent(settings.staff_viewer_token)}`
           : '/#transactions';
       const payload = buildLockScreenPushPayload(tx, targetUrl);
-      const outcome = await sendToSubscriptionRow(db, row, payload, vapid, subjectEmail, allowLocal);
+      const outcome = await sendToSubscriptionRow(db, row, payload, vapid, NEUTRAL_VAPID_SUBJECT, allowLocal);
       if (outcome === 'sent') sent += 1;
       else if (outcome === 'gone') removed += 1;
     }),
@@ -454,15 +512,14 @@ export async function sendTestWebPush(
 ): Promise<{ total: number; sent: number; removed: number }> {
   await ensureSchema(db);
   const { results } = await db
-    .prepare("SELECT id, endpoint, p256dh, auth, role, session_id FROM push_subscriptions WHERE role = 'admin' ORDER BY id DESC LIMIT 50")
+    .prepare(
+      "SELECT id, endpoint, p256dh, auth, role, session_id FROM push_subscriptions WHERE role = 'admin' ORDER BY last_used_at DESC, id DESC LIMIT ?",
+    )
+    .bind(MAX_SUBS_PER_ROLE)
     .all<StoredPushRow>();
   if (results.length === 0) return { total: 0, sent: 0, removed: 0 };
 
   const vapid = await getOrCreateVapidKeys(db);
-  const subjectEmail =
-    settings.inbound_email_address && settings.inbound_email_address.includes('@')
-      ? `mailto:${settings.inbound_email_address.trim()}`
-      : 'mailto:admin@pay-personal.local';
 
   const payload: PushNotificationPayload = {
     title: `+150.000 đ · ${settings.shop_name.trim() || 'Pay Personal'}`,
@@ -475,7 +532,7 @@ export async function sendTestWebPush(
   let removed = 0;
   await Promise.allSettled(
     results.map(async (row) => {
-      const outcome = await sendToSubscriptionRow(db, row, payload, vapid, subjectEmail, allowLocal);
+      const outcome = await sendToSubscriptionRow(db, row, payload, vapid, NEUTRAL_VAPID_SUBJECT, allowLocal);
       if (outcome === 'sent') sent += 1;
       else if (outcome === 'gone') removed += 1;
     }),

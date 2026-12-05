@@ -319,6 +319,21 @@ interface LedgerCandidateRow {
   transaction_date: string;
 }
 
+function containsExactOrderToken(text: string, code: string): boolean {
+  const clean = code.trim().toUpperCase();
+  if (!clean) return false;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^A-Z0-9])${escaped}([^A-Z0-9]|$)`, 'i').test(text);
+}
+
+function isGenericTransferContent(text: string): boolean {
+  const cleaned = text
+    .toUpperCase()
+    .replace(/\b(?:CHUYEN\s+TIEN|CHUYEN\s+KHOAN|THANH\s+TOAN|TRA\s+TIEN|CK|QR|VIETQR|NOI\s+DUNG|NGUYEN\s+VAN\s+[A-Z]|KHACH\s+HANG|DON\s+HANG|GIAO\s+DICH|IBFT|NAPAS)\b/g, ' ')
+    .replace(/[^A-Z0-9]/g, '');
+  return cleaned.length < 8;
+}
+
 function pickBestMatchingTransaction(
   rows: LedgerCandidateRow[],
   params: {
@@ -331,12 +346,28 @@ function pickBestMatchingTransaction(
     transferContent: string | null;
   },
 ): LedgerCandidateRow | null {
+  const roundedExpectedAmt =
+    params.expectedAmount && params.expectedAmount > 0 ? Math.round(params.expectedAmount) : null;
+  if (
+    roundedExpectedAmt !== null &&
+    params.extractedAmount !== null &&
+    params.extractedAmount > 0 &&
+    params.extractedAmount !== roundedExpectedAmt
+  ) {
+    return null;
+  }
+  if (
+    params.expectedOrderId &&
+    params.extractedOrderId &&
+    params.extractedOrderId !== params.expectedOrderId
+  ) {
+    return null;
+  }
+
   const targetAmount =
     params.extractedAmount && params.extractedAmount > 0
       ? params.extractedAmount
-      : params.expectedAmount && params.expectedAmount > 0
-        ? Math.round(params.expectedAmount)
-        : null;
+      : roundedExpectedAmt;
   const targetBank = (findBank(params.account.bank_code)?.code || params.account.bank_code).toUpperCase();
   const targetAcc = normalizeAccountNumber(params.account.account_number);
   const normRef = (params.referenceCode || '').trim().toUpperCase();
@@ -350,29 +381,50 @@ function pickBestMatchingTransaction(
     if (rowBank !== targetBank || rowAcc !== targetAcc) continue;
     if (targetAmount !== null && Math.round(row.amount) !== targetAmount) continue;
 
-    let score = targetAmount !== null ? 10 : 0;
     const rowRef = (row.reference_code || '').trim().toUpperCase();
     const rowOrder = (row.order_id || '').trim().toUpperCase();
     const rowDesc = (row.description || '').trim().toUpperCase();
 
-    if (normRef && rowRef && normRef === rowRef) {
+    if (
+      params.expectedOrderId &&
+      rowOrder !== params.expectedOrderId &&
+      !containsExactOrderToken(rowDesc, params.expectedOrderId)
+    ) {
+      continue;
+    }
+
+    let score = targetAmount !== null ? 10 : 0;
+
+    if (normRef.length >= 4 && rowRef && normRef === rowRef) {
       score += 40;
     }
-    if (params.extractedOrderId && (rowOrder === params.extractedOrderId || rowDesc.includes(params.extractedOrderId))) {
+    if (
+      params.extractedOrderId &&
+      (rowOrder === params.extractedOrderId || containsExactOrderToken(rowDesc, params.extractedOrderId))
+    ) {
       score += 30;
     }
-    if (params.expectedOrderId && (rowOrder === params.expectedOrderId || rowDesc.includes(params.expectedOrderId))) {
+    if (
+      params.expectedOrderId &&
+      (rowOrder === params.expectedOrderId || containsExactOrderToken(rowDesc, params.expectedOrderId))
+    ) {
       score += 30;
-    }
-    if (normContent && normContent.length >= 6 && rowDesc && (rowDesc.includes(normContent) || normContent.includes(rowDesc))) {
-      score += 20;
     }
 
     const rowTimeMs = Date.parse(row.transaction_date);
-    const within48h = Number.isFinite(rowTimeMs) ? Math.abs(nowMs - rowTimeMs) <= 48 * 3600 * 1000 : true;
+    const within30m = Number.isFinite(rowTimeMs) && Math.abs(nowMs - rowTimeMs) <= 30 * 60 * 1000;
+    if (
+      !isGenericTransferContent(normContent) &&
+      normContent.length >= 10 &&
+      rowDesc &&
+      within30m &&
+      (rowDesc.includes(normContent) || normContent.includes(rowDesc))
+    ) {
+      score += 25;
+    }
 
-    // Require strong secondary signal (ref / order / content) or exact amount within 48h
-    if (score >= 30 || (score >= 10 && within48h && !normRef && !params.extractedOrderId && !params.expectedOrderId)) {
+    // Never match on bare amount alone; require exact amount (10) + >= 1 strong unique identifier (>= 25).
+    if (score >= 35) {
       if (!best || score > best.score) {
         best = { row, score };
       }

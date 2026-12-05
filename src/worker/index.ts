@@ -28,6 +28,7 @@ import {
   cancelPaymentLink,
   checkLoginRateLimit,
   clearLoginFailures,
+  consumeActionRateLimit,
   createAdminSessionRecord,
   createManualMcpOauthClient,
   createPaymentLink,
@@ -1447,6 +1448,14 @@ async function handleApiRequest(
     }>(request, 16 * 1024);
 
     if (path === '/api/push/subscribe') {
+      const subRate = await consumeActionRateLimit(env.DB, `push_sub:${actorRole}:${getClientIp(request)}`, 15, 60);
+      if (!subRate.allowed) {
+        return json(
+          { error: `Thao tác đăng ký Web Push quá nhanh. Thử lại sau ${subRate.retryAfterSec} giây.` },
+          429,
+          { 'Retry-After': String(subRate.retryAfterSec) },
+        );
+      }
       try {
         const subscription = validatePushSubscriptionInput(
           body,
@@ -1514,7 +1523,7 @@ async function handleVisionVerifyReceipt(params: {
     if (!staff.ok) {
       return json({ error: 'Token thu ngân không hợp lệ hoặc cổng nhân viên đang tắt' }, 401);
     }
-    const visRate = await checkLoginRateLimit(env.DB, `vis:${getClientIp(request)}`);
+    const visRate = await consumeActionRateLimit(env.DB, `vis:${getClientIp(request)}`, 12, 60);
     if (!visRate.allowed) {
       return json(
         { error: `Quá nhiều yêu cầu kiểm tra ảnh. Thử lại sau ${visRate.retryAfterSec} giây.` },

@@ -2782,60 +2782,32 @@ async function dispatchSingleRpc(
   }
 }
 
-export async function handleMcpRequest(
+const MAX_MCP_VISION_BYTES = Math.floor(2.2 * 1024 * 1024);
+
+async function authenticateMcpCaller(
   request: Request,
   env: Env,
-  ctx: ExecutionContext | undefined,
   isSameOriginAdmin: boolean,
-): Promise<Response> {
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<
+  | { ok: true; settings: AppSettings; isOauthToken: boolean; tokenAllowsWrite: boolean }
+  | { ok: false; response: Response }
+> {
   const url = new URL(request.url);
-  const method = request.method.toUpperCase();
-  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
-
-  if (method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: mcpCorsHeaders() });
-  }
-
-  if (method === 'DELETE') {
-    return mcpJson({ ok: true });
-  }
-
-  if (method === 'GET') {
-    const accept = (request.headers.get('accept') || '').toLowerCase();
-    if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
-      return mcpJson(
-        { error: 'This stateless MCP endpoint accepts JSON-RPC via POST requests.' },
-        405,
-        { Allow: 'GET, POST, DELETE, OPTIONS' },
-      );
-    }
-    return mcpJson({
-      service: 'pay-personal-mcp',
-      protocol: 'MCP Streamable HTTP (JSON-RPC 2.0)',
-      versions: SUPPORTED_MCP_VERSIONS,
-      endpoint: `${url.origin}/mcp`,
-      auth: 'Authorization: Bearer <mcp_api_key>',
-      tools_count: MCP_TOOLS.length,
-      resources_count: MCP_RESOURCES.length,
-      prompts_count: MCP_PROMPTS.length,
-    });
-  }
-
-  if (method !== 'POST') {
-    return mcpJson({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, POST, DELETE, OPTIONS' });
-  }
-
   await ensureSchema(env.DB);
   const clientIp = request.headers.get('cf-connecting-ip')?.trim() || 'local';
   const rateKey = `tok:${clientIp}`;
   if (!isSameOriginAdmin) {
     const rate = await checkLoginRateLimit(env.DB, rateKey);
     if (!rate.allowed) {
-      return mcpJson(
-        rpcErr(null, -32029, `Quá nhiều yêu cầu sai khoá xác thực. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`),
-        429,
-        { 'Retry-After': String(rate.retryAfterSec) },
-      );
+      return {
+        ok: false,
+        response: mcpJson(
+          rpcErr(null, -32029, `Quá nhiều yêu cầu sai khoá xác thực. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`),
+          429,
+          { 'Retry-After': String(rate.retryAfterSec) },
+        ),
+      };
     }
   }
 
@@ -2905,36 +2877,106 @@ export async function handleMcpRequest(
 
   if (keyMatched) {
     if (!settings.mcp_enabled) {
-      return mcpJson(rpcErr(null, -32003, 'Cổng MCP đang tạm tắt trong cài đặt'), 403);
+      return {
+        ok: false,
+        response: mcpJson(rpcErr(null, -32003, 'Cổng MCP đang tạm tắt trong cài đặt'), 403),
+      };
     }
   } else if (!isSameOriginAdmin) {
     await recordLoginFailure(env.DB, rateKey);
-    return mcpJson(
-      rpcErr(null, -32001, 'Unauthorized: Thiếu hoặc sai MCP API Key / OAuth Bearer Token'),
-      401,
-      {
-        'WWW-Authenticate': `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource", scope="mcp:read mcp:write"`,
-      },
-    );
+    return {
+      ok: false,
+      response: mcpJson(
+        rpcErr(null, -32001, 'Unauthorized: Thiếu hoặc sai MCP API Key / OAuth Bearer Token'),
+        401,
+        {
+          'WWW-Authenticate': `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource", scope="mcp:read mcp:write"`,
+        },
+      ),
+    };
   }
 
+  return { ok: true, settings, isOauthToken, tokenAllowsWrite };
+}
+
+export async function handleMcpRequest(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  isSameOriginAdmin: boolean,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: mcpCorsHeaders() });
+  }
+
+  if (method === 'DELETE') {
+    return mcpJson({ ok: true });
+  }
+
+  if (method === 'GET') {
+    const accept = (request.headers.get('accept') || '').toLowerCase();
+    if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
+      return mcpJson(
+        { error: 'This stateless MCP endpoint accepts JSON-RPC via POST requests.' },
+        405,
+        { Allow: 'GET, POST, DELETE, OPTIONS' },
+      );
+    }
+    return mcpJson({
+      service: 'pay-personal-mcp',
+      protocol: 'MCP Streamable HTTP (JSON-RPC 2.0)',
+      versions: SUPPORTED_MCP_VERSIONS,
+      endpoint: `${url.origin}/mcp`,
+      auth: 'Authorization: Bearer <mcp_api_key>',
+      tools_count: MCP_TOOLS.length,
+      resources_count: MCP_RESOURCES.length,
+      prompts_count: MCP_PROMPTS.length,
+    });
+  }
+
+  if (method !== 'POST') {
+    return mcpJson({ error: 'Method Not Allowed' }, 405, { Allow: 'GET, POST, DELETE, OPTIONS' });
+  }
+
+  const caller = await authenticateMcpCaller(request, env, isSameOriginAdmin, waitUntil);
+  if (!caller.ok) {
+    return caller.response;
+  }
+  const { settings, isOauthToken, tokenAllowsWrite } = caller;
   const effectiveAllowWrite = settings.mcp_allow_write && (isOauthToken ? tokenAllowsWrite : true);
 
   const declaredLen = Number(request.headers.get('content-length') || 0);
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_BYTES) {
-    return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn 256KB'), 413);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_VISION_BYTES) {
+    return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn tối đa'), 413);
   }
 
   let parsedBody: unknown;
+  let bodyByteLength = 0;
   try {
     const rawBuf = await request.arrayBuffer();
-    if (rawBuf.byteLength > MAX_MCP_BYTES) {
-      return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn 256KB'), 413);
+    bodyByteLength = rawBuf.byteLength;
+    if (bodyByteLength > MAX_MCP_VISION_BYTES) {
+      return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn tối đa'), 413);
     }
     const raw = new TextDecoder().decode(rawBuf);
     parsedBody = raw.trim() ? JSON.parse(raw) : {};
   } catch {
     return mcpJson(rpcErr(null, -32700, 'Parse error: JSON không hợp lệ'), 400);
+  }
+
+  const isVisionToolCall =
+    !Array.isArray(parsedBody) &&
+    Boolean(parsedBody) &&
+    typeof parsedBody === 'object' &&
+    (parsedBody as { method?: unknown }).method === 'tools/call' &&
+    (parsedBody as { params?: { name?: unknown } }).params?.name === 'verify_transfer_receipt';
+
+  if (bodyByteLength > MAX_MCP_BYTES && !isVisionToolCall) {
+    return mcpJson(rpcErr(null, -32600, 'Payload vượt quá giới hạn 256KB'), 413);
   }
 
   const sessionId = request.headers.get('mcp-session-id')?.trim() || crypto.randomUUID();
@@ -3134,16 +3176,36 @@ export async function handleGptActionRequest(
     return mcpJson({ ok: false, error: `Unknown GPT action tool: ${cleanToolName}` }, 404);
   }
 
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+  const authCheck = await authenticateMcpCaller(request, env, isSameOriginAdmin, waitUntil);
+  if (!authCheck.ok) {
+    const errRes = authCheck.response;
+    const extraHeaders: Record<string, string> = {};
+    for (const h of ['www-authenticate', 'retry-after']) {
+      const v = errRes.headers.get(h);
+      if (v) extraHeaders[h] = v;
+    }
+    let errMsg = `HTTP ${errRes.status}`;
+    try {
+      const j = (await errRes.json()) as { error?: { message?: string } };
+      if (j?.error?.message) errMsg = j.error.message;
+    } catch {
+      // ignore
+    }
+    return mcpJson({ ok: false, error: errMsg }, errRes.status, extraHeaders);
+  }
+
+  const byteCap = cleanToolName === 'verify_transfer_receipt' ? MAX_MCP_VISION_BYTES : MAX_MCP_BYTES;
   const declaredLen = Number(request.headers.get('content-length') || 0);
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_BYTES) {
-    return mcpJson({ ok: false, error: 'Payload vượt quá giới hạn 256KB' }, 413);
+  if (Number.isFinite(declaredLen) && declaredLen > byteCap) {
+    return mcpJson({ ok: false, error: 'Payload vượt quá giới hạn cho phép' }, 413);
   }
 
   let args: Record<string, unknown> = {};
   try {
     const rawBuf = await request.arrayBuffer();
-    if (rawBuf.byteLength > MAX_MCP_BYTES) {
-      return mcpJson({ ok: false, error: 'Payload vượt quá giới hạn 256KB' }, 413);
+    if (rawBuf.byteLength > byteCap) {
+      return mcpJson({ ok: false, error: 'Payload vượt quá giới hạn cho phép' }, 413);
     }
     const raw = new TextDecoder().decode(rawBuf);
     if (raw.trim()) {

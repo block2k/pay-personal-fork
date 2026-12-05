@@ -387,6 +387,45 @@ export async function clearLoginFailures(db: D1Database, ip: string): Promise<vo
   await db.prepare('DELETE FROM auth_rate_limits WHERE ip = ?').bind(ip).run();
 }
 
+/**
+ * Atomic fixed-window request counter using `auth_rate_limits` for non-login sensitive endpoints
+ * (e.g., AI Vision quota or push subscription churn protection).
+ */
+export async function consumeActionRateLimit(
+  db: D1Database,
+  bucketKey: string,
+  maxCount: number,
+  windowSec: number,
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  await ensureSchema(db);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const row = await db
+    .prepare(
+      `INSERT INTO auth_rate_limits (ip, fail_count, window_start)
+       VALUES (?, 1, ?)
+       ON CONFLICT(ip) DO UPDATE SET
+         fail_count = CASE
+           WHEN excluded.window_start - auth_rate_limits.window_start >= ? THEN 1
+           ELSE auth_rate_limits.fail_count + 1
+         END,
+         window_start = CASE
+           WHEN excluded.window_start - auth_rate_limits.window_start >= ? THEN excluded.window_start
+           ELSE auth_rate_limits.window_start
+         END
+       RETURNING fail_count, window_start`,
+    )
+    .bind(bucketKey, nowSec, windowSec, windowSec)
+    .first<{ fail_count: number; window_start: number }>();
+
+  const count = Number(row?.fail_count || 1);
+  const windowStart = Number(row?.window_start || nowSec);
+  if (count > maxCount) {
+    const elapsed = Math.max(0, nowSec - windowStart);
+    return { allowed: false, retryAfterSec: Math.max(1, windowSec - elapsed) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 export async function ensureSchema(db: D1Database): Promise<void> {
   const dbKey = db as unknown as object;
   if (initializedDbs.has(dbKey)) return;
