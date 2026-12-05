@@ -1426,7 +1426,69 @@ async function executeMcpTool(
         const code = typeof args.order_code === 'string' ? args.order_code : '';
         const expected = typeof args.expected_amount === 'number' ? args.expected_amount : undefined;
         const report = await resolveOrderPaymentCheck(env.DB, code, expected);
-        return { result: toolOk(report) };
+
+        let bank: ReturnType<typeof findBank>;
+        let accNumber = '';
+        let accHolder = '';
+        if (report.payment_link) {
+          bank = findBank(report.payment_link.bank_code);
+          accNumber = normalizeAccountNumber(report.payment_link.account_number);
+          accHolder = report.payment_link.account_holder;
+        } else {
+          const defAcc = getDefaultBankAccount(await listBankAccounts(env.DB));
+          if (defAcc) {
+            bank = findBank(defAcc.bank_code);
+            accNumber = normalizeAccountNumber(defAcc.account_number);
+            accHolder = defAcc.account_holder;
+          }
+        }
+
+        const checkoutMeta = report.payment_link ? { checkout_url: `${origin}/pay/${report.payment_link.slug}` } : {};
+        if (bank && accNumber) {
+          const qrAmount =
+            report.status === 'underpaid' && report.remaining_amount > 0
+              ? report.remaining_amount
+              : report.expected_amount > 0
+                ? report.expected_amount
+                : 0;
+          const emvPayload = generateVietQRPayload({
+            bin: bank.bin,
+            accountNumber: accNumber,
+            amount: qrAmount > 0 ? qrAmount : undefined,
+            addInfo: report.order_code || undefined,
+          });
+          const pngBytes = renderVietQrPng({
+            payload: emvPayload,
+            template: 'sepay',
+            bankCode: bank.code,
+            bankShortName: bank.shortName,
+            accountNumber: accNumber,
+            accountHolder: accHolder,
+            amount: qrAmount > 0 ? qrAmount : undefined,
+            addInfo: report.order_code || undefined,
+            shopName: settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
+          });
+          const imgParams = new URLSearchParams({ bank: bank.code, acc: accNumber, template: 'sepay' });
+          if (qrAmount > 0) imgParams.set('amount', String(qrAmount));
+          if (report.order_code) imgParams.set('des', report.order_code);
+
+          return {
+            result: toolOk({
+              ...report,
+              bank_code: bank.code,
+              bank_name: bank.shortName,
+              account_number: accNumber,
+              account_holder: accHolder,
+              qr_amount: qrAmount,
+              qr_png_url: `${origin}/img?${imgParams.toString()}`,
+              qr_png_data_url: `data:image/png;base64,${bytesToBase64(pngBytes)}`,
+              amount_in_words: report.expected_amount > 0 ? amountToVietnameseWords(report.expected_amount) : null,
+              ...checkoutMeta,
+            }),
+          };
+        }
+
+        return { result: toolOk({ ...report, ...checkoutMeta }) };
       }
 
       case 'list_bank_accounts': {
@@ -1475,10 +1537,11 @@ async function executeMcpTool(
         if (amountNum > 0) qrSvgParams.set('amount', String(amountNum));
         if (content) qrSvgParams.set('des', content);
 
+        const badgeText = typeof args.badge === 'string' && args.badge.trim() ? args.badge.trim().slice(0, 24) : undefined;
         const imgParams = new URLSearchParams({ bank: bank.code, acc: accNumber, template });
         if (amountNum > 0) imgParams.set('amount', String(amountNum));
         if (content) imgParams.set('des', content);
-        if (typeof args.badge === 'string' && args.badge.trim()) imgParams.set('badge', args.badge.trim().slice(0, 24));
+        if (badgeText) imgParams.set('badge', badgeText);
         if (typeof args.dither === 'string' && args.dither.trim()) imgParams.set('dither', normalizeDitherMethod(args.dither));
         if (typeof args.contrast === 'number' && Number.isFinite(args.contrast)) {
           imgParams.set('contrast', String(Math.max(0.2, Math.min(3.0, args.contrast))));
@@ -1507,7 +1570,7 @@ async function executeMcpTool(
           amount: amountNum > 0 ? amountNum : undefined,
           addInfo: content || undefined,
           shopName: settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal',
-          badge: typeof args.badge === 'string' && args.badge.trim() ? args.badge.trim().slice(0, 24) : undefined,
+          badge: badgeText,
           dither: typeof args.dither === 'string' && args.dither.trim() ? normalizeDitherMethod(args.dither) : undefined,
           contrast:
             typeof args.contrast === 'number' && Number.isFinite(args.contrast)
@@ -1537,6 +1600,7 @@ async function executeMcpTool(
             amount_in_words: amountNum > 0 ? amountToVietnameseWords(amountNum) : null,
             content,
             template,
+            ...(badgeText ? { badge: badgeText } : {}),
             emv_payload: emvPayload,
             qr_png_url: `${origin}/img?${imgParams.toString()}`,
             qr_png_data_url: `data:image/png;base64,${bytesToBase64(pngBytes)}`,

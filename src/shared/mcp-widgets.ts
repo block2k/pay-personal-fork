@@ -321,9 +321,14 @@ function buildBridgeScript(appName: string): string {
       return;
     }
     if (msg.method === 'ui/notifications/tool-result') {
-      var payload = extractStructured(msg.params);
+      var rawRes = msg.params;
+      var isErr = !!(rawRes && (rawRes.isError || (rawRes.result && rawRes.result.isError)));
+      var payload = isErr
+        ? { ok: false, error: extractErrorText(rawRes && rawRes.result ? rawRes.result : rawRes), __isError: true }
+        : extractStructured(rawRes);
       if (payload) {
-        listeners.result.forEach(function (fn) { try { fn(payload, msg.params); } catch (e) {} });
+        if (payload.ok === false && typeof payload.error === 'string') payload.__isError = true;
+        listeners.result.forEach(function (fn) { try { fn(payload, rawRes); } catch (e) {} });
       }
     }
   });
@@ -407,8 +412,17 @@ function buildBridgeScript(appName: string): string {
         var v = props[k];
         if (v === undefined || v === null) return;
         if (k === 'text') node.textContent = String(v);
+        else if (k === 'id') { node.id = String(v); node.setAttribute('id', String(v)); }
         else if (k === 'className') node.className = String(v);
-        else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+        else if (k === 'style' && typeof v === 'object') {
+          Object.keys(v).forEach(function (sk) {
+            if (sk.indexOf('--') === 0 && typeof node.style.setProperty === 'function') {
+              node.style.setProperty(sk, String(v[sk]));
+            } else {
+              node.style[sk] = v[sk];
+            }
+          });
+        }
         else if (k === 'dataset' && typeof v === 'object') {
           Object.keys(v).forEach(function (dk) { node.dataset[dk] = String(v[dk]); });
         } else if (k.indexOf('on') === 0 && typeof v === 'function') {
@@ -475,6 +489,18 @@ function buildBridgeScript(appName: string): string {
     document.body.removeChild(ta);
   }
 
+  function dispatchToolOutput(rawOut) {
+    if (!rawOut) return;
+    var isErr = !!(rawOut && (rawOut.isError || (rawOut.result && rawOut.result.isError)));
+    var out = isErr
+      ? { ok: false, error: extractErrorText(rawOut.result ? rawOut.result : rawOut), __isError: true }
+      : extractStructured(rawOut);
+    if (out) {
+      if (out.ok === false && typeof out.error === 'string') out.__isError = true;
+      listeners.result.forEach(function (fn) { try { fn(out, rawOut); } catch (e) {} });
+    }
+  }
+
   function init() {
     if (window.openai) {
       if (window.openai.theme) applyHostContext({ theme: window.openai.theme });
@@ -482,15 +508,13 @@ function buildBridgeScript(appName: string): string {
         listeners.input.forEach(function (fn) { try { fn(window.openai.toolInput); } catch (e) {} });
       }
       if (window.openai.toolOutput) {
-        var oaOut = extractStructured(window.openai.toolOutput);
-        if (oaOut) listeners.result.forEach(function (fn) { try { fn(oaOut, window.openai.toolOutput); } catch (e) {} });
+        dispatchToolOutput(window.openai.toolOutput);
       }
       window.addEventListener('openai:set_globals', function () {
         if (!window.openai) return;
         if (window.openai.theme) applyHostContext({ theme: window.openai.theme });
         if (window.openai.toolOutput) {
-          var nextOut = extractStructured(window.openai.toolOutput);
-          if (nextOut) listeners.result.forEach(function (fn) { try { fn(nextOut, window.openai.toolOutput); } catch (e) {} });
+          dispatchToolOutput(window.openai.toolOutput);
         }
       });
     }
@@ -595,6 +619,30 @@ const QR_CHECKOUT_CSS = `
 .status-banner.unpaid { background: var(--blue-soft); color: var(--blue); }
 .status-banner.underpaid { background: var(--warn-soft); color: var(--warn); }
 .status-banner.cancelled { background: var(--danger-soft); color: var(--danger); }
+.items-box {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  display: grid;
+  gap: 5px;
+}
+.item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.tx-match {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+}
 `;
 
 const QR_CHECKOUT_SCRIPT = `
@@ -620,6 +668,12 @@ const QR_CHECKOUT_SCRIPT = `
     order_code: '',
     title: '',
     template: 'sepay',
+    badge: '',
+    customer_name: '',
+    items: [],
+    discount: 0,
+    matched_transactions: [],
+    hasOrderCheck: false,
     qr_png_data_url: '',
     qr_png_url: '',
     checkout_url: '',
@@ -640,6 +694,10 @@ const QR_CHECKOUT_SCRIPT = `
 
   function applyPayload(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.__isError || (data.ok === false && typeof data.error === 'string')) {
+      state.error = String(data.error || 'Lỗi thực thi công cụ');
+      return;
+    }
     state.error = '';
 
     if (data.payment_link && typeof data.payment_link === 'object') {
@@ -654,6 +712,9 @@ const QR_CHECKOUT_SCRIPT = `
         if (!state.content) state.content = pl.order_code;
       }
       if (pl.title) state.title = pl.title;
+      if (typeof pl.customer_name === 'string') state.customer_name = pl.customer_name;
+      if (typeof pl.discount === 'number') state.discount = pl.discount;
+      if (Array.isArray(pl.items)) state.items = pl.items;
       if (pl.status) state.payment_status = pl.status;
       if (typeof pl.paid_amount === 'number') state.total_received = pl.paid_amount;
     }
@@ -674,6 +735,14 @@ const QR_CHECKOUT_SCRIPT = `
       if (!state.content) state.content = state.order_code;
     }
     if (data.template) state.template = String(data.template);
+    if (data.badge !== undefined && data.badge !== null) state.badge = String(data.badge);
+    if (typeof data.customer_name === 'string') state.customer_name = data.customer_name;
+    if (typeof data.discount === 'number') state.discount = data.discount;
+    if (Array.isArray(data.items)) state.items = data.items;
+    if (typeof data.paid === 'boolean' || Array.isArray(data.matched_transactions)) {
+      state.hasOrderCheck = true;
+      if (Array.isArray(data.matched_transactions)) state.matched_transactions = data.matched_transactions;
+    }
     if (data.qr_png_data_url) state.qr_png_data_url = String(data.qr_png_data_url);
     if (data.qr_png_url) state.qr_png_url = String(data.qr_png_url);
     if (data.checkout_url) state.checkout_url = String(data.checkout_url);
@@ -711,7 +780,8 @@ const QR_CHECKOUT_SCRIPT = `
         content: state.content || state.order_code || undefined,
         bank_code: state.bank_code,
         account_number: state.account_number,
-        template: tplId
+        template: tplId,
+        badge: state.badge || undefined
       });
       applyPayload(res);
     } catch (err) {
@@ -747,7 +817,16 @@ const QR_CHECKOUT_SCRIPT = `
     var root = document.getElementById('app');
     root.textContent = '';
 
-    if (!state.account_number && !state.qr_png_data_url && !state.qr_png_url) {
+    if (!state.account_number && !state.qr_png_data_url && !state.qr_png_url && !state.hasOrderCheck) {
+      if (state.error) {
+        root.appendChild(
+          el('div', { className: 'card' }, [
+            el('div', { style: { fontWeight: '700', marginBottom: '4px' }, text: 'Chưa thể tạo thẻ VietQR' }),
+            el('div', { className: 'status-msg err', text: state.error })
+          ])
+        );
+        return;
+      }
       root.appendChild(
         el('div', { className: 'card empty-box' }, [
           el('div', { style: { fontWeight: '700', marginBottom: '4px' }, text: 'Chưa có dữ liệu mã VietQR' }),
@@ -765,19 +844,25 @@ const QR_CHECKOUT_SCRIPT = `
       el('div', { className: 'qr-frame' }, [
         imgSrc
           ? el('img', { src: imgSrc, alt: 'Mã VietQR thanh toán' })
-          : el('div', { className: 'subtle', text: 'Đang tạo ảnh QR...' })
+          : el('div', {
+              className: 'subtle',
+              style: { textAlign: 'center', fontSize: '12px' },
+              text: state.busyTemplate ? 'Đang tạo ảnh QR...' : 'Chưa cấu hình TK ngân hàng'
+            })
       ]),
-      el('div', { className: 'tpl-bar' }, TEMPLATES.map(function (tpl) {
-        var isActive = state.template === tpl.id;
-        var isBusy = state.busyTemplate === tpl.id;
-        return el('button', {
-          type: 'button',
-          className: 'btn sm' + (isActive ? ' active' : ''),
-          disabled: !!state.busyTemplate,
-          text: isBusy ? '...' : tpl.label,
-          onClick: function () { switchTemplate(tpl.id); }
-        });
-      }))
+      (state.bank_code && state.account_number)
+        ? el('div', { className: 'tpl-bar' }, TEMPLATES.map(function (tpl) {
+            var isActive = state.template === tpl.id;
+            var isBusy = state.busyTemplate === tpl.id;
+            return el('button', {
+              type: 'button',
+              className: 'btn sm' + (isActive ? ' active' : ''),
+              disabled: !!state.busyTemplate,
+              text: isBusy ? '...' : tpl.label,
+              onClick: function () { switchTemplate(tpl.id); }
+            });
+          }))
+        : null
     ]);
 
     var copyAccBtn = el('button', {
@@ -831,8 +916,41 @@ const QR_CHECKOUT_SCRIPT = `
             el('div', { className: 'info-val mono', text: orderCodeDisplay })
           ]),
           copyContentBtn
+        ]) : null,
+        state.customer_name ? el('div', { className: 'info-row' }, [
+          el('div', {}, [
+            el('div', { className: 'info-label', text: 'Khách hàng' }),
+            el('div', { className: 'info-val', text: state.customer_name })
+          ])
         ]) : null
       ]),
+
+      state.items.length > 0 ? el('div', { className: 'items-box' }, [
+        el('div', { className: 'info-label', style: { fontWeight: '700' }, text: 'Chi tiết món / dịch vụ' })
+      ].concat(state.items.map(function (it) {
+        var qty = Number(it.qty || 1);
+        var price = Number(it.price || 0);
+        return el('div', { className: 'item-row' }, [
+          el('span', { text: String(it.name || 'Món') + ' x' + qty }),
+          el('span', { className: 'num mono', text: B.fmtVnd(qty * price) })
+        ]);
+      })).concat(state.discount > 0 ? [
+        el('div', { className: 'item-row subtle' }, [
+          el('span', { text: 'Giảm giá' }),
+          el('span', { className: 'num mono', text: '-' + B.fmtVnd(state.discount) })
+        ])
+      ] : [])) : null,
+
+      state.matched_transactions.length > 0 ? (function () {
+        var latestTx = state.matched_transactions[0] || {};
+        return el('div', { className: 'tx-match' }, [
+          el('span', {
+            text: 'Giao dịch khớp: +' + B.fmtVnd(latestTx.amount || 0)
+              + (latestTx.bank_code ? ' · ' + latestTx.bank_code : '')
+              + (latestTx.description ? ' · ' + latestTx.description : '')
+          })
+        ]);
+      })() : null,
 
       el('div', { className: 'status-banner ' + sm.bannerCls }, [
         el('span', {
@@ -877,6 +995,7 @@ const QR_CHECKOUT_SCRIPT = `
     if (typeof args.amount === 'number' && !state.amount) state.amount = args.amount;
     if (typeof args.expected_amount === 'number' && !state.amount) state.amount = args.expected_amount;
     if (args.template) state.template = String(args.template);
+    if (args.badge) state.badge = String(args.badge);
     render();
   });
 
@@ -976,6 +1095,10 @@ const DASHBOARD_SCRIPT = `
 
   function applyPayload(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.__isError || (data.ok === false && typeof data.error === 'string')) {
+      state.error = String(data.error || 'Không tải được dữ liệu');
+      return;
+    }
     state.error = '';
 
     if (typeof data.today_credit === 'number') {
@@ -1256,21 +1379,185 @@ const SHOP_STUDIO_CSS = `
 .swatch.active { outline: 2px solid var(--text); outline-offset: 2px; }
 .swatch:disabled { opacity: 0.6; cursor: not-allowed; }
 .receipt-preview {
+  position: relative;
   background: #ffffff;
   color: #0f172a;
   border: 1px solid var(--border-strong);
   border-radius: 12px;
-  padding: 12px;
+  padding: 14px;
   font-size: 12px;
 }
-.receipt-preview.dark-vip {
-  background: #0b1426;
-  color: #f8fafc;
-  border-color: #d97706;
-}
-.rcp-bar { height: 5px; border-radius: 4px; margin-bottom: 10px; }
+.receipt-preview.font-mono { font-family: var(--font-mono); }
+.receipt-preview.font-serif { font-family: Georgia, "Times New Roman", serif; }
+.receipt-preview.font-sans { font-family: var(--font-sans); }
+.rcp-header { text-align: center; }
+.receipt-preview.header-left .rcp-header { text-align: left; }
+.rcp-shop { font-weight: 800; font-size: 14px; }
+.rcp-tagline { font-size: 10.5px; font-weight: 600; color: var(--r-accent, #1d4ed8); margin-top: 2px; }
+.rcp-sub { font-size: 11px; opacity: 0.78; margin-top: 2px; }
 .rcp-hr { border-top: 1px dashed #94a3b8; margin: 8px 0; }
-.rcp-line { display: flex; justify-content: space-between; gap: 6px; margin: 3px 0; }
+.rcp-hr.div-dotted { border-top-style: dotted; }
+.rcp-hr.div-solid { border-top-style: solid; }
+.rcp-hr.div-double { border-top: 3px double var(--r-accent, #475569); }
+.rcp-divider-ornament {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  color: var(--r-accent, #92400e);
+  font-size: 11px;
+}
+.rcp-divider-ornament::before, .rcp-divider-ornament::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed currentColor;
+  opacity: 0.45;
+}
+.rcp-line { display: flex; justify-content: space-between; gap: 6px; margin: 3px 0; padding: 2px 3px; border-radius: 4px; }
+.rcp-total-box { padding: 4px 0; }
+.rcp-stamp-wrap { display: flex; justify-content: flex-end; margin-top: 6px; }
+.rcp-stamp-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border: 1.5px solid var(--r-accent, #059669);
+  color: var(--r-accent, #059669);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  transform: rotate(-6deg);
+}
+.receipt-preview.tpl-classic_thermal {
+  border-radius: 0;
+  border-top: none;
+  border-bottom: none;
+  padding: 18px 13px;
+}
+.receipt-preview.tpl-classic_thermal::before,
+.receipt-preview.tpl-classic_thermal::after {
+  content: '';
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  height: 7px;
+  background-size: 12px 7px;
+  background-repeat: repeat-x;
+}
+.receipt-preview.tpl-classic_thermal::before {
+  top: -6px;
+  background-image: linear-gradient(135deg, transparent 50%, #ffffff 50%), linear-gradient(225deg, transparent 50%, #ffffff 50%);
+}
+.receipt-preview.tpl-classic_thermal::after {
+  bottom: -6px;
+  background-image: linear-gradient(315deg, transparent 50%, #ffffff 50%), linear-gradient(45deg, transparent 50%, #ffffff 50%);
+}
+.receipt-preview.tpl-modern_card {
+  border-radius: 16px;
+  overflow: hidden;
+  padding: 0 13px 13px;
+  border-color: var(--r-accent, #1d4ed8);
+}
+.receipt-preview.tpl-modern_card .rcp-header {
+  background: var(--r-accent, #1d4ed8);
+  color: #ffffff;
+  margin: 0 -13px 10px;
+  padding: 13px 13px 11px;
+}
+.receipt-preview.tpl-modern_card .rcp-sub,
+.receipt-preview.tpl-modern_card .rcp-tagline { color: rgba(255, 255, 255, 0.92); opacity: 1; }
+.receipt-preview.tpl-ticket_stub {
+  border-radius: 13px;
+  border: 1.5px solid var(--r-accent, #047857);
+  overflow: visible;
+}
+.rcp-ticket-perf {
+  position: relative;
+  border-top: 2px dashed var(--r-accent, #047857);
+  margin: 10px 0;
+}
+.rcp-ticket-perf::before,
+.rcp-ticket-perf::after {
+  content: '';
+  position: absolute;
+  top: -8px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1.5px solid var(--r-accent, #047857);
+}
+.rcp-ticket-perf::before { left: -21px; }
+.rcp-ticket-perf::after { right: -21px; }
+.receipt-preview.tpl-vintage_stamp {
+  background: #fdfaf3;
+  border-radius: 2px;
+  border: 3px dotted var(--r-accent, #92400e);
+  box-shadow: inset 0 0 0 4px #fdfaf3, inset 0 0 0 5.5px rgba(146, 64, 14, 0.35);
+  padding: 16px 14px;
+}
+.receipt-preview.tpl-luxury_frame {
+  background: #fafaf9;
+  border: 2px solid var(--r-accent, #7c2d12);
+  border-radius: 0;
+  clip-path: polygon(12px 0, calc(100% - 12px) 0, 100% 12px, 100% calc(100% - 12px), calc(100% - 12px) 100%, 12px 100%, 0 calc(100% - 12px), 0 12px);
+  outline: 1px solid rgba(124, 45, 18, 0.35);
+  outline-offset: -7px;
+  padding: 16px 14px;
+}
+.receipt-preview.tpl-minimal_nordic {
+  border-radius: 0;
+  box-shadow: inset 6px 0 0 var(--r-accent, #0f172a);
+  padding-left: 18px;
+}
+.receipt-preview.tpl-bold_street {
+  border-radius: 0;
+  border: 2.5px solid #0f172a;
+  box-shadow: 5px 5px 0 #0f172a;
+  padding: 0 13px 14px;
+}
+.receipt-preview.tpl-bold_street .rcp-header {
+  background: var(--r-accent, #111827);
+  color: #ffffff;
+  margin: 0 -13px 10px;
+  padding: 12px 13px;
+  border-bottom: 2.5px solid #0f172a;
+}
+.receipt-preview.tpl-bold_street .rcp-sub,
+.receipt-preview.tpl-bold_street .rcp-tagline { color: rgba(255, 255, 255, 0.92); opacity: 1; }
+.receipt-preview.tpl-corporate_invoice {
+  border-radius: 0;
+  box-shadow: inset 0 5px 0 var(--r-accent, #1e40af);
+  padding-top: 16px;
+}
+.rcp-corp-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.receipt-preview.tpl-corporate_invoice .rcp-line.even { background: #f8fafc; }
+.receipt-preview.tpl-pastel_ribbon {
+  border-radius: 18px;
+  overflow: hidden;
+  padding: 0 13px 13px;
+  border-color: rgba(190, 24, 93, 0.3);
+}
+.receipt-preview.tpl-pastel_ribbon .rcp-header {
+  background: var(--r-accent, #be185d);
+  color: #ffffff;
+  margin: 0 -13px 12px;
+  padding: 13px 13px 17px;
+  border-radius: 0 0 50% 50% / 0 0 18px 18px;
+}
+.receipt-preview.tpl-pastel_ribbon .rcp-sub,
+.receipt-preview.tpl-pastel_ribbon .rcp-tagline { color: rgba(255, 255, 255, 0.92); opacity: 1; }
+.receipt-preview.tpl-pastel_ribbon .rcp-total-box { background: #fdf2f8; border-radius: 10px; padding: 6px 8px; }
+.receipt-preview.tpl-dark_vip {
+  background: #111827;
+  color: #f8fafc;
+  border: 2px solid var(--r-accent, #d97706);
+  border-radius: 15px;
+  box-shadow: inset 0 0 0 4px #111827, inset 0 0 0 5px rgba(217, 119, 6, 0.45);
+  padding: 15px 14px;
+}
+.receipt-preview.tpl-dark_vip .rcp-sub { color: #cbd5e1; opacity: 1; }
+.receipt-preview.tpl-dark_vip .rcp-tagline { color: var(--r-accent, #f59e0b); }
+.receipt-preview.tpl-dark_vip .rcp-hr { border-top-color: rgba(255, 255, 255, 0.24); }
 `;
 
 const SHOP_STUDIO_SCRIPT = `
@@ -1279,16 +1566,16 @@ const SHOP_STUDIO_SCRIPT = `
   var el = B.el;
 
   var TEMPLATES = [
-    { id: 'classic_thermal', name: 'Bill Nhiệt Răng Cưa', desc: 'Răng cưa trên & dưới', accent: '#0f172a' },
-    { id: 'modern_card', name: 'Thẻ Bo Tròn Hiện Đại', desc: 'Bo tròn đầu màu', accent: '#1d4ed8' },
-    { id: 'ticket_stub', name: 'Cuống Vé Đục Lỗ', desc: 'Khoét tròn 2 bên', accent: '#047857' },
-    { id: 'vintage_stamp', name: 'Tem Thư Cổ Điển', desc: 'Viền tem lượn sóng', accent: '#92400e' },
-    { id: 'luxury_frame', name: 'Khung Vát 8 Cạnh', desc: 'Khung đôi boutique', accent: '#7c2d12' },
-    { id: 'minimal_nordic', name: 'Tối Giản Thanh Dọc', desc: 'Nẹp dọc sạch sẽ', accent: '#0f172a' },
-    { id: 'bold_street', name: 'Cá Tính Viền Đậm', desc: 'Viền dày cứng cáp', accent: '#111827' },
-    { id: 'corporate_invoice', name: 'Phiếu Thu Chuyên Nghiệp', desc: 'Đầu 2 cột chuẩn mực', accent: '#1e40af' },
-    { id: 'pastel_ribbon', name: 'Vòm Mềm Dễ Thương', desc: 'Đầu vòm cong nhẹ', accent: '#be185d' },
-    { id: 'dark_vip', name: 'Thẻ Đen Ánh Kim VIP', desc: 'Nền tối viền vàng đồng', accent: '#d97706' }
+    { id: 'classic_thermal', name: 'Bill Nhiệt Răng Cưa', desc: 'Răng cưa trên & dưới', accent: '#0f172a', font: 'mono', divider: 'dashed', align: 'center' },
+    { id: 'modern_card', name: 'Thẻ Bo Tròn Hiện Đại', desc: 'Bo tròn đầu màu', accent: '#1d4ed8', font: 'sans', divider: 'dashed', align: 'center' },
+    { id: 'ticket_stub', name: 'Cuống Vé Đục Lỗ', desc: 'Khoét tròn 2 bên', accent: '#047857', font: 'sans', divider: 'dashed', align: 'center' },
+    { id: 'vintage_stamp', name: 'Tem Thư Cổ Điển', desc: 'Viền tem lượn sóng', accent: '#92400e', font: 'serif', divider: 'ornament', align: 'center' },
+    { id: 'luxury_frame', name: 'Khung Vát 8 Cạnh', desc: 'Khung đôi boutique', accent: '#7c2d12', font: 'serif', divider: 'double', align: 'center' },
+    { id: 'minimal_nordic', name: 'Tối Giản Thanh Dọc', desc: 'Nẹp dọc sạch sẽ', accent: '#0f172a', font: 'sans', divider: 'solid', align: 'left' },
+    { id: 'bold_street', name: 'Cá Tính Viền Đậm', desc: 'Viền dày cứng cáp', accent: '#111827', font: 'mono', divider: 'solid', align: 'left' },
+    { id: 'corporate_invoice', name: 'Phiếu Thu Chuyên Nghiệp', desc: 'Đầu 2 cột chuẩn mực', accent: '#1e40af', font: 'sans', divider: 'solid', align: 'left' },
+    { id: 'pastel_ribbon', name: 'Vòm Mềm Dễ Thương', desc: 'Đầu vòm cong nhẹ', accent: '#be185d', font: 'sans', divider: 'dotted', align: 'center' },
+    { id: 'dark_vip', name: 'Thẻ Đen Ánh Kim VIP', desc: 'Nền tối viền vàng đồng', accent: '#d97706', font: 'sans', divider: 'solid', align: 'center' }
   ];
 
   var SWATCHES = [
@@ -1309,6 +1596,11 @@ const SHOP_STUDIO_SCRIPT = `
     bill_prefix: 'HD',
     template: 'modern_card',
     accent_color: '#1d4ed8',
+    font_style: 'sans',
+    header_align: 'auto',
+    divider_style: 'auto',
+    custom_tagline: '',
+    stamp_label: '',
     can_write: true,
     saving: false,
     statusMsg: '',
@@ -1317,6 +1609,11 @@ const SHOP_STUDIO_SCRIPT = `
 
   function applyPayload(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.__isError || (data.ok === false && typeof data.error === 'string')) {
+      state.statusMsg = String(data.error || 'Không tải được cấu hình cửa hàng');
+      state.statusKind = 'err';
+      return;
+    }
     if (typeof data.shop_name === 'string') state.shop_name = data.shop_name;
     if (typeof data.shop_phone === 'string') state.shop_phone = data.shop_phone;
     if (typeof data.receipt_footer === 'string') state.receipt_footer = data.receipt_footer;
@@ -1324,6 +1621,11 @@ const SHOP_STUDIO_SCRIPT = `
     if (data.receipt_style && typeof data.receipt_style === 'object') {
       if (data.receipt_style.template) state.template = String(data.receipt_style.template);
       if (data.receipt_style.accent_color) state.accent_color = String(data.receipt_style.accent_color).toLowerCase();
+      if (data.receipt_style.font_style) state.font_style = String(data.receipt_style.font_style);
+      if (data.receipt_style.header_align) state.header_align = String(data.receipt_style.header_align);
+      if (data.receipt_style.divider_style) state.divider_style = String(data.receipt_style.divider_style);
+      if (typeof data.receipt_style.custom_tagline === 'string') state.custom_tagline = data.receipt_style.custom_tagline;
+      if (typeof data.receipt_style.stamp_label === 'string') state.stamp_label = data.receipt_style.stamp_label;
     }
     if (typeof data.can_write === 'boolean') {
       state.can_write = data.can_write;
@@ -1342,6 +1644,9 @@ const SHOP_STUDIO_SCRIPT = `
       await B.callTool('configure_receipt_style', {
         template: state.template,
         accent_color: state.accent_color,
+        font_style: state.font_style,
+        header_align: state.header_align,
+        divider_style: state.divider_style,
         receipt_footer: state.receipt_footer,
         bill_prefix: state.bill_prefix
       });
@@ -1363,14 +1668,47 @@ const SHOP_STUDIO_SCRIPT = `
     }
   }
 
+  function renderDivider(effectiveDivider, isMiddleBreak) {
+    if (isMiddleBreak && state.template === 'ticket_stub') {
+      return el('div', { className: 'rcp-ticket-perf' });
+    }
+    if (effectiveDivider === 'ornament') {
+      return el('div', { className: 'rcp-divider-ornament', text: '❖' });
+    }
+    return el('div', { className: 'rcp-hr div-' + effectiveDivider });
+  }
+
   function renderPreview() {
-    var isDark = state.template === 'dark_vip';
+    var tplMeta = TEMPLATES.filter(function (item) { return item.id === state.template; })[0] || TEMPLATES[1];
+    var effectiveFont = state.font_style || tplMeta.font || 'sans';
+    var effectiveAlign = state.header_align && state.header_align !== 'auto' ? state.header_align : tplMeta.align;
+    var effectiveDivider = state.divider_style && state.divider_style !== 'auto' ? state.divider_style : tplMeta.divider;
     var billNo = (state.bill_prefix || 'HD').toUpperCase() + '0042';
-    return el('div', { className: 'receipt-preview' + (isDark ? ' dark-vip' : '') }, [
-      el('div', { className: 'rcp-bar', style: { background: state.accent_color } }),
-      el('div', { style: { textAlign: 'center', fontWeight: '800', fontSize: '14px' }, text: state.shop_name || 'Pay Personal Shop' }),
-      state.shop_phone ? el('div', { style: { textAlign: 'center', fontSize: '11px', opacity: '0.78' }, text: 'ĐT: ' + state.shop_phone }) : null,
-      el('div', { className: 'rcp-hr' }),
+
+    var headerNode = state.template === 'corporate_invoice'
+      ? el('div', { className: 'rcp-header rcp-corp-head' }, [
+          el('div', { style: { textAlign: 'left' } }, [
+            el('div', { className: 'rcp-shop', text: state.shop_name || 'Pay Personal Shop' }),
+            state.custom_tagline ? el('div', { className: 'rcp-tagline', text: state.custom_tagline }) : null,
+            state.shop_phone ? el('div', { className: 'rcp-sub', text: 'ĐT: ' + state.shop_phone }) : null
+          ]),
+          el('div', { style: { textAlign: 'right' } }, [
+            el('div', { style: { fontSize: '10px', fontWeight: '800', color: state.accent_color }, text: 'PHIẾU THU' }),
+            el('div', { className: 'mono', style: { fontSize: '11px', fontWeight: '700' }, text: billNo })
+          ])
+        ])
+      : el('div', { className: 'rcp-header' }, [
+          el('div', { className: 'rcp-shop', text: state.shop_name || 'Pay Personal Shop' }),
+          state.custom_tagline ? el('div', { className: 'rcp-tagline', text: state.custom_tagline }) : null,
+          state.shop_phone ? el('div', { className: 'rcp-sub', text: 'ĐT: ' + state.shop_phone }) : null
+        ]);
+
+    return el('div', {
+      className: 'receipt-preview tpl-' + state.template + ' font-' + effectiveFont + ' header-' + effectiveAlign,
+      style: { '--r-accent': state.accent_color }
+    }, [
+      headerNode,
+      renderDivider(effectiveDivider, false),
       el('div', { className: 'rcp-line' }, [
         el('span', { text: 'Mã bill:' }),
         el('strong', { className: 'mono', text: billNo })
@@ -1379,16 +1717,23 @@ const SHOP_STUDIO_SCRIPT = `
         el('span', { text: 'Cà phê sữa x2' }),
         el('span', { className: 'num', text: '58.000 đ' })
       ]),
-      el('div', { className: 'rcp-line' }, [
+      el('div', { className: 'rcp-line even' }, [
         el('span', { text: 'Bánh mì pate x1' }),
         el('span', { className: 'num', text: '25.000 đ' })
       ]),
-      el('div', { className: 'rcp-hr' }),
-      el('div', { className: 'rcp-line', style: { fontWeight: '800', color: state.accent_color } }, [
-        el('span', { text: 'TỔNG CỘNG' }),
-        el('span', { className: 'num', text: '83.000 đ' })
+      renderDivider(effectiveDivider, true),
+      el('div', { className: 'rcp-total-box' }, [
+        el('div', { className: 'rcp-line', style: { fontWeight: '800', color: state.accent_color } }, [
+          el('span', { text: 'TỔNG CỘNG' }),
+          el('span', { className: 'num', text: '83.000 đ' })
+        ]),
+        state.stamp_label
+          ? el('div', { className: 'rcp-stamp-wrap' }, [
+              el('span', { className: 'rcp-stamp-badge', text: state.stamp_label })
+            ])
+          : null
       ]),
-      el('div', { style: { textAlign: 'center', marginTop: '8px', fontSize: '11px', opacity: '0.8' }, text: state.receipt_footer || 'Cảm ơn Quý khách!' })
+      el('div', { className: 'rcp-sub', style: { textAlign: 'center', marginTop: '8px' }, text: state.receipt_footer || 'Cảm ơn Quý khách!' })
     ]);
   }
 
@@ -1466,7 +1811,12 @@ const SHOP_STUDIO_SCRIPT = `
         disabled: readOnly,
         onClick: function () {
           state.template = t.id;
+          state.accent_color = t.accent;
+          state.font_style = t.font;
+          state.header_align = 'auto';
+          state.divider_style = 'auto';
           render();
+          B.notifySize();
         }
       }, [
         el('span', { className: 'tpl-dot', style: { background: t.accent } }),

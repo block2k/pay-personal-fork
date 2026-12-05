@@ -148,6 +148,24 @@ const WIDGET_SPECS: readonly WidgetPreviewSpec[] = [
   },
 ];
 
+const WIDGET_TAB_BY_TOOL: Partial<Record<string, WidgetTab>> = {
+  generate_vietqr: 'qr-checkout',
+  create_payment_link: 'qr-checkout',
+  check_order_payment: 'qr-checkout',
+  get_dashboard_summary: 'dashboard',
+  list_transactions: 'dashboard',
+  get_shop_settings: 'shop-studio',
+  configure_receipt_style: 'shop-studio',
+  update_shop_settings: 'shop-studio',
+};
+
+interface WidgetPreviewOverride {
+  widgetId: WidgetTab;
+  arguments: Record<string, unknown>;
+  result: Record<string, unknown>;
+  eventLabel: string;
+}
+
 const QUICK_AI_PROMPTS = [
   {
     id: 'full-setup',
@@ -406,6 +424,9 @@ export function McpControlView({
     arguments: Record<string, unknown>;
     result: Record<string, unknown>;
   } | null>(null);
+  const skipNextWidgetReloadRef = useRef(false);
+  const loadedWidgetIdRef = useRef<WidgetTab | null>(null);
+  const customWidgetOverrideRef = useRef<WidgetPreviewOverride | null>(null);
   const previewThemeRef = useRef<PreviewTheme>(previewTheme);
   const onMutatedRef = useRef(onMutated);
 
@@ -533,27 +554,29 @@ export function McpControlView({
   }, []);
 
   const loadWidgetPreview = useCallback(
-    async (spec: WidgetPreviewSpec) => {
+    async (spec: WidgetPreviewSpec, override?: WidgetPreviewOverride) => {
       setLoadingWidget(true);
       setWidgetError(null);
       setLastWidgetEvent('');
       widgetInitializedRef.current = false;
       pendingToolPayloadRef.current = null;
+      loadedWidgetIdRef.current = spec.id;
       try {
-        const [resourceRes, toolRes] = await Promise.all([
-          api.callMcpRpc({
-            jsonrpc: '2.0',
-            id: 901,
-            method: 'resources/read',
-            params: { uri: spec.uri },
-          }),
-          api.callMcpRpc({
-            jsonrpc: '2.0',
-            id: 902,
-            method: 'tools/call',
-            params: { name: spec.toolName, arguments: spec.toolArgs },
-          }),
-        ]);
+        const resourcePromise = api.callMcpRpc({
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'resources/read',
+          params: { uri: spec.uri },
+        });
+        const toolPromise = override
+          ? Promise.resolve(null)
+          : api.callMcpRpc({
+              jsonrpc: '2.0',
+              id: 902,
+              method: 'tools/call',
+              params: { name: spec.toolName, arguments: spec.toolArgs },
+            });
+        const [resourceRes, toolRes] = await Promise.all([resourcePromise, toolPromise]);
 
         if (resourceRes.error) {
           const errObj = resourceRes.error as { message?: string };
@@ -566,19 +589,21 @@ export function McpControlView({
           throw new Error(`Không tìm thấy nội dung HTML cho ${spec.uri}`);
         }
 
-        const tResult = (toolRes.result || {
-          content: [{ type: 'text', text: 'Không tải được dữ liệu mẫu' }],
-          isError: Boolean(toolRes.error),
-        }) as Record<string, unknown>;
+        const tResult = override
+          ? override.result
+          : ((toolRes?.result || {
+              content: [{ type: 'text', text: 'Không tải được dữ liệu mẫu' }],
+              isError: Boolean(toolRes?.error),
+            }) as Record<string, unknown>);
 
         pendingToolPayloadRef.current = {
-          arguments: spec.toolArgs,
+          arguments: override ? override.arguments : spec.toolArgs,
           result: tResult,
         };
         setWidgetSrc(`/api/mcp/widget-preview?uri=${encodeURIComponent(spec.uri)}`);
         setWidgetLoadSeq((n) => n + 1);
         setIframeHeight(520);
-        setLastWidgetEvent(`Đã nạp dữ liệu thật từ ${spec.toolName}`);
+        setLastWidgetEvent(override ? override.eventLabel : `Đã nạp dữ liệu thật từ ${spec.toolName}`);
         pushPendingToolPayloadToIframe();
       } catch (err) {
         setWidgetSrc('');
@@ -591,6 +616,18 @@ export function McpControlView({
   );
 
   useEffect(() => {
+    const pendingOverride = customWidgetOverrideRef.current;
+    if (pendingOverride && pendingOverride.widgetId === activeWidgetSpec.id) {
+      customWidgetOverrideRef.current = null;
+      skipNextWidgetReloadRef.current = false;
+      void loadWidgetPreview(activeWidgetSpec, pendingOverride);
+      return;
+    }
+    if (skipNextWidgetReloadRef.current && loadedWidgetIdRef.current === activeWidgetSpec.id) {
+      skipNextWidgetReloadRef.current = false;
+      return;
+    }
+    skipNextWidgetReloadRef.current = false;
     void loadWidgetPreview(activeWidgetSpec);
   }, [activeWidgetSpec, loadWidgetPreview, refreshTrigger]);
 
@@ -706,6 +743,7 @@ export function McpControlView({
             const resultObj = rpcRes.result as { isError?: boolean } | undefined;
             const hasErr = Boolean(rpcRes.error || resultObj?.isError);
             if (!hasErr && toolName && toolName !== 'generate_vietqr' && toolName !== 'get_dashboard_summary' && toolName !== 'get_shop_settings' && toolName !== 'list_transactions' && toolName !== 'check_order_payment') {
+              skipNextWidgetReloadRef.current = true;
               onMutatedRef.current?.();
             }
             setLastWidgetEvent(
@@ -924,7 +962,40 @@ export function McpControlView({
       setToolFailed(hasErr);
       setToolOutput(JSON.stringify(rpcRes.result ?? rpcRes.error ?? rpcRes, null, 2));
       const toolDef = tools.find((t) => t.name === selectedTool);
-      if (!hasErr && toolDef && !toolDef.annotations?.readOnlyHint) {
+      const willMutate = Boolean(!hasErr && toolDef && !toolDef.annotations?.readOnlyHint);
+      const targetWidget = WIDGET_TAB_BY_TOOL[selectedTool];
+      if (targetWidget) {
+        const resultPayload = (
+          rpcRes.result
+            ? rpcRes.result
+            : {
+                content: [{ type: 'text', text: JSON.stringify(rpcRes.error ?? { error: 'Lỗi thực thi công cụ' }) }],
+                isError: true,
+              }
+        ) as Record<string, unknown>;
+        const eventLabel = `Đã đẩy kết quả chạy thử từ ${selectedTool}`;
+        if (activeWidget === targetWidget && widgetSrc && widgetInitializedRef.current) {
+          pendingToolPayloadRef.current = { arguments: parsedArgs, result: resultPayload };
+          setLastWidgetEvent(eventLabel);
+          pushPendingToolPayloadToIframe();
+          if (willMutate) skipNextWidgetReloadRef.current = true;
+        } else {
+          const override: WidgetPreviewOverride = {
+            widgetId: targetWidget,
+            arguments: parsedArgs,
+            result: resultPayload,
+            eventLabel,
+          };
+          if (activeWidget !== targetWidget) {
+            customWidgetOverrideRef.current = override;
+            setActiveWidget(targetWidget);
+          } else {
+            if (willMutate) skipNextWidgetReloadRef.current = true;
+            void loadWidgetPreview(activeWidgetSpec, override);
+          }
+        }
+      }
+      if (willMutate) {
         onMutated?.();
       }
     } catch (err) {
