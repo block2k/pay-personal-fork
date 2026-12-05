@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
 jobs:
   release:
     if: github.repository == 'ptn1411/pay-personal'
@@ -65,7 +69,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.ver.outputs.tag }}" \
-            --target "${{ github.sha }}" \
-            --title "Pay Personal ${{ steps.ver.outputs.tag }}" \
-            --generate-notes
+          TAG="${{ steps.ver.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping cleanly."
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Pay Personal $TAG" --generate-notes
+          else
+            gh release create "$TAG" --target "${{ github.sha }}" --title "Pay Personal $TAG" --generate-notes
+          fi
