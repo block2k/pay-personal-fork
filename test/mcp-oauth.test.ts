@@ -221,6 +221,7 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
     expect(csp).toContain("script-src 'none'");
     expect(csp).toContain("frame-ancestors 'none'");
     expect(csp).toContain("style-src 'unsafe-inline'");
+    expect(getAuth.headers.get('referrer-policy')).toBe('same-origin');
     const html = await getAuth.text();
     expect(html).toContain('Codex &lt;script&gt;alert(1)&lt;/script&gt;');
     expect(html).not.toContain('<script>alert(1)</script>');
@@ -274,6 +275,73 @@ describe('MCP OAuth 2.1 + PKCE Server', () => {
       env,
     );
     expect(crossOriginPost.status).toBe(403);
+
+    // Origin: null with cross-site or missing Sec-Fetch-Site -> 403; Origin: null with Sec-Fetch-Site: same-origin -> 302
+    const nullOriginCross = await worker.fetch(
+      new Request('http://localhost/oauth/authorize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'null',
+          'Sec-Fetch-Site': 'cross-site',
+        },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          password: env.ADMIN_PASSWORD!,
+          decision: 'allow',
+        }),
+      }),
+      env,
+    );
+    expect(nullOriginCross.status).toBe(403);
+
+    const nullOriginNoFetchSite = await worker.fetch(
+      new Request('http://localhost/oauth/authorize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'null',
+        },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          password: env.ADMIN_PASSWORD!,
+          decision: 'allow',
+        }),
+      }),
+      env,
+    );
+    expect(nullOriginNoFetchSite.status).toBe(403);
+
+    const nullOriginSameSite = await worker.fetch(
+      new Request('http://localhost/oauth/authorize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'null',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+        body: new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          password: env.ADMIN_PASSWORD!,
+          decision: 'allow',
+        }),
+      }),
+      env,
+    );
+    expect(nullOriginSameSite.status).toBe(302);
+    expect(new URL(nullOriginSameSite.headers.get('location')!).searchParams.get('code')).toBeTruthy();
 
     // Deny decision -> 302 with error=access_denied
     const denyRes = await worker.fetch(
