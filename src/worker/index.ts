@@ -111,6 +111,7 @@ import {
   validatePushSubscriptionInput,
 } from './web-push';
 import { scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
+import { checkSystemVersion } from './updater';
 
 export { RealtimeHub } from './realtime';
 
@@ -1549,6 +1550,22 @@ async function handleVisionVerifyReceipt(params: {
 
   await ensureSchema(env.DB);
   const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+
+  if (method === 'GET' && path === '/api/system/version') {
+    const force = url.searchParams.get('force') === '1';
+    if (force) {
+      const rate = await consumeActionRateLimit(env.DB, `ver_force:${getClientIp(request)}`, 6, 60);
+      if (!rate.allowed) {
+        return json(
+          { error: `Kiểm tra phiên bản quá nhanh. Vui lòng thử lại sau ${rate.retryAfterSec} giây.` },
+          429,
+          { 'Retry-After': String(rate.retryAfterSec) },
+        );
+      }
+    }
+    const status = await checkSystemVersion({ env, force, ctx });
+    return json({ data: status });
+  }
 
   if (method === 'POST' && path === '/api/vision/verify-receipt') {
     if (!isSameOriginMutation(request, url.origin)) {

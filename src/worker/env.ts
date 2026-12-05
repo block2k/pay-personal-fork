@@ -19,4 +19,5 @@ export interface Env {
   GOOGLE_TTS_API_KEY?: string;
   CF_API_TOKEN?: string;
   WORKER_NAME?: string;
+  UPSTREAM_REPO?: string;
 }

@@ -20,6 +20,7 @@ import type {
   PublicPaymentCheckout,
   ReceiptVerificationResult,
   ScannedMenuResult,
+  SystemVersionStatus,
   TransactionRecord,
   WebhookDeliveryRecord,
   WebhookRule,
@@ -512,6 +513,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ image_data_url }),
     }),
+
+  getSystemVersion: (force = false) =>
+    requestJson<{ data: SystemVersionStatus }>(
+      force ? '/api/system/version?force=1' : '/api/system/version',
+    ),
 };
 
 async function staffRequestJson<T>(url: string, token: string, init?: RequestInit): Promise<T> {

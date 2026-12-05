@@ -451,3 +451,18 @@ export interface ScannedMenuResult {
   lines_text: string;
   warnings: string[];
 }
+
+export interface SystemVersionStatus {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  upstream_repo: string;
+  release_url: string;
+  release_name: string | null;
+  release_notes: string | null;
+  published_at: string | null;
+  checked_at: string;
+  cached: boolean;
+  source: 'github_release' | 'github_package_json' | 'fallback';
+  check_error?: string;
+}

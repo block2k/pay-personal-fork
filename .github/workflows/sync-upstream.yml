@@ -1,0 +1,40 @@
+name: Sync Upstream (Cập nhật bản mới)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: Kho gốc phát hành phiên bản mới (owner/repo)
+        required: false
+        default: ptn1411/pay-personal
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository != 'ptn1411/pay-personal'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch and merge upstream main
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || 'ptn1411/pay-personal' }}
+        run: |
+          if ! printf '%s' "$UPSTREAM_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "Invalid upstream_repo format: $UPSTREAM_REPO"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream main
+          if ! git merge upstream/main --no-edit; then
+            git merge --abort || true
+            git merge upstream/main --allow-unrelated-histories -X theirs --no-edit
+          fi
+          git push origin HEAD:main

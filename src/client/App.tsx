@@ -24,14 +24,22 @@ import {
   Bot,
   Download,
   WifiOff,
+  Sparkles,
 } from 'lucide-react';
-import type { CounterOrderDraft, EdgeCapabilities, TransactionRecord } from '../shared/types';
+import type {
+  CounterOrderDraft,
+  EdgeCapabilities,
+  SystemVersionStatus,
+  TransactionRecord,
+} from '../shared/types';
+import { APP_VERSION } from '../shared/version';
 import { formatVND } from '../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../shared/vn-speech';
 import { api, setOnUnauthorized, type AdminAuthMethod, type AdminPasswordSource } from './api';
 import { playTingTingSound, speakVietnamese, unlockAudioEngine } from './audio';
 import { ToastProvider, useToast } from './components/Toast';
 import { TransactionDetailDrawer } from './components/TransactionDetailDrawer';
+import { UpdateModal } from './components/UpdateModal';
 import {
   loadVoicePrefs,
   saveVoicePrefs,
@@ -205,6 +213,16 @@ function WorkspaceShell() {
   const [syncing, setSyncing] = useState(false);
   const [lastSyncClock, setLastSyncClock] = useState<string>(() => formatClock(new Date()));
   const [showIosInstallHint, setShowIosInstallHint] = useState(false);
+  const [versionStatus, setVersionStatus] = useState<SystemVersionStatus | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingVersion, setCheckingVersion] = useState(false);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('pp_dismissed_update_version') || '';
+    } catch {
+      return '';
+    }
+  });
 
   const pwa = usePwaStatus();
   const { notify } = useToast();
@@ -286,6 +304,53 @@ function WorkspaceShell() {
     void checkSession();
     return () => setOnUnauthorized(null);
   }, [checkSession]);
+
+  const checkForUpdates = useCallback(
+    async (force = false) => {
+      if (force) setCheckingVersion(true);
+      try {
+        const res = await api.getSystemVersion(force);
+        setVersionStatus(res.data);
+        if (force) {
+          if (res.data.update_available) {
+            setDismissedUpdateVer('');
+            try {
+              window.localStorage.removeItem('pp_dismissed_update_version');
+            } catch {
+              // ignore
+            }
+            notify(`Có bản cập nhật mới v${res.data.latest_version}`, 'ok');
+          } else if (res.data.check_error) {
+            notify(`Chưa kiểm tra được GitHub: ${res.data.check_error}`, 'info');
+          } else {
+            notify(`Đang ở phiên bản mới nhất v${res.data.current_version}`);
+          }
+        }
+      } catch (err) {
+        if (force) {
+          notify(err instanceof Error ? err.message : 'Không thể kiểm tra phiên bản mới', 'error');
+        }
+      } finally {
+        if (force) setCheckingVersion(false);
+      }
+    },
+    [notify],
+  );
+
+  useEffect(() => {
+    if (!authenticated) return;
+    void checkForUpdates(false);
+  }, [authenticated, checkForUpdates]);
+
+  const handleDismissUpdateVersion = (ver: string) => {
+    setDismissedUpdateVer(ver);
+    try {
+      window.localStorage.setItem('pp_dismissed_update_version', ver);
+    } catch {
+      // ignore
+    }
+    setUpdateModalOpen(false);
+  };
 
   const handleRealtimeTx = useCallback(
     (tx: TransactionRecord) => {
@@ -571,6 +636,23 @@ function WorkspaceShell() {
               <span>{userEmail || accessEmail}</span>
             </div>
           )}
+          <button
+            type="button"
+            className="nav-btn"
+            onClick={() => setUpdateModalOpen(true)}
+            title="Kiểm tra cập nhật phiên bản mới từ GitHub"
+            style={{ justifyContent: 'space-between' }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
+              <span className="mono" style={{ fontSize: '12.5px' }}>Phiên bản v{APP_VERSION}</span>
+            </span>
+            {versionStatus?.update_available && (
+              <span className="badge badge-brand" style={{ fontSize: '10.5px', padding: '1px 6px' }}>
+                Mới
+              </span>
+            )}
+          </button>
           <button type="button" className="nav-btn nav-btn-logout" onClick={() => void handleLogout()}>
             <LogOut size={16} strokeWidth={1.85} aria-hidden="true" />
             <span>Đăng xuất</span>
@@ -600,6 +682,17 @@ function WorkspaceShell() {
           </div>
 
           <div className="topbar-right">
+            {versionStatus?.update_available && dismissedUpdateVer !== versionStatus.latest_version && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setUpdateModalOpen(true)}
+                title={`Có bản mới v${versionStatus.latest_version} trên GitHub — bấm để xem thay đổi & cập nhật`}
+              >
+                <Sparkles size={13} aria-hidden="true" />
+                <span>Có bản mới v{versionStatus.latest_version}</span>
+              </button>
+            )}
             <div
               className={`runtime-pill${runtimeOnline ? ' is-online' : ' is-offline'}`}
               title={
@@ -837,6 +930,14 @@ function WorkspaceShell() {
           setRefreshTick((n) => n + 1);
           setLastSyncClock(formatClock(new Date()));
         }}
+      />
+      <UpdateModal
+        open={updateModalOpen}
+        status={versionStatus}
+        checking={checkingVersion}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckNow={() => void checkForUpdates(true)}
+        onDismissVersion={handleDismissUpdateVersion}
       />
     </div>
   );
