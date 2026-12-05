@@ -51,12 +51,12 @@ export type OpenApiLinkStatus =
 
 export interface OpenApiConnectedMessage {
   type: 'connected';
-  key_id: string;
+  key_id: number;
   key_name: string;
-  scopes: string[];
+  scopes: OpenApiScope[];
   latest_event_id: number;
   replayed_count: number;
-  missed_events: number;
+  missed_events: boolean;
   timestamp: string;
 }
 
@@ -64,14 +64,14 @@ export interface OpenApiTransaction {
   id: number;
   bank_code: string;
   bank_name: string;
-  account_number: string;
+  account_number: string | null;
   amount: number;
   currency: 'VND';
   transaction_type: 'credit' | 'debit';
   order_code: string | null;
   reference_code: string | null;
   sender_name: string | null;
-  description: string | null;
+  description: string;
   transaction_date: string;
   created_at: string;
   balance_after: number | null;
@@ -157,18 +157,18 @@ const TOC_ITEMS = [
 const SCOPES_SPEC = [
   {
     scope: 'events:stream',
-    endpoints: 'WS /api/v1/stream, GET /api/v1/events',
+    endpoints: 'WS /api/v1/stream (hoặc transactions:read), GET /api/v1/events (hoặc transactions:read / links:read)',
     desc: 'Nhận luồng sự kiện realtime qua WebSocket Hibernation và đồng bộ bù missed events theo since_id.',
   },
   {
     scope: 'transactions:read',
-    endpoints: 'GET /api/v1/transactions*, GET /api/v1/bank-accounts, GET /userapi/*',
-    desc: 'Truy vấn lịch sử giao dịch, chi tiết giao dịch, danh sách tài khoản ngân hàng và API tương thích SePay.',
+    endpoints: 'GET /api/v1/transactions*, GET /api/v1/bank-accounts (hoặc links:read), WS /api/v1/stream, GET /api/v1/events, GET /userapi/*',
+    desc: 'Truy vấn lịch sử giao dịch, chi tiết giao dịch, danh sách tài khoản ngân hàng, stream sự kiện và API tương thích SePay.',
   },
   {
     scope: 'links:read',
-    endpoints: 'GET /api/v1/payment-links, GET /api/v1/payment-links/:slug_or_order',
-    desc: 'Xem danh sách và trạng thái thanh toán (pending, underpaid, paid, overpaid, expired, cancelled) của link thu tiền.',
+    endpoints: 'GET /api/v1/payment-links*, GET /api/v1/bank-accounts, GET /api/v1/events',
+    desc: 'Xem danh sách, trạng thái thanh toán (pending, underpaid, paid, overpaid, expired, cancelled) của link thu tiền và danh sách ngân hàng.',
   },
   {
     scope: 'links:write',
@@ -180,33 +180,38 @@ const SCOPES_SPEC = [
 const HTTP_ERRORS_SPEC = [
   {
     status: 400,
-    code: 'BAD_REQUEST',
-    meaning: 'Tham số query hoặc JSON body không hợp lệ (ví dụ amount <= 0, limit vượt ngưỡng).',
+    code: 'BAD_REQUEST · VALIDATION_ERROR · INVALID_BANK_ACCOUNT',
+    meaning: 'Payload JSON sai, amount <= 0, order_code sai định dạng, hoặc bank_code/account_number không khớp tài khoản shop.',
   },
   {
     status: 401,
-    code: 'UNAUTHORIZED',
-    meaning: 'Thiếu API Key, key sai/đã bị thu hồi, hoặc truyền ?api_key= trực tiếp trên URL.',
+    code: 'UNAUTHORIZED · QUERY_KEY_FORBIDDEN',
+    meaning: 'Thiếu API Key, key sai/bị tắt/thu hồi, hoặc truyền ?api_key= trực tiếp trên URL (bị từ chối ngay).',
   },
   {
     status: 403,
-    code: 'FORBIDDEN',
-    meaning: 'Key không có scope yêu cầu, Origin không nằm trong allowed_origins, hoặc tài nguyên bị lọc bởi allowed_banks / order_prefixes.',
+    code: 'INSUFFICIENT_SCOPE · ORIGIN_FORBIDDEN · BANK_FORBIDDEN · ORDER_PREFIX_FORBIDDEN',
+    meaning: 'Thiếu scope yêu cầu, Origin trình duyệt không nằm trong allowed_origins, hoặc ngân hàng / tiền tố mã đơn vượt phạm vi API Key.',
   },
   {
     status: 404,
     code: 'NOT_FOUND',
-    meaning: 'Không tìm thấy giao dịch, payment link hoặc endpoint.',
+    meaning: 'Không tìm thấy giao dịch, payment link (hoặc bị ẩn bởi bộ lọc key), hoặc endpoint.',
   },
   {
     status: 409,
-    code: 'CONFLICT',
-    meaning: 'Trùng order_code khi tạo payment link hoặc trạng thái hiện tại không thể huỷ (đã paid/cancelled).',
+    code: 'CONFLICT · ALREADY_PAID',
+    meaning: 'Trùng order_code khi tạo payment link (CONFLICT) hoặc link đã hoàn tất paid/overpaid nên không thể huỷ (ALREADY_PAID).',
+  },
+  {
+    status: 426,
+    code: 'UPGRADE_REQUIRED',
+    meaning: 'Gọi HTTP thường vào /api/v1/stream mà thiếu header Upgrade: websocket.',
   },
   {
     status: 429,
-    code: 'RATE_LIMITED',
-    meaning: 'Vượt hạn mức request/phút hoặc giới hạn kết nối WebSocket. Phản hồi luôn kèm header Retry-After và field retry_after (giây).',
+    code: 'RATE_LIMITED · TOO_MANY_CONNECTIONS',
+    meaning: 'Vượt 120 REST req/60s hoặc 20 WS upgrades/60s (RATE_LIMITED, kèm Retry-After/retry_after) hoặc vượt 100 kết nối WS toàn cục trên HTTP upgrade (TOO_MANY_CONNECTIONS).',
   },
 ] as const;
 
@@ -220,12 +225,12 @@ const TYPESCRIPT_DICTIONARY_CODE = `export type OpenApiLinkStatus =
 
 export interface OpenApiConnectedMessage {
   type: 'connected';
-  key_id: string;
+  key_id: number;
   key_name: string;
-  scopes: string[];
+  scopes: OpenApiScope[];
   latest_event_id: number;
   replayed_count: number;
-  missed_events: number;
+  missed_events: boolean;
   timestamp: string;
 }
 
@@ -241,14 +246,14 @@ export interface OpenApiTransaction {
   id: number;
   bank_code: string;
   bank_name: string;
-  account_number: string;
+  account_number: string | null;
   amount: number;
   currency: 'VND';
   transaction_type: 'credit' | 'debit';
   order_code: string | null;
   reference_code: string | null;
   sender_name: string | null;
-  description: string | null;
+  description: string;
   transaction_date: string;
   created_at: string;
   balance_after: number | null;
@@ -329,12 +334,12 @@ const SCHEMAS_DATA: SchemaDefinition[] = [
     subtitle: 'Khung JSON đầu tiên server đẩy xuống ngay khi WebSocket handshake thành công.',
     fields: [
       { field: 'type', type: `'connected'`, nullable: 'No', description: 'Định danh bản tin chào mừng.' },
-      { field: 'key_id', type: 'string', nullable: 'No', description: 'ID nội bộ của API Key đang kết nối.' },
+      { field: 'key_id', type: 'number', nullable: 'No', description: 'ID nội bộ (số nguyên) của API Key đang kết nối.' },
       { field: 'key_name', type: 'string', nullable: 'No', description: 'Tên gợi nhớ của API Key.' },
-      { field: 'scopes', type: 'string[]', nullable: 'No', description: 'Danh sách quyền được cấp cho key này.' },
+      { field: 'scopes', type: 'OpenApiScope[]', nullable: 'No', description: 'Danh sách quyền được cấp cho key này.' },
       { field: 'latest_event_id', type: 'number', nullable: 'No', description: 'Event ID mới nhất hiện có trong Durable Object SQLite.' },
       { field: 'replayed_count', type: 'number', nullable: 'No', description: 'Số event cũ đã được phát bù ngay sau handshake theo ?since_id.' },
-      { field: 'missed_events', type: 'number', nullable: 'No', description: 'Số event bị trôi ngoài cửa sổ 100 event của DO (nếu > 0 hãy gọi REST GET /api/v1/transactions).' },
+      { field: 'missed_events', type: 'boolean', nullable: 'No', description: 'true nếu có event bị trôi ngoài cửa sổ 100 event của DO (hãy gọi REST GET /api/v1/transactions để backfill).' },
       { field: 'timestamp', type: 'string', nullable: 'No', description: 'Thời điểm server tạo khung (ISO 8601 UTC).' },
     ],
   },
@@ -356,14 +361,14 @@ const SCHEMAS_DATA: SchemaDefinition[] = [
       { field: 'id', type: 'number', nullable: 'No', description: 'ID duy nhất của giao dịch trong hệ thống.' },
       { field: 'bank_code', type: 'string', nullable: 'No', description: 'Mã ngân hàng chuẩn (vd: MB, VCB, TCB, ACB, TPB).' },
       { field: 'bank_name', type: 'string', nullable: 'No', description: 'Tên đầy đủ ngân hàng.' },
-      { field: 'account_number', type: 'string', nullable: 'No', description: 'Số tài khoản thụ hưởng / phát sinh.' },
+      { field: 'account_number', type: 'string | null', nullable: 'Yes', description: 'Số tài khoản thụ hưởng / phát sinh (có thể null với một số nguồn).' },
       { field: 'amount', type: 'number', nullable: 'No', description: 'Số tiền giao dịch (số nguyên dương, đơn vị VND).' },
       { field: 'currency', type: `'VND'`, nullable: 'No', description: 'Đơn vị tiền tệ (mặc định VND).' },
       { field: 'transaction_type', type: `'credit' | 'debit'`, nullable: 'No', description: 'credit = tiền vào, debit = tiền ra (bị ẩn nếu allow_sensitive=false).' },
       { field: 'order_code', type: 'string | null', nullable: 'Yes', description: 'Mã đơn trích xuất tự động từ nội dung chuyển khoản.' },
       { field: 'reference_code', type: 'string | null', nullable: 'Yes', description: 'Mã tham chiếu ngân hàng (FT / Trace).' },
       { field: 'sender_name', type: 'string | null', nullable: 'Yes', description: 'Tên người chuyển (nếu parser nhận diện được).' },
-      { field: 'description', type: 'string | null', nullable: 'Yes', description: 'Nội dung chuyển khoản gốc.' },
+      { field: 'description', type: 'string', nullable: 'No', description: 'Nội dung chuyển khoản gốc (chuỗi rỗng nếu không có).' },
       { field: 'transaction_date', type: 'string', nullable: 'No', description: 'Thời điểm ngân hàng ghi nhận giao dịch (ISO 8601).' },
       { field: 'created_at', type: 'string', nullable: 'No', description: 'Thời điểm Pay Personal lưu vào hệ thống (ISO 8601).' },
       { field: 'balance_after', type: 'number | null', nullable: 'Yes', description: 'Số dư sau giao dịch; luôn trả null khi allow_sensitive = false.' },
@@ -491,13 +496,14 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     group: 'v1',
     method: 'WS',
     path: '/api/v1/stream?since_id=0',
-    scope: 'events:stream',
+    scope: 'events:stream | transactions:read',
     summary: 'Kết nối WebSocket Hibernation nhận sự kiện tiền về và cập nhật Payment Link theo thời gian thực.',
     notes: [
-      'Giới hạn kết nối: tối đa 5 socket/API Key, tối đa 100 socket toàn cục.',
-      'Kích thước frame gửi lên tối đa 256 bytes (chỉ cần gửi text "ping" mỗi 25s nếu client muốn keepalive chủ động; C++ edge trả "pong" không tốn GB-s).',
-      'Close codes: 1000 (Normal), 1008 (Key sai / hết quyền / Origin bị chặn), 1009 (Frame > 256B), 1011 (Quá tải kết nối hoặc lỗi nội bộ).',
-      'Trình duyệt bắt buộc truyền subprotocol ["pay-v1", "ppk_..."]. Server/CLI có thể dùng header Authorization: Bearer ppk_... hoặc X-Api-Key.',
+      'Chấp nhận API Key có scope events:stream hoặc transactions:read.',
+      'Giới hạn kết nối: tối đa 5 socket/API Key (mở socket thứ 6 sẽ đóng socket cũ nhất với code 1000 theo FIFO), tối đa 100 socket apikey toàn cục (vượt ngưỡng trả HTTP 429 TOO_MANY_CONNECTIONS khi upgrade), và tối đa 20 WS upgrades/60s (429 RATE_LIMITED).',
+      'Kích thước frame gửi lên tối đa 256 bytes (gửi text "ping" mỗi 25s nếu muốn keepalive chủ động; C++ edge trả "pong" không tốn GB-s).',
+      'Close codes: 1000 (Normal / FIFO vượt 5 socket), 1008 (Key bị thu hồi, tắt hoặc cập nhật quyền/bộ lọc khi đang kết nối), 1009 (Frame > 256B), 1011 (Lỗi WebSocket nội bộ).',
+      'Trình duyệt bắt buộc truyền subprotocol ["pay-v1", "ppk_..."] (server echo header Sec-WebSocket-Protocol: pay-v1). Server/CLI dùng Authorization: Bearer ppk_... hoặc X-Api-Key.',
     ],
     params: [
       {
@@ -526,12 +532,12 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
         JSON.stringify(
           {
             type: 'connected',
-            key_id: 'key_01JQ9X',
+            key_id: 1,
             key_name: 'Shop Backend',
             scopes: ['events:stream', 'transactions:read', 'links:read', 'links:write'],
             latest_event_id: 43,
             replayed_count: 1,
-            missed_events: 0,
+            missed_events: false,
             timestamp: '2026-12-05T05:30:00.000Z',
           },
           null,
@@ -572,7 +578,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     group: 'v1',
     method: 'GET',
     path: '/api/v1/events',
-    scope: 'events:stream',
+    scope: 'events:stream | transactions:read | links:read',
     etagSupport: true,
     summary: 'Lấy danh sách sự kiện gần nhất từ Durable Object SQLite (dùng cho polling hoặc bù event sau khi mất mạng).',
     params: [
@@ -585,7 +591,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     responseExample: () =>
       JSON.stringify(
         {
-          events: [
+          data: [
             {
               event_id: 44,
               type: 'payment_link.updated',
@@ -604,8 +610,10 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
               },
             },
           ],
-          latest_event_id: 44,
-          has_more: false,
+          meta: {
+            latest_event_id: 44,
+            count: 1,
+          },
         },
         null,
         2,
@@ -632,7 +640,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     responseExample: () =>
       JSON.stringify(
         {
-          transactions: [
+          data: [
             {
               id: 1024,
               bank_code: 'MB',
@@ -650,7 +658,10 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
               balance_after: null,
             },
           ],
-          count: 1,
+          meta: {
+            count: 1,
+            latest_id: 1024,
+          },
         },
         null,
         2,
@@ -672,7 +683,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     responseExample: () =>
       JSON.stringify(
         {
-          transaction: {
+          data: {
             id: 1024,
             bank_code: 'MB',
             bank_name: 'MBBank',
@@ -698,17 +709,16 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     group: 'v1',
     method: 'GET',
     path: '/api/v1/bank-accounts',
-    scope: 'transactions:read',
-    etagSupport: true,
+    scope: 'transactions:read | links:read',
     summary: 'Lấy danh sách tài khoản ngân hàng được phép truy cập (lọc theo allowed_banks nếu key có giới hạn).',
     params: [],
     requestExample: (origin) =>
       `curl -H "Authorization: Bearer ppk_your_key" "${origin}/api/v1/bank-accounts"`,
-    responseStatus: '200 OK · ETag supported',
+    responseStatus: '200 OK',
     responseExample: (origin) =>
       JSON.stringify(
         {
-          bank_accounts: [
+          data: [
             {
               id: 1,
               bank_code: 'MB',
@@ -718,7 +728,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
               account_holder: 'NGUYEN VAN A',
               default_prefix: 'DH',
               is_default: true,
-              qr_image_url: `${origin}/api/public/qr?bank=MB&account=0987654321`,
+              qr_image_url: `${origin}/img?bank=MB&acc=0987654321`,
             },
           ],
         },
@@ -732,8 +742,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     method: 'GET',
     path: '/api/v1/payment-links',
     scope: 'links:read',
-    etagSupport: true,
-    summary: 'Liệt kê các Payment Link thu tiền theo trạng thái.',
+    summary: 'Liệt kê các Payment Link thu tiền theo trạng thái (tính trạng thái expired ngay trên RAM, không ghi D1).',
     params: [
       {
         name: 'status',
@@ -746,11 +755,11 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     ],
     requestExample: (origin) =>
       `curl -H "Authorization: Bearer ppk_your_key" "${origin}/api/v1/payment-links?status=pending&limit=20"`,
-    responseStatus: '200 OK · ETag supported',
+    responseStatus: '200 OK',
     responseExample: (origin) =>
       JSON.stringify(
         {
-          payment_links: [
+          data: [
             {
               slug: 'dh1024-x9k2',
               order_code: 'DH1024',
@@ -767,7 +776,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
               account_number: '0987654321',
               account_holder: 'NGUYEN VAN A',
               checkout_url: `${origin}/pay/dh1024-x9k2`,
-              qr_image_url: `${origin}/api/public/pay/dh1024-x9k2/qr.png`,
+              qr_image_url: `${origin}/img?bank=MB&acc=0987654321&amount=250000&des=DH1024`,
               vietqr_payload: '00020101021238540010A00000072701240006970422011009876543210208QRIBFTTA530370454062500005802VN62100806DH10246304ABCD',
               matched_tx_id: null,
               expires_at: '2026-12-05T06:00:00.000Z',
@@ -789,9 +798,9 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     scope: 'links:write',
     summary: 'Tạo Payment Link VietQR mới, trả về URL trang thanh toán, ảnh QR và payload EMVCo.',
     params: [
-      { name: 'amount', in: 'body', type: 'number', required: true, description: 'Số tiền cần thu (VND, >= 0).' },
+      { name: 'amount', in: 'body', type: 'number', required: true, description: 'Số tiền cần thu (VND, bắt buộc > 0).' },
       { name: 'title', in: 'body', type: 'string', required: false, description: 'Tiêu đề hiển thị trên trang thanh toán.' },
-      { name: 'order_code', in: 'body', type: 'string', required: false, description: 'Mã đơn hàng (bỏ trống để tự sinh theo prefix tài khoản).' },
+      { name: 'order_code', in: 'body', type: 'string', required: false, description: 'Mã đơn hàng (bỏ trống để tự sinh theo prefix tài khoản hoặc order_prefixes của key).' },
       { name: 'customer_name', in: 'body', type: 'string', required: false, description: 'Tên khách hàng.' },
       { name: 'discount', in: 'body', type: 'number', required: false, description: 'Giảm giá (VND).' },
       { name: 'bank_code', in: 'body', type: 'string', required: false, description: 'Mã ngân hàng nhận tiền (mặc định tài khoản chính).' },
@@ -804,7 +813,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     responseExample: (origin) =>
       JSON.stringify(
         {
-          payment_link: {
+          data: {
             slug: 'dh1025-a4f8',
             order_code: 'DH1025',
             title: 'Đơn hàng #1025',
@@ -820,7 +829,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
             account_number: '0987654321',
             account_holder: 'NGUYEN VAN A',
             checkout_url: `${origin}/pay/dh1025-a4f8`,
-            qr_image_url: `${origin}/api/public/pay/dh1025-a4f8/qr.png`,
+            qr_image_url: `${origin}/img?bank=MB&acc=0987654321&amount=250000&des=DH1025`,
             vietqr_payload: '00020101021238540010A000000727...',
             matched_tx_id: null,
             expires_at: '2026-12-05T06:00:00.000Z',
@@ -839,17 +848,18 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     method: 'GET',
     path: '/api/v1/payment-links/:slug_or_order',
     scope: 'links:read',
+    etagSupport: true,
     summary: 'Tra cứu chi tiết và trạng thái đối soát của Payment Link bằng slug hoặc order_code.',
     params: [
       { name: 'slug_or_order', in: 'path', type: 'string', required: true, description: 'Slug (vd: dh1025-a4f8) hoặc order_code (vd: DH1025).' },
     ],
     requestExample: (origin) =>
       `curl -H "Authorization: Bearer ppk_your_key" "${origin}/api/v1/payment-links/DH1025"`,
-    responseStatus: '200 OK',
+    responseStatus: '200 OK · ETag supported',
     responseExample: (origin) =>
       JSON.stringify(
         {
-          payment_link: {
+          data: {
             slug: 'dh1025-a4f8',
             order_code: 'DH1025',
             title: 'Đơn hàng #1025',
@@ -865,7 +875,7 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
             account_number: '0987654321',
             account_holder: 'NGUYEN VAN A',
             checkout_url: `${origin}/pay/dh1025-a4f8`,
-            qr_image_url: `${origin}/api/public/pay/dh1025-a4f8/qr.png`,
+            qr_image_url: `${origin}/img?bank=MB&acc=0987654321&amount=250000&des=DH1025`,
             vietqr_payload: '00020101021238540010A000000727...',
             matched_tx_id: 1024,
             expires_at: '2026-12-05T06:00:00.000Z',
@@ -884,20 +894,38 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
     method: 'POST',
     path: '/api/v1/payment-links/:slug_or_order/cancel',
     scope: 'links:write',
-    summary: 'Huỷ một Payment Link đang ở trạng thái pending / underpaid.',
+    summary: 'Huỷ một Payment Link đang ở trạng thái pending / underpaid (trả 409 ALREADY_PAID nếu đã thanh toán).',
     params: [
       { name: 'slug_or_order', in: 'path', type: 'string', required: true, description: 'Slug hoặc order_code của link cần huỷ.' },
     ],
     requestExample: (origin) =>
       `curl -X POST -H "Authorization: Bearer ppk_your_key" \\\n  "${origin}/api/v1/payment-links/DH1025/cancel"`,
     responseStatus: '200 OK',
-    responseExample: () =>
+    responseExample: (origin) =>
       JSON.stringify(
         {
-          payment_link: {
+          data: {
             slug: 'dh1025-a4f8',
             order_code: 'DH1025',
+            title: 'Đơn hàng #1025',
+            customer_name: 'Lê An',
+            expected_amount: 250000,
+            paid_amount: 0,
+            remaining_amount: 250000,
+            discount: 0,
             status: 'cancelled',
+            bank_code: 'MB',
+            bank_bin: '970422',
+            bank_name: 'MBBank',
+            account_number: '0987654321',
+            account_holder: 'NGUYEN VAN A',
+            checkout_url: `${origin}/pay/dh1025-a4f8`,
+            qr_image_url: `${origin}/img?bank=MB&acc=0987654321&amount=250000&des=DH1025`,
+            vietqr_payload: '00020101021238540010A000000727...',
+            matched_tx_id: null,
+            expires_at: '2026-12-05T06:00:00.000Z',
+            paid_at: null,
+            created_at: '2026-12-05T05:30:00.000Z',
             updated_at: '2026-12-05T05:40:00.000Z',
           },
         },
@@ -934,14 +962,14 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
               bank_brand_name: 'MBBank',
               account_number: '0987654321',
               transaction_date: '2026-12-05 12:31:10',
-              amount_out: '0.00',
-              amount_in: '250000.00',
-              accumulated: '0.00',
+              amount_out: '0',
+              amount_in: '250000',
+              accumulated: '0',
               transaction_content: 'MBVCB.77123.DH1024',
               reference_number: 'FT263390019283',
               code: 'DH1024',
               sub_account: null,
-              bank_account_id: '1',
+              bank_account_id: 'MB',
             },
           ],
         },
@@ -973,12 +1001,14 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
             bank_brand_name: 'MBBank',
             account_number: '0987654321',
             transaction_date: '2026-12-05 12:31:10',
-            amount_out: '0.00',
-            amount_in: '250000.00',
-            accumulated: '0.00',
+            amount_out: '0',
+            amount_in: '250000',
+            accumulated: '0',
             transaction_content: 'MBVCB.77123.DH1024',
             reference_number: 'FT263390019283',
             code: 'DH1024',
+            sub_account: null,
+            bank_account_id: 'MB',
           },
         },
         null,
@@ -1005,8 +1035,8 @@ const ENDPOINTS_DATA: EndpointDoc[] = [
           bankaccounts: [
             {
               id: '1',
-              bank_short_name: 'MB',
-              bank_full_name: 'MBBank',
+              bank_short_name: 'MBBank',
+              bank_code: 'MB',
               account_number: '0987654321',
               account_holder_name: 'NGUYEN VAN A',
               active: '1',
@@ -1063,7 +1093,7 @@ function connect() {
 
     if (msg.type === 'connected') {
       lastEventId = Math.max(lastEventId, msg.latest_event_id);
-      if (msg.missed_events > 0) {
+      if (msg.missed_events) {
         // Bù giao dịch từ D1 nếu rớt mạng lâu hơn 100 event
         const res = await fetch(\`\${BASE_HTTP}/api/v1/transactions?limit=50\`, {
           headers: { Authorization: \`Bearer \${API_KEY}\` },
@@ -1122,7 +1152,7 @@ async def run_stream():
                         msg = json.loads(raw)
                         if msg.get("type") == "connected":
                             last_event_id = max(last_event_id, msg["latest_event_id"])
-                            if msg.get("missed_events", 0) > 0:
+                            if msg.get("missed_events"):
                                 async with httpx.AsyncClient() as client:
                                     r = await client.get(f"{BASE_HTTP}/api/v1/transactions", headers=headers)
                                     print("Backfill:", r.json())
@@ -1314,21 +1344,22 @@ function buildAiMarkdownSpec(origin: string): string {
 
 ## 1. Zero-Cost Architecture (Cloudflare Free)
 - **WebSocket Hibernation:** \`wss://<host>/api/v1/stream\` uses Durable Object Hibernation. Idle sockets consume \`0 GB-s\` and \`0\` D1 reads; \`ping\`/\`pong\` frames are handled at the C++ edge layer without waking the JS isolate.
-- **Missed Event Replay:** \`?since_id=<event_id>\` replays up to \`<= 100\` recent events directly from Durable Object SQLite. If \`connected.missed_events > 0\`, backfill via \`GET /api/v1/transactions\`.
-- **Conditional Caching:** REST list/event endpoints emit \`ETag\`; passing \`If-None-Match\` returns \`304 Not Modified\` with zero D1 reads/writes.
+- **Missed Event Replay:** \`?since_id=<event_id>\` replays up to \`<= 100\` recent events directly from Durable Object SQLite. If \`connected.missed_events === true\`, backfill via \`GET /api/v1/transactions\`.
+- **Conditional Caching:** \`/api/v1/openapi.json\`, \`/api/v1/events\`, \`/api/v1/transactions\`, and \`/api/v1/payment-links/:slug_or_order\` emit \`ETag\`; passing \`If-None-Match\` returns \`304 Not Modified\`.
+- **Zero-Write Payment Links:** \`GET /api/v1/payment-links\` and \`GET /api/v1/payment-links/:slug_or_order\` compute \`expired\` status in memory without writing to D1.
 
 ## 2. Authentication, Scopes, Filters & CORS
 - **API Key format:** \`ppk_...\`
 - **Server Auth:** \`Authorization: Bearer ppk_...\` or \`X-Api-Key: ppk_...\`
-- **Browser WebSocket Auth:** \`new WebSocket(url, ['pay-v1', 'ppk_...'])\` (subprotocol).
-- **Security:** \`?api_key=\` in the query string is **rejected** (\`401\`).
+- **Browser WebSocket Auth:** \`new WebSocket(url, ['pay-v1', 'ppk_...'])\` (subprotocol; server echoes \`Sec-WebSocket-Protocol: pay-v1\`).
+- **Security:** \`?api_key=\` in the query string is **rejected** (\`401 QUERY_KEY_FORBIDDEN\`).
 - **Scopes:**
-  - \`events:stream\`: \`WS /api/v1/stream\`, \`GET /api/v1/events\`
-  - \`transactions:read\`: \`GET /api/v1/transactions*\`, \`GET /api/v1/bank-accounts\`, \`GET /userapi/*\`
-  - \`links:read\`: \`GET /api/v1/payment-links*\`
+  - \`events:stream\`: \`WS /api/v1/stream\` (also accepts \`transactions:read\`), \`GET /api/v1/events\` (also accepts \`transactions:read\` / \`links:read\`)
+  - \`transactions:read\`: \`GET /api/v1/transactions*\`, \`GET /api/v1/bank-accounts\` (also accepts \`links:read\`), \`WS /api/v1/stream\`, \`GET /api/v1/events\`, \`GET /userapi/*\`
+  - \`links:read\`: \`GET /api/v1/payment-links*\`, \`GET /api/v1/bank-accounts\`, \`GET /api/v1/events\`
   - \`links:write\`: \`POST /api/v1/payment-links\`, \`POST /api/v1/payment-links/:slug_or_order/cancel\`
 - **Per-Key Filters & Privacy:** \`allowed_banks\`, \`order_prefixes\`, \`allowed_origins\` (CORS whitelist), \`allow_sensitive\` (\`false\` hides \`debit\` transactions and sets \`balance_after: null\`).
-- **Error Contract:** \`{ error: string, code: string, status: number, retry_after?: number }\` for HTTP \`400\`, \`401\`, \`403\`, \`404\`, \`409\`, \`429\` (with \`Retry-After\`).
+- **Error Contract:** \`{ error: string, code: string, status: number, retry_after?: number }\` for HTTP \`400\`, \`401\`, \`403\`, \`404\`, \`409\`, \`426\`, \`429\` (with \`Retry-After\`).
 
 ## 3. TypeScript Data Contracts
 \`\`\`ts
@@ -1986,7 +2017,7 @@ export function ApiDocsView() {
                     Durable Object lưu sẵn tối đa <code className="docs-inline-code">&lt;= 100</code> sự kiện gần nhất ngay trong <strong>DO SQLite nội bộ</strong>. Khi client mất mạng và kết nối lại với <code className="docs-inline-code">?since_id=42</code>, server phát bù tức thì các event bị lỡ (<code className="docs-inline-code">replayed_count</code>) mà không chạm tới D1.
                   </p>
                   <p className="docs-p" style={{ marginBottom: 0 }}>
-                    Nếu rớt mạng quá lâu vượt cửa sổ 100 event, trường <code className="docs-inline-code">missed_events &gt; 0</code> trong frame <code className="docs-inline-code">connected</code> sẽ báo hiệu cho client gọi <code className="docs-inline-code">GET /api/v1/transactions</code> để đồng bộ bù.
+                    Nếu rớt mạng quá lâu vượt cửa sổ 100 event, trường <code className="docs-inline-code">missed_events === true</code> trong frame <code className="docs-inline-code">connected</code> sẽ báo hiệu cho client gọi <code className="docs-inline-code">GET /api/v1/transactions</code> để đồng bộ bù.
                   </p>
                 </div>
 
@@ -1996,7 +2027,7 @@ export function ApiDocsView() {
                     <strong>ETag / If-None-Match → 304 Not Modified</strong>
                   </div>
                   <p className="docs-p">
-                    Các endpoint REST như <code className="docs-inline-code">/api/v1/events</code>, <code className="docs-inline-code">/api/v1/transactions</code>, <code className="docs-inline-code">/api/v1/payment-links</code> và <code className="docs-inline-code">/api/v1/bank-accounts</code> luôn trả về header <code className="docs-inline-code">ETag</code>.
+                    Các endpoint <code className="docs-inline-code">/api/v1/openapi.json</code>, <code className="docs-inline-code">/api/v1/events</code>, <code className="docs-inline-code">/api/v1/transactions</code> và <code className="docs-inline-code">/api/v1/payment-links/:slug_or_order</code> trả về header <code className="docs-inline-code">ETag</code>.
                   </p>
                   <p className="docs-p" style={{ marginBottom: 0 }}>
                     Khi client gửi kèm <code className="docs-inline-code">If-None-Match</code> khớp phiên bản mới nhất, Edge trả về <code className="docs-inline-code">304 Not Modified</code> với body rỗng — đạt <strong>0 D1 writes / 0 D1 reads</strong> cho các vòng poll kiểm tra trạng thái.
@@ -2311,7 +2342,7 @@ export function ApiDocsView() {
               <div>
                 <h2>5. Code mẫu WebSocket tự Reconnect + Bù since_id &amp; REST</h2>
                 <p className="panel-sub">
-                  Đầy đủ backoff luỹ tiến, ping 25s, cập nhật con trỏ since_id và fallback D1 khi missed_events &gt; 0.
+                  Đầy đủ backoff luỹ tiến, ping 25s, cập nhật con trỏ since_id và fallback D1 khi missed_events === true.
                 </p>
               </div>
               <div className="segmented" role="tablist" aria-label="Chọn ngôn ngữ code mẫu">

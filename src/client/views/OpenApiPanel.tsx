@@ -102,6 +102,7 @@ function buildSnippet(lang: SnippetLang, apiKey: string, origin: string): string
       return `// Node.js 22+ / TypeScript (Native WebSocket, không cần cài thư viện ngoài)
 const API_KEY = '${apiKey}';
 const WS_URL = '${wsBase}/api/v1/stream';
+const HTTP_URL = '${httpBase}';
 let sinceId = 0;
 let retryDelay = 1000;
 
@@ -121,7 +122,15 @@ function connect() {
     const msg = JSON.parse(String(ev.data));
     if (msg.type === 'connected') {
       sinceId = Math.max(sinceId, msg.latest_event_id || 0);
-      for (const missed of msg.missed_events || []) handleEvent(missed);
+      if (msg.missed_events) {
+        // Vượt cửa sổ 100 event của DO SQLite: gọi REST backfill
+        fetch(\`\${HTTP_URL}/api/v1/transactions?limit=50\`, {
+          headers: { Authorization: \`Bearer \${API_KEY}\` },
+        })
+          .then((r) => r.json())
+          .then((res) => console.log('Backfill:', res.data))
+          .catch(console.error);
+      }
       return;
     }
     handleEvent(msg);
@@ -177,9 +186,9 @@ async def listen():
                     msg = json.loads(raw)
                     if msg.get("type") == "connected":
                         since_id = max(since_id, msg.get("latest_event_id", 0))
-                        for missed in msg.get("missed_events", []):
-                            since_id = max(since_id, missed.get("event_id", 0))
-                            print("Missed:", missed)
+                        if msg.get("missed_events"):
+                            # Vượt cửa sổ 100 event của DO SQLite: gọi GET ${httpBase}/api/v1/transactions để backfill
+                            print("missed_events=True, cần backfill qua REST /api/v1/transactions")
                         continue
                     since_id = max(since_id, msg.get("event_id", 0))
                     if msg.get("test"):
@@ -246,16 +255,20 @@ func main() {
 \t\t\tif err != nil { break }
 \t\t\tif string(raw) == "pong" { continue }
 \t\t\tvar msg struct {
-\t\t\t\tType          string            \`json:"type"\`
-\t\t\t\tEventID       int64             \`json:"event_id"\`
-\t\t\t\tLatestEventID int64             \`json:"latest_event_id"\`
-\t\t\t\tMissedEvents  []json.RawMessage \`json:"missed_events"\`
-\t\t\t\tTest          bool              \`json:"test"\`
-\t\t\t\tData          json.RawMessage   \`json:"data"\`
+\t\t\t\tType          string          \`json:"type"\`
+\t\t\t\tEventID       int64           \`json:"event_id"\`
+\t\t\t\tLatestEventID int64           \`json:"latest_event_id"\`
+\t\t\t\tMissedEvents  bool            \`json:"missed_events"\`
+\t\t\t\tTest          bool            \`json:"test"\`
+\t\t\t\tData          json.RawMessage \`json:"data"\`
 \t\t\t}
 \t\t\tif json.Unmarshal(raw, &msg) == nil {
 \t\t\t\tif msg.LatestEventID > sinceID { sinceID = msg.LatestEventID }
 \t\t\t\tif msg.EventID > sinceID { sinceID = msg.EventID }
+\t\t\t\tif msg.Type == "connected" {
+\t\t\t\t\tif msg.MissedEvents { fmt.Println("missed_events=true, hãy backfill GET /api/v1/transactions") }
+\t\t\t\t\tcontinue
+\t\t\t\t}
 \t\t\t\tfmt.Println(msg.Type, string(msg.Data))
 \t\t\t}
 \t\t}
@@ -285,10 +298,14 @@ function connectPaymentStream() {
     const msg = JSON.parse(event.data);
     if (msg.type === 'connected') {
       sinceId = Math.max(sinceId, msg.latest_event_id || 0);
-      (msg.missed_events || []).forEach((m) => {
-        sinceId = Math.max(sinceId, m.event_id || 0);
-        console.log('Bù sự kiện:', m);
-      });
+      if (msg.missed_events) {
+        fetch(\`${httpBase}/api/v1/transactions?limit=50\`, {
+          headers: { Authorization: \`Bearer \${API_KEY}\` },
+        })
+          .then((r) => r.json())
+          .then((res) => console.log('Đồng bộ bù:', res.data))
+          .catch(console.error);
+      }
       return;
     }
     sinceId = Math.max(sinceId, msg.event_id || 0);

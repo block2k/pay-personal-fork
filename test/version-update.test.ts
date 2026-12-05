@@ -78,7 +78,7 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     ) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.2.1');
+    expect(APP_VERSION).toBe('1.3.0');
 
     expect(isNewerSemver('1.2.0', 'v1.3.0')).toBe(true);
     expect(isNewerSemver('1.2.0', '1.10.0')).toBe(true);
@@ -103,8 +103,8 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
         githubCalls += 1;
         return new Response(
           JSON.stringify({
-            tag_name: 'v1.3.0',
-            name: 'Pay Personal v1.3.0',
+            tag_name: 'v1.4.0',
+            name: 'Pay Personal v1.4.0',
             body: '### Mới\n- Web Push',
             html_url: 'https://evil.example/phish',
             draft: false,
@@ -134,7 +134,7 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
       };
     };
     expect(json1.data.current_version).toBe(APP_VERSION);
-    expect(json1.data.latest_version).toBe('1.3.0');
+    expect(json1.data.latest_version).toBe('1.4.0');
     expect(json1.data.update_available).toBe(true);
     expect(json1.data.release_url).toBe('https://github.com/ptn1411/pay-personal/releases');
     expect(json1.data.cached).toBe(false);
@@ -148,7 +148,7 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
     );
     const json2 = (await res2.json()) as { data: { cached: boolean; latest_version: string } };
     expect(json2.data.cached).toBe(true);
-    expect(json2.data.latest_version).toBe('1.3.0');
+    expect(json2.data.latest_version).toBe('1.4.0');
     expect(githubCalls).toBe(1);
 
     // ?force=1 bypasses cache and enforces 6/60s rate limit per IP
@@ -182,7 +182,7 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
         return new Response('Not Found', { status: 404 });
       }
       if (u === 'https://raw.githubusercontent.com/ptn1411/pay-personal/main/package.json') {
-        return new Response(JSON.stringify({ version: '1.3.0' }), {
+        return new Response(JSON.stringify({ version: '1.4.0' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -198,7 +198,7 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
     const pkgFallbackJson = (await pkgFallbackRes.json()) as {
       data: { latest_version: string; update_available: boolean; source: string };
     };
-    expect(pkgFallbackJson.data.latest_version).toBe('1.3.0');
+    expect(pkgFallbackJson.data.latest_version).toBe('1.4.0');
     expect(pkgFallbackJson.data.update_available).toBe(true);
     expect(pkgFallbackJson.data.source).toBe('github_package_json');
 

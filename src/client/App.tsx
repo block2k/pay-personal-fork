@@ -80,6 +80,9 @@ const MailboxView = lazy(() =>
 const WebhooksView = lazy(() =>
   import('./views/WebhooksView').then((m) => ({ default: m.WebhooksView })),
 );
+const ApiDocsView = lazy(() =>
+  import('./views/ApiDocsView').then((m) => ({ default: m.ApiDocsView })),
+);
 const PublicCheckoutView = lazy(() =>
   import('./views/PublicCheckoutView').then((m) => ({ default: m.PublicCheckoutView })),
 );
@@ -144,7 +147,7 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   billing: { label: 'In hoá đơn', shortDesc: 'In phiếu thu K58, K80, A5 & hoá đơn kèm mã QR' },
   inbound: { label: 'Kết nối nhận tin', shortDesc: 'Nhận tin báo tiền từ iPhone, Android hoặc Email ngân hàng' },
   mailbox: { label: 'Hộp thư đến', shortDesc: 'Đọc lại email ngân hàng và thư xác nhận vừa gửi vào' },
-  webhooks: { label: 'Báo đơn tự động', shortDesc: 'Tự báo đơn mới sang Web bán hàng hoặc nhóm chat' },
+  webhooks: { label: 'Báo đơn tự động', shortDesc: 'Webhook đẩy đơn tự động & API Mở Realtime (0đ Free)' },
   mcp: { label: 'Trợ lý AI quản lý', shortDesc: 'Cho phép trợ lý AI xem sổ thu chi, kiểm tra đơn & tạo mã QR' },
   settings: {
     label: 'Cài đặt cửa hàng',
@@ -947,12 +950,23 @@ export default function App() {
   const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
   const publicPayMatch = pathname.match(/^\/pay\/([a-zA-Z0-9_-]{4,32})\/?$/);
   const staffMatch = pathname.match(/^\/staff\/([a-zA-Z0-9_-]{8,128})\/?$/);
+  const docsMatch = pathname.match(/^\/docs\/?$/);
 
   useEffect(() => {
-    if (publicPayMatch || staffMatch) {
+    if (publicPayMatch || staffMatch || docsMatch) {
       document.documentElement.dataset.theme = readInitialTheme();
     }
-  }, [publicPayMatch, staffMatch]);
+  }, [publicPayMatch, staffMatch, docsMatch]);
+
+  if (docsMatch) {
+    return (
+      <ToastProvider>
+        <Suspense fallback={<RouteFallback />}>
+          <ApiDocsView />
+        </Suspense>
+      </ToastProvider>
+    );
+  }
 
   if (publicPayMatch) {
     return (
