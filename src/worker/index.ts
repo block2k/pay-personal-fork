@@ -1,7 +1,7 @@
 import QRCode from 'qrcode';
 import { findBank, VIETQR_BANKS } from '../shared/banks';
 import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
-import { sanitizeHalftonePreset } from '../shared/halftone';
+import { bytesToBase64, sanitizeHalftonePreset } from '../shared/halftone';
 import type {
   AdminAuthMethod,
   AdminPasswordSource,
@@ -20,6 +20,7 @@ import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } f
 import {
   fetchOpenAiCompatibleModels,
   resolveOpenAiEndpoints,
+  resolveOriginBoundSecret,
   resolveSubmittedAiApiKey,
 } from './openai-compat';
 import {
@@ -117,7 +118,7 @@ import {
   upsertPushSubscription,
   validatePushSubscriptionInput,
 } from './web-push';
-import { scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
+import { matchesImageMagicBytes, scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
 import { checkSystemVersion } from './updater';
 
 export { RealtimeHub } from './realtime';
@@ -954,6 +955,14 @@ async function handleApiRequest(
     }
     const cleanSlug = publicPayWsMatch[1].trim().toLowerCase();
     await ensureSchema(env.DB);
+    const wsRate = await consumeActionRateLimit(env.DB, `pub_ws:${getClientIp(request)}`, 20, 60);
+    if (!wsRate.allowed) {
+      return json(
+        { error: `Quá nhiều kết nối realtime. Vui lòng thử lại sau ${wsRate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(wsRate.retryAfterSec) },
+      );
+    }
     const exists = await env.DB
       .prepare('SELECT slug FROM payment_links WHERE slug = ? LIMIT 1')
       .bind(cleanSlug)
@@ -1579,6 +1588,14 @@ async function handleVisionVerifyReceipt(params: {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
     }
+    const visAdminRate = await consumeActionRateLimit(env.DB, `vis_admin:${getClientIp(request)}`, 20, 60);
+    if (!visAdminRate.allowed) {
+      return json(
+        { error: `Kiểm tra biên lai quá nhanh. Vui lòng thử lại sau ${visAdminRate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(visAdminRate.retryAfterSec) },
+      );
+    }
     const settings = await getSettings(env.DB, env);
     return handleVisionVerifyReceipt({ request, env, settings });
   }
@@ -1586,6 +1603,14 @@ async function handleVisionVerifyReceipt(params: {
   if (method === 'POST' && path === '/api/vision/scan-menu') {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const scanRate = await consumeActionRateLimit(env.DB, `menu_scan:${getClientIp(request)}`, 15, 60);
+    if (!scanRate.allowed) {
+      return json(
+        { error: `Quét menu AI quá nhanh. Vui lòng thử lại sau ${scanRate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(scanRate.retryAfterSec) },
+      );
     }
     const body = await readJsonBody<{ image_data_url?: string }>(request, MAX_VISION_JSON_BYTES);
     try {
@@ -1910,11 +1935,8 @@ async function handleVisionVerifyReceipt(params: {
       if (!bank || !accNum || !body.account_holder?.trim()) {
         return json({ error: 'Vui lòng chọn ngân hàng, số tài khoản và tên chủ tài khoản' }, 400);
       }
-      if (body.is_default) {
-        await env.DB.prepare('UPDATE bank_accounts SET is_default = 0').run();
-      }
       const nowIso = new Date().toISOString();
-      await env.DB
+      const insertStmt = env.DB
         .prepare(
           `INSERT INTO bank_accounts (
             bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix, is_default, created_at
@@ -1929,8 +1951,15 @@ async function handleVisionVerifyReceipt(params: {
           (body.default_prefix || 'DH').trim().toUpperCase(),
           body.is_default ? 1 : 0,
           nowIso,
-        )
-        .run();
+        );
+      if (body.is_default) {
+        await env.DB.batch([
+          env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
+          insertStmt,
+        ]);
+      } else {
+        await insertStmt.run();
+      }
       return json({ data: await listBankAccounts(env.DB) }, 201);
     }
   }
@@ -2133,6 +2162,14 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   if (method === 'POST' && path === '/api/catalog/test') {
+    const catRate = await consumeActionRateLimit(env.DB, `cat_test:${getClientIp(request)}`, 15, 60);
+    if (!catRate.allowed) {
+      return json(
+        { error: `Kiểm tra API danh mục quá nhanh. Vui lòng thử lại sau ${catRate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(catRate.retryAfterSec) },
+      );
+    }
     const body = await readJsonBody<{
       url?: string;
       api_key?: string;
@@ -2149,14 +2186,16 @@ async function handleVisionVerifyReceipt(params: {
         }
       } else {
         const cleanUrl = String(body.url || '').trim();
-        let apiKey = typeof body.api_key === 'string' ? body.api_key : '';
-        if (body.api_key === undefined && cleanUrl) {
-          const settings = await getSettings(env.DB, env);
-          if (cleanUrl === settings.catalog_api_url) {
-            apiKey = settings.catalog_api_key;
-          }
-        }
-        rawPayload = await fetchRemoteCatalogPayload(cleanUrl, apiKey, allowLocal);
+        const settings = await getSettings(env.DB, env);
+        const keyRes = resolveOriginBoundSecret({
+          storedUrl: settings.catalog_api_url,
+          storedSecret: settings.catalog_api_key,
+          targetUrl: cleanUrl,
+          submittedSecret: typeof body.api_key === 'string' ? body.api_key : undefined,
+          allowLocal,
+          secretLabel: 'API Key nguồn sản phẩm',
+        });
+        rawPayload = await fetchRemoteCatalogPayload(cleanUrl, keyRes.secret, allowLocal);
       }
       const report = inspectCatalogPayload(rawPayload, body.mapping);
       return json({ data: report });
@@ -2169,6 +2208,14 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   if (method === 'POST' && path === '/api/settings/fetch-logo') {
+    const logoRate = await consumeActionRateLimit(env.DB, `logo_fetch:${getClientIp(request)}`, 12, 60);
+    if (!logoRate.allowed) {
+      return json(
+        { error: `Tải ảnh logo quá nhanh. Vui lòng thử lại sau ${logoRate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(logoRate.retryAfterSec) },
+      );
+    }
     const body = await readJsonBody<{ url?: string }>(request, 8 * 1024);
     const cleanUrl = String(body.url || '').trim();
     if (!cleanUrl) {
@@ -2204,11 +2251,10 @@ async function handleVisionVerifyReceipt(params: {
       if (bytes.byteLength === 0) {
         return json({ error: 'Ảnh logo phải nhỏ hơn 1.5 MB' }, 400);
       }
-      let bin = '';
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      if (!matchesImageMagicBytes(mime, bytes)) {
+        return json({ error: 'Nội dung tải về không khớp chữ ký nhị phân của định dạng ảnh' }, 400);
       }
-      return json({ data: { data_url: `data:${mime};base64,${btoa(bin)}` } });
+      return json({ data: { data_url: `data:${mime};base64,${bytesToBase64(bytes)}` } });
     } catch (err) {
       return json(
         { error: err instanceof Error ? err.message : 'Không tải được ảnh logo từ đường dẫn này' },
@@ -2815,8 +2861,8 @@ export default {
     const work = Promise.all([
       retryDueDeliveries(env.DB, allowLocal),
       expireDuePaymentLinks(env.DB).then(async (expired) => {
-        for (const link of expired) {
-          await broadcastRealtimePaymentLink(env, link);
+        if (expired.length > 0) {
+          await Promise.all(expired.map((link) => broadcastRealtimePaymentLink(env, link)));
         }
       }),
       pruneExpiredAuthArtifacts(env.DB),

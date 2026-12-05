@@ -150,7 +150,7 @@ describe('Receipt 10-Template Studio, Custom Style & Logo API', () => {
         return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } });
       }
       if (url === 'https://cdn.example.com/shop-logo.png') {
-        return new Response(new Uint8Array([137, 80, 78, 71]), {
+        return new Response(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), {
           status: 200,
           headers: { 'Content-Type': 'image/png' },
         });

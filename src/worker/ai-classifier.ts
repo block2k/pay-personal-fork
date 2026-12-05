@@ -1,6 +1,6 @@
 import { findBank } from '../shared/banks';
 import type { AppSettings, ParsedTransactionResult } from '../shared/types';
-import { callOpenAiCompatibleChat } from './openai-compat';
+import { callOpenAiCompatibleChat, extractOpenAiTextAndJson } from './openai-compat';
 import { extractOrderId, isExplicitNonTransactionNotice } from './parser';
 
 export type AiClassifierProviderUsed =
@@ -64,34 +64,6 @@ export function shouldInvokeAiFallback(
       cleanText,
     );
   return hasMoneyOrPaymentCue;
-}
-
-function extractJsonObject(raw: unknown): AiClassifierPayload | null {
-  if (!raw) return null;
-  if (typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    if ('response' in obj) {
-      return extractJsonObject(obj.response);
-    }
-    return obj as AiClassifierPayload;
-  }
-  if (typeof raw !== 'string') return null;
-
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-
-  try {
-    const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as AiClassifierPayload)
-      : null;
-  } catch {
-    return null;
-  }
 }
 
 export function isAiRuntimeAvailable(
@@ -243,7 +215,7 @@ export async function classifyWithWorkersAi(params: {
         allowLocal: params.allowLocal,
       });
 
-      const data = (chatRes.parsedJson || extractJsonObject(chatRes.rawText)) as AiClassifierPayload | null;
+      const data = (chatRes.parsedJson || extractOpenAiTextAndJson(chatRes.rawText).json) as AiClassifierPayload | null;
       if (data && typeof data.is_transaction === 'boolean') {
         const applied = applyClassifiedPayload({
           data,
@@ -305,7 +277,7 @@ export async function classifyWithWorkersAi(params: {
     });
 
     const rawOutput = await Promise.race([aiPromise, timeoutPromise]);
-    const data = extractJsonObject(rawOutput);
+    const data = extractOpenAiTextAndJson(rawOutput).json as AiClassifierPayload | null;
     if (!data || typeof data.is_transaction !== 'boolean') {
       return {
         result: params.fallback,

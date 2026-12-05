@@ -1,3 +1,5 @@
+import { readResponseBytesBounded } from './catalog-fetcher';
+
 export interface AutoBindEmailDomainInput {
   domain: string;
   localPart?: string;
@@ -69,9 +71,14 @@ async function cfRequest<T>(
     },
     signal: AbortSignal.timeout(15_000),
   });
+  const bytes = await readResponseBytesBounded(
+    res,
+    256 * 1024,
+    'Phản hồi từ Cloudflare API vượt quá 256 KB',
+  );
   let data: CfApiEnvelope<T>;
   try {
-    data = (await res.json()) as CfApiEnvelope<T>;
+    data = JSON.parse(new TextDecoder().decode(bytes)) as CfApiEnvelope<T>;
   } catch {
     throw new Error(`Cloudflare API trả về dữ liệu không phải JSON (HTTP ${res.status})`);
   }

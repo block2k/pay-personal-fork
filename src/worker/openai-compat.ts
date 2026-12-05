@@ -49,8 +49,68 @@ export function maskSecretPreview(secret: string | undefined | null): string {
 }
 
 /**
- * Resolves the API key to use/persist for a target Base URL while blocking credential
- * exfiltration across origins when the caller omits or passes a masked placeholder key.
+ * Resolves a secret bound to a remote service origin while blocking credential
+ * exfiltration across origins when the caller omits or passes a masked placeholder.
+ */
+export function resolveOriginBoundSecret(params: {
+  storedUrl: string;
+  storedSecret: string;
+  targetUrl: string;
+  submittedSecret?: string;
+  allowLocal?: boolean;
+  secretLabel?: string;
+}): { shouldUpdate: boolean; secret: string } {
+  const allowLocal = Boolean(params.allowLocal);
+  const storedUrl = params.storedUrl.trim();
+  const targetUrl = params.targetUrl.trim();
+  const label = params.secretLabel || 'API Key';
+
+  let oldOrigin: string | null = null;
+  if (storedUrl) {
+    try {
+      oldOrigin = assertAllowedWebhookUrl(storedUrl, allowLocal).origin;
+    } catch {
+      oldOrigin = null;
+    }
+  }
+  const newOrigin = targetUrl ? assertAllowedWebhookUrl(targetUrl, allowLocal).origin : null;
+  const crossOriginWithStoredSecret = Boolean(
+    params.storedSecret.trim() && newOrigin && newOrigin !== oldOrigin,
+  );
+
+  if (params.submittedSecret === undefined) {
+    if (crossOriginWithStoredSecret) {
+      throw new Error(
+        `Khi đổi tên miền URL đích, vui lòng nhập lại ${label} tương ứng để bảo mật khoá hiện tại`,
+      );
+    }
+    return { shouldUpdate: false, secret: params.storedSecret };
+  }
+
+  const cleanSubmitted = params.submittedSecret.trim();
+  if (isMaskedSecretPlaceholder(cleanSubmitted)) {
+    if (crossOriginWithStoredSecret) {
+      throw new Error(
+        `Khi đổi tên miền URL đích, vui lòng nhập lại ${label} tương ứng để bảo mật khoá hiện tại`,
+      );
+    }
+    return { shouldUpdate: false, secret: params.storedSecret };
+  }
+
+  if (!cleanSubmitted) {
+    return { shouldUpdate: true, secret: '' };
+  }
+
+  if (cleanSubmitted.length > 512 || /[\s\u0000-\u001f\u007f]/.test(cleanSubmitted)) {
+    throw new Error(`${label} không hợp lệ (không được chứa khoảng trắng hoặc ký tự điều khiển)`);
+  }
+
+  return { shouldUpdate: true, secret: cleanSubmitted };
+}
+
+/**
+ * Resolves the AI API key to use/persist for a target Base URL while blocking
+ * cross-origin credential exfiltration when omitting or sending a masked key.
  */
 export function resolveSubmittedAiApiKey(params: {
   storedBaseUrl: string;
@@ -59,45 +119,15 @@ export function resolveSubmittedAiApiKey(params: {
   submittedApiKey?: string;
   allowLocal?: boolean;
 }): { shouldUpdate: boolean; apiKey: string } {
-  const allowLocal = Boolean(params.allowLocal);
-  const storedUrl = params.storedBaseUrl.trim();
-  const targetUrl = params.targetBaseUrl.trim();
-
-  let oldOrigin: string | null = null;
-  if (storedUrl) {
-    try {
-      oldOrigin = resolveOpenAiEndpoints(storedUrl, allowLocal).origin;
-    } catch {
-      oldOrigin = null;
-    }
-  }
-  const newOrigin = targetUrl ? resolveOpenAiEndpoints(targetUrl, allowLocal).origin : null;
-  const crossOriginWithStoredKey = Boolean(params.storedApiKey.trim() && newOrigin && newOrigin !== oldOrigin);
-
-  if (params.submittedApiKey === undefined) {
-    if (crossOriginWithStoredKey) {
-      throw new Error('Khi đổi tên miền Base URL của API AI, vui lòng nhập lại API Key tương ứng để bảo mật khoá hiện tại');
-    }
-    return { shouldUpdate: false, apiKey: params.storedApiKey };
-  }
-
-  const cleanSubmitted = params.submittedApiKey.trim();
-  if (isMaskedSecretPlaceholder(cleanSubmitted)) {
-    if (crossOriginWithStoredKey) {
-      throw new Error('Khi đổi tên miền Base URL của API AI, vui lòng nhập lại API Key tương ứng để bảo mật khoá hiện tại');
-    }
-    return { shouldUpdate: false, apiKey: params.storedApiKey };
-  }
-
-  if (!cleanSubmitted) {
-    return { shouldUpdate: true, apiKey: '' };
-  }
-
-  if (cleanSubmitted.length > 512 || /[\s\u0000-\u001f\u007f]/.test(cleanSubmitted)) {
-    throw new Error('API Key AI không hợp lệ (không được chứa khoảng trắng hoặc ký tự điều khiển)');
-  }
-
-  return { shouldUpdate: true, apiKey: cleanSubmitted };
+  const res = resolveOriginBoundSecret({
+    storedUrl: params.storedBaseUrl,
+    storedSecret: params.storedApiKey,
+    targetUrl: params.targetBaseUrl,
+    submittedSecret: params.submittedApiKey,
+    allowLocal: params.allowLocal,
+    secretLabel: 'API Key AI',
+  });
+  return { shouldUpdate: res.shouldUpdate, apiKey: res.secret };
 }
 
 function redactKeyFromText(text: string, apiKey?: string): string {
@@ -150,6 +180,8 @@ export function extractOpenAiTextAndJson(raw: unknown): {
       rawText = obj.response;
     } else if (obj.response && typeof obj.response === 'object' && !Array.isArray(obj.response)) {
       return { text: JSON.stringify(obj.response), json: obj.response as Record<string, unknown> };
+    } else if ('is_transaction' in obj || 'amount' in obj || 'items' in obj) {
+      return { text: JSON.stringify(obj), json: obj as Record<string, unknown> };
     }
   }
 

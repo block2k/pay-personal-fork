@@ -27,10 +27,22 @@ function getEdgeCache(): Cache | undefined {
 
 function sanitizeReleaseUrl(rawUrl: unknown, repo: string): string {
   const defaultUrl = `https://github.com/${repo}/releases`;
-  if (typeof rawUrl !== 'string') return defaultUrl;
-  const trimmed = rawUrl.trim();
-  if (trimmed.startsWith(`https://github.com/${repo}/`)) {
-    return trimmed;
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return defaultUrl;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com') {
+      return defaultUrl;
+    }
+    if (parsed.username || parsed.password) {
+      return defaultUrl;
+    }
+    const expectedPrefix = `/${repo.toLowerCase()}/releases`;
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (lowerPath === expectedPrefix || lowerPath.startsWith(`${expectedPrefix}/`)) {
+      return parsed.toString();
+    }
+  } catch {
+    // fall through
   }
   return defaultUrl;
 }

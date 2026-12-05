@@ -42,13 +42,21 @@ import {
 } from './crypto';
 import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
-import { maskSecretPreview, resolveOpenAiEndpoints, resolveSubmittedAiApiKey } from './openai-compat';
+import {
+  isMaskedSecretPlaceholder,
+  maskSecretPreview,
+  resolveOpenAiEndpoints,
+  resolveOriginBoundSecret,
+  resolveSubmittedAiApiKey,
+} from './openai-compat';
 
 export function redactSettingsForClient(settings: AppSettings): AppSettings {
   return {
     ...settings,
     ai_custom_has_key: Boolean(settings.ai_custom_api_key),
     ai_custom_api_key: maskSecretPreview(settings.ai_custom_api_key),
+    catalog_api_key: maskSecretPreview(settings.catalog_api_key),
+    telegram_bot_token: maskSecretPreview(settings.telegram_bot_token),
   };
 }
 
@@ -1118,10 +1126,12 @@ export async function updateSettings(
       throw new Error('Telegram Bot Token không hợp lệ');
     }
     const cleanToken = patch.telegram_bot_token.trim();
-    if (cleanToken && !/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(cleanToken)) {
-      throw new Error('Telegram Bot Token không đúng định dạng từ @BotFather');
+    if (!isMaskedSecretPlaceholder(cleanToken)) {
+      if (cleanToken && !/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(cleanToken)) {
+        throw new Error('Telegram Bot Token không đúng định dạng từ @BotFather');
+      }
+      entries.push(['telegram_bot_token', cleanToken]);
     }
-    entries.push(['telegram_bot_token', cleanToken]);
   }
   if (patch.telegram_chat_id !== undefined) {
     if (typeof patch.telegram_chat_id !== 'string') {
@@ -1296,15 +1306,35 @@ export async function updateSettings(
     }
     entries.push(['bill_next_seq', String(seq)]);
   }
-  if (patch.catalog_api_url !== undefined) {
-    const cleanCatalogUrl = String(patch.catalog_api_url || '').trim().slice(0, 500);
-    if (cleanCatalogUrl) {
-      assertAllowedWebhookUrl(cleanCatalogUrl, env.ALLOW_LOCAL_WEBHOOKS === 'true');
+  if (patch.catalog_api_url !== undefined || patch.catalog_api_key !== undefined) {
+    const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+    const currentCatalogSettings = await getSettings(db, env);
+    let nextCatalogUrl = currentCatalogSettings.catalog_api_url;
+
+    if (patch.catalog_api_url !== undefined) {
+      const cleanCatalogUrl = String(patch.catalog_api_url || '').trim().slice(0, 500);
+      if (cleanCatalogUrl) {
+        assertAllowedWebhookUrl(cleanCatalogUrl, allowLocal);
+      }
+      nextCatalogUrl = cleanCatalogUrl;
+      entries.push(['catalog_api_url', cleanCatalogUrl]);
     }
-    entries.push(['catalog_api_url', cleanCatalogUrl]);
-  }
-  if (patch.catalog_api_key !== undefined) {
-    entries.push(['catalog_api_key', String(patch.catalog_api_key || '').trim().slice(0, 512)]);
+
+    if (patch.catalog_api_key !== undefined && typeof patch.catalog_api_key !== 'string') {
+      throw new Error('API Key nguồn sản phẩm không hợp lệ');
+    }
+
+    const catalogKeyRes = resolveOriginBoundSecret({
+      storedUrl: currentCatalogSettings.catalog_api_url,
+      storedSecret: currentCatalogSettings.catalog_api_key,
+      targetUrl: nextCatalogUrl,
+      submittedSecret: patch.catalog_api_key,
+      allowLocal,
+      secretLabel: 'API Key nguồn sản phẩm',
+    });
+    if (catalogKeyRes.shouldUpdate) {
+      entries.push(['catalog_api_key', catalogKeyRes.secret]);
+    }
   }
   if (patch.catalog_mapping !== undefined) {
     entries.push(['catalog_mapping', JSON.stringify(sanitizeCatalogMapping(patch.catalog_mapping))]);

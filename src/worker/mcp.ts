@@ -11,6 +11,7 @@ import {
 } from '../shared/catalog';
 import {
   buildDefaultHalftoneArtGrid,
+  bytesToBase64,
   CANONICAL_HALFTONE_GRID_W,
   normalizeColorMode,
   normalizeDitherMethod,
@@ -45,6 +46,7 @@ import type {
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
 import { classifyWithWorkersAi, isAiRuntimeAvailable } from './ai-classifier';
+import { resolveOriginBoundSecret } from './openai-compat';
 import { verifyTransferReceiptImage, VisionInputError } from './vision';
 import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
 import { sha256Hex, timingSafeEqualStr } from './crypto';
@@ -94,14 +96,6 @@ const MAX_BATCH_SIZE = 20;
 const MAX_MCP_BYTES = 256 * 1024;
 const MCP_SERVER_INSTRUCTIONS =
   'Pay Personal MCP (VietQR, VND & SePay webhooks). VND uses integers. Order codes: uppercase alphanumeric (e.g. DH1024). QR/links require shop bank_accounts allowlist (omit bank_code/account_number for default). Read: get_dashboard_summary, list_transactions, check_order_payment, generate_vietqr, get_shop_settings. Write (mcp_allow_write + mcp:write): create_payment_link, update_shop_settings, configure_receipt_style.';
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -2105,6 +2099,15 @@ async function executeMcpTool(
         const targetUrl = args.url !== undefined ? String(args.url).trim() : settings.catalog_api_url;
         const shouldSave = args.save !== false;
 
+        const keyRes = resolveOriginBoundSecret({
+          storedUrl: settings.catalog_api_url,
+          storedSecret: settings.catalog_api_key,
+          targetUrl,
+          submittedSecret: typeof args.api_key === 'string' ? args.api_key : undefined,
+          allowLocal,
+          secretLabel: 'API Key nguồn sản phẩm',
+        });
+
         let report: CatalogInspectionResult | null = null;
         if (args.sample_json !== undefined) {
           let parsedSample: unknown = args.sample_json;
@@ -2117,13 +2120,7 @@ async function executeMcpTool(
           }
           report = inspectCatalogPayload(parsedSample, nextMapping);
         } else if (targetUrl) {
-          const keyToUse =
-            typeof args.api_key === 'string'
-              ? args.api_key
-              : targetUrl === settings.catalog_api_url
-                ? settings.catalog_api_key
-                : '';
-          const rawPayload = await fetchRemoteCatalogPayload(targetUrl, keyToUse, allowLocal);
+          const rawPayload = await fetchRemoteCatalogPayload(targetUrl, keyRes.secret, allowLocal);
           report = inspectCatalogPayload(rawPayload, nextMapping);
         } else if (args.url !== '') {
           return {

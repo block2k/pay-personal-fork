@@ -1,4 +1,5 @@
 import { findBank } from '../shared/banks';
+import { bytesToBase64 } from '../shared/halftone';
 import type {
   AppSettings,
   BankAccountRecord,
@@ -49,15 +50,7 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return bytes;
 }
 
-function encodeBytesToBase64(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
-
-function matchesMagicBytes(mime: string, bytes: Uint8Array): boolean {
+export function matchesImageMagicBytes(mime: string, bytes: Uint8Array): boolean {
   if (mime === 'image/png') {
     if (bytes.length < 8) return false;
     return (
@@ -79,6 +72,17 @@ function matchesMagicBytes(mime: string, bytes: Uint8Array): boolean {
     const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
     const webp = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
     return riff === 'RIFF' && webp === 'WEBP';
+  }
+  if (mime === 'image/gif') {
+    return (
+      bytes.length >= 6 &&
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    );
   }
   return false;
 }
@@ -107,74 +111,15 @@ export function parseAndValidateImageDataUrl(rawUrl: unknown): {
   if (bytes.byteLength > MAX_VISION_IMAGE_BYTES) {
     throw new VisionInputError(413, 'Ảnh tải lên vượt quá giới hạn 1.5 MB');
   }
-  if (!matchesMagicBytes(mime, bytes)) {
+  if (!matchesImageMagicBytes(mime, bytes)) {
     throw new VisionInputError(400, 'Định dạng file ảnh không hợp lệ hoặc không khớp chữ ký nhị phân');
   }
 
   return {
     mime,
     bytes,
-    dataUrl: `data:${mime};base64,${encodeBytesToBase64(bytes)}`,
+    dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}`,
   };
-}
-
-function extractJsonObject(rawText: string): Record<string, unknown> | null {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```$/i, '')
-    .trim();
-
-  try {
-    const direct = JSON.parse(cleaned);
-    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return direct as Record<string, unknown>;
-    }
-  } catch {
-    // Fallback to outer brace slice below
-  }
-
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start >= 0 && end > start) {
-    try {
-      const sliced = JSON.parse(cleaned.slice(start, end + 1));
-      if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
-        return sliced as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function extractAiTextResponse(output: unknown): Record<string, unknown> | null {
-  if (typeof output === 'string') {
-    return extractJsonObject(output);
-  }
-  if (!output || typeof output !== 'object') return null;
-
-  const obj = output as {
-    response?: unknown;
-    choices?: Array<{ message?: { content?: unknown } }>;
-  };
-
-  if (typeof obj.response === 'string') {
-    return extractJsonObject(obj.response);
-  }
-  if (obj.response && typeof obj.response === 'object' && !Array.isArray(obj.response)) {
-    return obj.response as Record<string, unknown>;
-  }
-  const choiceText = obj.choices?.[0]?.message?.content;
-  if (typeof choiceText === 'string') {
-    return extractJsonObject(choiceText);
-  }
-  if ('amount' in obj || 'items' in obj) {
-    return obj as unknown as Record<string, unknown>;
-  }
-  return null;
 }
 
 async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -258,7 +203,7 @@ export async function runVisionJsonPrompt(params: {
   for (const model of VISION_MODELS) {
     try {
       const out = await runWithTimeout(runner.run(model, payload), VISION_TIMEOUT_MS);
-      const parsed = extractAiTextResponse(out);
+      const parsed = extractOpenAiTextAndJson(out).json;
       if (parsed) {
         return { parsed, modelUsed: model };
       }
@@ -269,7 +214,7 @@ export async function runVisionJsonPrompt(params: {
         try {
           await runWithTimeout(runner.run(model, { prompt: 'agree' }), VISION_TIMEOUT_MS);
           const retryOut = await runWithTimeout(runner.run(model, payload), VISION_TIMEOUT_MS);
-          const retryParsed = extractAiTextResponse(retryOut);
+          const retryParsed = extractOpenAiTextAndJson(retryOut).json;
           if (retryParsed) {
             return { parsed: retryParsed, modelUsed: model };
           }

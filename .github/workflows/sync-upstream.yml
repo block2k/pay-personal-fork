@@ -25,7 +25,7 @@ jobs:
         env:
           UPSTREAM_REPO: ${{ inputs.upstream_repo || 'ptn1411/pay-personal' }}
         run: |
-          if ! printf '%s' "$UPSTREAM_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+          if ! printf '%s' "$UPSTREAM_REPO" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,98}/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}$' || printf '%s' "$UPSTREAM_REPO" | grep -Fq '..'; then
             echo "Invalid upstream_repo format: $UPSTREAM_REPO"
             exit 1
           fi
@@ -33,8 +33,33 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
           git fetch upstream main
-          if ! git merge upstream/main --no-edit; then
-            git merge --abort || true
-            git merge upstream/main --allow-unrelated-histories -X theirs --no-edit
+          if ! git merge-base HEAD upstream/main >/dev/null 2>&1; then
+            echo "Refusing to merge unrelated repository history from $UPSTREAM_REPO"
+            exit 1
           fi
-          git push origin HEAD:main
+          if ! git merge upstream/main --no-edit; then
+            echo "Merge conflict detected while syncing $UPSTREAM_REPO. Please resolve conflicts manually."
+            git merge --abort || true
+            exit 1
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify build & tests before pushing
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
+
+      - name: Push synced branch
+        run: git push origin HEAD:main

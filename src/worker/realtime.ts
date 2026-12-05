@@ -10,6 +10,9 @@ import { retryDueDeliveries } from './dispatcher';
 import type { Env } from './env';
 
 const MAX_RECENT_EVENTS = 25;
+const MAX_CHECKOUT_SOCKETS_PER_SLUG = 25;
+const MAX_TOTAL_CHECKOUT_SOCKETS = 200;
+const MAX_WS_MESSAGE_BYTES = 256;
 
 function sanitizeForStaff(tx: TransactionRecord): TransactionRecord {
   return {
@@ -83,9 +86,39 @@ export class RealtimeHub extends DurableObject<Env> {
       return new Response('Missing checkout slug', { status: 400 });
     }
 
+    const hasTagSupport = typeof this.ctx.getTags === 'function';
+    const tag = role === 'checkout' ? `checkout:${slug}` : role;
+    if (role === 'checkout') {
+      const allSockets = this.ctx.getWebSockets();
+      let totalCheckout = 0;
+      const sameSlugSockets: WebSocket[] = [];
+      for (const ws of allSockets) {
+        const att = this.readAttachment(ws);
+        if (att?.role === 'checkout') {
+          totalCheckout += 1;
+          if (att.slug === slug) {
+            sameSlugSockets.push(ws);
+          }
+        }
+      }
+      const taggedSlugSockets = hasTagSupport ? this.ctx.getWebSockets(tag) : sameSlugSockets;
+      if (totalCheckout >= MAX_TOTAL_CHECKOUT_SOCKETS && taggedSlugSockets.length < MAX_CHECKOUT_SOCKETS_PER_SLUG) {
+        return new Response('Too many active checkout connections', { status: 429 });
+      }
+      if (taggedSlugSockets.length >= MAX_CHECKOUT_SOCKETS_PER_SLUG) {
+        const excess = taggedSlugSockets.length - MAX_CHECKOUT_SOCKETS_PER_SLUG + 1;
+        for (let i = 0; i < excess; i += 1) {
+          try {
+            taggedSlugSockets[i].close(1000, 'Superseded by newer checkout connection');
+          } catch {
+            // already closed
+          }
+        }
+      }
+    }
+
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-    const tag = role === 'checkout' ? `checkout:${slug}` : role;
     this.ctx.acceptWebSocket(server, [tag]);
     const attachable = server as WebSocket & { serializeAttachment?: (val: unknown) => void };
     if (role === 'checkout') {
@@ -353,10 +386,12 @@ export class RealtimeHub extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const allowLocal = this.env.ALLOW_LOCAL_WEBHOOKS === 'true';
-    await retryDueDeliveries(this.env.DB, allowLocal);
-    const expiredLinks = await expireDuePaymentLinks(this.env.DB);
-    for (const link of expiredLinks) {
-      await this.broadcastPaymentLinkUpdate(link);
+    const [, expiredLinks] = await Promise.all([
+      retryDueDeliveries(this.env.DB, allowLocal),
+      expireDuePaymentLinks(this.env.DB),
+    ]);
+    if (expiredLinks.length > 0) {
+      await Promise.all(expiredLinks.map((link) => this.broadcastPaymentLinkUpdate(link)));
     }
     const nextMs = await getNextScheduledWorkEpochMs(this.env.DB);
     if (nextMs !== null && typeof this.ctx.storage?.setAlarm === 'function') {
@@ -365,13 +400,38 @@ export class RealtimeHub extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== 'string') return;
-    if (message === 'ping') {
+    if (typeof message !== 'string') {
+      if (message instanceof ArrayBuffer && message.byteLength > MAX_WS_MESSAGE_BYTES) {
+        try {
+          ws.close(1009, 'Message too large');
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (message.length > MAX_WS_MESSAGE_BYTES) {
+      try {
+        ws.close(1009, 'Message too large');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const trimmed = message.trim();
+    if (trimmed === 'ping') {
       ws.send('pong');
       return;
     }
-    if (message.includes('"ping"')) {
-      ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as { type?: unknown };
+        if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+        }
+      } catch {
+        // ignore invalid JSON frames
+      }
     }
   }
 

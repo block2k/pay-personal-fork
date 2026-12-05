@@ -146,11 +146,14 @@ async function commitParsedTransaction(params: {
   preview: string;
   rawData: string;
   parsed: ParsedTransactionResult;
+  settings?: AppSettings;
   waitUntil?: (promise: Promise<unknown>) => void;
 }): Promise<IngestOutcome> {
   const { db, env, channel, sender, recipient, subject, preview, rawData, parsed, waitUntil } = params;
-  await ensureSchema(db);
-  const settings = await getSettings(db, env);
+  const settings = params.settings ?? (await (async () => {
+    await ensureSchema(db);
+    return getSettings(db, env);
+  })());
   const nowIso = new Date().toISOString();
 
   let eventKey = params.externalEventId.trim();
@@ -272,11 +275,6 @@ async function commitParsedTransaction(params: {
       parsed,
     };
   };
-
-  if (parsed.order_id) {
-    const dupRow = await findWindowDup();
-    if (dupRow) return markWindowDuplicate(dupRow);
-  }
 
   const txDateIso = (() => {
     if (parsed.transaction_date) {
@@ -664,6 +662,7 @@ export async function ingestRawMimeEmail(params: {
       messageId: typeof msgIdHeader === 'string' ? msgIdHeader : null,
     }),
     parsed,
+    settings,
     waitUntil,
   });
 }
@@ -788,6 +787,7 @@ export async function ingestJsonEmail(params: {
       messageId: body.message_id || null,
     }),
     parsed,
+    settings,
     waitUntil,
   });
 }
@@ -1046,6 +1046,7 @@ export async function ingestWebhookJson(params: {
           preview: seg.slice(0, 300),
           rawData: seg,
           parsed: segParsed,
+          settings,
           waitUntil,
         });
         outcomes.push(itemOutcome);
@@ -1099,6 +1100,7 @@ export async function ingestWebhookJson(params: {
     preview,
     rawData: rawBody,
     parsed,
+    settings,
     waitUntil,
   });
 

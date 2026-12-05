@@ -1802,7 +1802,18 @@ export function SettingsView({
                         className="input mono"
                         placeholder="https://shopcuaban.vn/api/products hoặc https://script.google.com/macros/s/.../exec"
                         value={catalogApiUrl}
-                        onChange={(e) => setCatalogApiUrl(e.target.value)}
+                        onChange={(e) => {
+                          const nextUrl = e.target.value;
+                          if (
+                            settings?.catalog_api_url &&
+                            nextUrl.trim() &&
+                            !sameOriginLoose(settings.catalog_api_url, nextUrl) &&
+                            catalogApiKey.includes('••••')
+                          ) {
+                            setCatalogApiKey('');
+                          }
+                          setCatalogApiUrl(nextUrl);
+                        }}
                       />
                     </label>
 
@@ -1813,7 +1824,7 @@ export function SettingsView({
                       <div className="input-with-action">
                         <input
                           id="catalog-api-key-input"
-                          type={showCatalogKey ? 'text' : 'password'}
+                          type={showCatalogKey || catalogApiKey.includes('••••') ? 'text' : 'password'}
                           className="input mono"
                           style={{ paddingRight: 36 }}
                           placeholder="Bỏ trống nếu đường dẫn mở công khai"
@@ -1823,7 +1834,14 @@ export function SettingsView({
                         <button
                           type="button"
                           className="input-trailing-btn"
-                          onClick={() => setShowCatalogKey((v) => !v)}
+                          onClick={() => {
+                            if (catalogApiKey.includes('••••')) {
+                              setCatalogApiKey('');
+                              setShowCatalogKey(true);
+                            } else {
+                              setShowCatalogKey((v) => !v);
+                            }
+                          }}
                           aria-label={showCatalogKey ? 'Ẩn mã khoá' : 'Hiện mã khoá'}
                         >
                           {showCatalogKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
